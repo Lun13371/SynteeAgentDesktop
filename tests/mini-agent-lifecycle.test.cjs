@@ -154,21 +154,26 @@ test('permanent startup failure rejects retained queued jobs and cleans deadline
 test('488-tool semantic catalogue reuses embeddings and invalidates cache on embedding mode change', async () => {
   let calls = 0
   let mode = 'tfidf'
-  const watcher = load('src/core/agent/watcher.ts', {
-    '../memory/globalMemorySettings': { getMemorySettings: () => ({ enabled: false }) },
-    '../sidecar/sidecarClient': {}, '../skills/skillManager': {}, '../logger': { log: () => {} },
-    '../context/embeddings': {
+  const bridge = load('src/main/assistants/bridge.ts', {
+    '../../core/agent/watcher': { Watcher: class {}, hashContext: text => text },
+    '../../core/context/embeddings': {
       getEmbedder: async () => ({ mode, dim: 1, embed: async () => { calls++; return new Float32Array([1]) } }),
       cosineSimilarity: () => 1,
     },
+    '../../shared/assistants': { DEFAULT_ASSISTANTS_SETTINGS: {}, ASSISTANTS_LOG_MAX_ENTRIES: 500, ASSISTANTS_LOG_RETENTION_MS: 24 * 3600 * 1000 },
+    '../../core/logger': { log: () => {} },
+    './llmClient': {}, './llmServer': {},
+    '../../core/memory/MemoryStore': {}, '../../core/memory/globalMemorySettings': { getMemorySettings: () => ({}) },
+    '../../core/sidecar/sidecarClient': {}, '../localModels/LocalModelManager': { localModels: {} },
+    './modelManager': { detectModelSize: () => '1.2B' },
   })
   const catalogue = Array.from({ length: 488 }, (_, i) => ({ id: String(i), name: `tool${i}`, desc: `description${i}` }))
-  await watcher.scoreCapabilitiesSemantic(catalogue, 'query')
+  await bridge.scoreCapabilitiesSemantic(catalogue, 'query')
   assert.equal(calls, 489)
-  await watcher.scoreCapabilitiesSemantic(catalogue, 'new query')
+  await bridge.scoreCapabilitiesSemantic(catalogue, 'new query')
   assert.equal(calls, 490)
   mode = 'neural'
-  await watcher.scoreCapabilitiesSemantic(catalogue, 'query')
+  await bridge.scoreCapabilitiesSemantic(catalogue, 'query')
   assert.equal(calls, 979)
 })
 
@@ -191,6 +196,10 @@ function bridgeHarness(overrides = {}) {
       hashContext: text => text,
     },
     '../../shared/assistants': { DEFAULT_ASSISTANTS_SETTINGS: settings, ASSISTANTS_LOG_MAX_ENTRIES: 500, ASSISTANTS_LOG_RETENTION_MS: 24 * 3600 * 1000 },
+    '../../core/context/embeddings': {
+      getEmbedder: async () => ({ mode: 'tfidf', dim: 1, embed: async () => new Float32Array([1]) }),
+      cosineSimilarity: () => 1,
+    },
     '../../core/logger': { log: () => {} },
     './llmClient': overrides.llm ?? {},
     './llmServer': { getServerState: () => overrides.ready === false ? 'idle' : 'ready' },
@@ -425,10 +434,9 @@ test('role and source disable then re-enable cannot revive stale advisory work',
 test('semantic scoring stops after cancellation instead of computing the rest of the catalogue', async () => {
   const controller = new AbortController()
   let calls = 0
-  const watcher = load('src/core/agent/watcher.ts', {
-    '../memory/globalMemorySettings': { getMemorySettings: () => ({ enabled: false }) },
-    '../sidecar/sidecarClient': {}, '../skills/skillManager': {}, '../logger': { log: () => {} },
-    '../context/embeddings': {
+  const bridge = load('src/main/assistants/bridge.ts', {
+    '../../core/agent/watcher': { Watcher: class {}, hashContext: text => text },
+    '../../core/context/embeddings': {
       getEmbedder: async () => ({ mode: 'neural', dim: 1, embed: async () => {
         calls++
         if (calls === 2) controller.abort()
@@ -436,9 +444,15 @@ test('semantic scoring stops after cancellation instead of computing the rest of
       } }),
       cosineSimilarity: () => 1,
     },
+    '../../shared/assistants': { DEFAULT_ASSISTANTS_SETTINGS: {}, ASSISTANTS_LOG_MAX_ENTRIES: 500, ASSISTANTS_LOG_RETENTION_MS: 24 * 3600 * 1000 },
+    '../../core/logger': { log: () => {} },
+    './llmClient': {}, './llmServer': {},
+    '../../core/memory/MemoryStore': {}, '../../core/memory/globalMemorySettings': { getMemorySettings: () => ({}) },
+    '../../core/sidecar/sidecarClient': {}, '../localModels/LocalModelManager': { localModels: {} },
+    './modelManager': { detectModelSize: () => '1.2B' },
   })
   const catalogue = Array.from({ length: 488 }, (_, i) => ({ id: String(i), name: `tool${i}`, desc: 'description' }))
-  const result = await watcher.scoreCapabilitiesSemantic(catalogue, 'query', controller.signal)
+  const result = await bridge.scoreCapabilitiesSemantic(catalogue, 'query', controller.signal)
   assert.equal(result.length, 0)
   assert.equal(calls, 2)
 })

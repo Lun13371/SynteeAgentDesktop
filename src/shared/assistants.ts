@@ -98,6 +98,8 @@ export interface HintCandidate {
   content: string
   score: number
   title?: string
+  /** Задача, к которой относится хинт: устаревшие хинты отбрасываются. */
+  taskRevision?: number
 }
 
 export interface AssistantLogEntry {
