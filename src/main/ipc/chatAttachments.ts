@@ -11,6 +11,9 @@ import { ImageRequestBudget } from '../../shared/imageFormat'
 import { normalizeImageForVision } from '../services/imageDownscale'
 import { modelSupportsVisionByHeuristic } from '../../core/ai/visionSupport'
 import { getMcpManager } from '../../core/mcp/McpManager'
+import { getSkillManager } from '../../core/skills/skillManager'
+import { getSkillInstructions } from '../../core/skills/skillInstructions'
+import { getPluginManager } from '../../core/plugins/pluginManager'
 import type { Attachment, AttachmentProcessingResult } from '../../shared/types'
 import { previewAttachmentText } from '../../core/context/attachmentText'
 import { compactStoredProjectScan } from '../../core/projectMap/projectScan'
@@ -197,14 +200,77 @@ export async function processAttachmentsAndStream(store: Store,
         continue
       }
 
-      if (att.kind === 'skill' || att.kind === 'command' || !att.path) {
+      // ── Скилл, прикреплённый к сообщению (чип kind='skill'): инструкции
+      //    инжектятся в контекст ЭТОГО запроса. One-shot — skillsState,
+      //    enabled и scope не трогаем (в отличие от тумблера в плюс-меню). ──
+      if (att.kind === 'skill') {
+        try {
+          if (!att.skillId) throw new Error('Скилл без id (ссылка битая)')
+          const { workdir: skWorkdir } = getChatWorkdirContext(chatId)
+          const skProjectId = skWorkdir ? getAllProjects().find(p => p.workdir === skWorkdir)?.id : undefined
+          const all = getSkillManager().getAllWithState({ projectWorkdir: skWorkdir, projectId: skProjectId })
+          const skill = all.find(s => s.id === att.skillId) ?? all.find(s => s.name === att.name)
+          if (!skill) throw new Error('Скилл не найден (удалён?)')
+          const full = getSkillInstructions([skill], skill.id)
+          const cap = full.slice(0, 8000)
+          textBlocks.push(`─── Скилл: ${skill.name} (прикреплён к этому запросу) ───\n${cap}${full.length > cap.length ? '\n…(обрезано — остальное через get_skill)' : ''}\n─── Конец скилла: ${skill.name} ───`)
+          processedFiles.push({
+            name: att.name,
+            kind: att.kind,
+            status: 'text_inlined',
+            detail: full.length > cap.length ? 'Скилл: инструкции (превью 8k)' : 'Скилл: инструкции инлайнены',
+          })
+        } catch (e) {
+          hasErrors = true
+          const errMsg = (e as Error).message
+          textBlocks.push(`[Скилл «${att.name}» недоступен: ${errMsg}]`)
+          processedFiles.push({ name: att.name, kind: att.kind, status: 'error', detail: errMsg })
+        }
+        continue
+      }
+
+      // ── Плагин, прикреплённый к сообщению (чип kind='plugin'): имя,
+      //    promptDescription и список тулов в контексте запроса. ──
+      if (att.kind === 'plugin') {
+        try {
+          if (!att.pluginId) throw new Error('Плагин без id (ссылка битая)')
+          const { workdir: plWorkdir } = getChatWorkdirContext(chatId)
+          const plProjectId = plWorkdir ? getAllProjects().find(p => p.workdir === plWorkdir)?.id : undefined
+          const mgr = getPluginManager()
+          const live = mgr.getActivePluginsForChat({ projectWorkdir: plWorkdir, projectId: plProjectId, isIncognito: false })
+            .find(p => p.id === att.pluginId)
+          const manifest = mgr.scan(plWorkdir, plProjectId).find(p => p.id === att.pluginId)?.manifest
+          const name = live?.name ?? manifest?.name ?? att.name
+          const description = live?.promptDescription ?? manifest?.promptDescription
+          const toolNames = live?.tools ?? []
+          const lines = [`Плагин «${name}» прикреплён к этому запросу.`]
+          if (description) lines.push(description)
+          lines.push(toolNames.length > 0
+            ? `Инструменты плагина: ${toolNames.join(', ')}.`
+            : 'Его тулы доступны как plugin__<id>__<tool>, когда плагин запущен.')
+          lines.push('Используй его инструменты, когда они уместны для задачи; остальное — обычным набором.')
+          textBlocks.push(`─── ${lines.join('\n')} ───`)
+          processedFiles.push({
+            name: att.name,
+            kind: att.kind,
+            status: 'text_inlined',
+            detail: toolNames.length > 0 ? `Плагин: ${toolNames.length} тулов` : 'Плагин',
+          })
+        } catch (e) {
+          hasErrors = true
+          const errMsg = (e as Error).message
+          textBlocks.push(`[Плагин «${att.name}» недоступен: ${errMsg}]`)
+          processedFiles.push({ name: att.name, kind: att.kind, status: 'error', detail: errMsg })
+        }
+        continue
+      }
+
+      if (att.kind === 'command' || !att.path) {
         processedFiles.push({
           name: att.name,
           kind: att.kind,
           status: 'skipped',
-          detail: att.kind === 'skill' ? 'Скилл (обрабатывается отдельно)'
-            : att.kind === 'command' ? 'Команда (обрабатывается отдельно)'
-            : 'Без пути к файлу',
+          detail: att.kind === 'command' ? 'Команда (обрабатывается отдельно)' : 'Без пути к файлу',
         })
         continue
       }

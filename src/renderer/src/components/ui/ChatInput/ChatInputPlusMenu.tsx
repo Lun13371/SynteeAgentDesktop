@@ -39,6 +39,10 @@ interface ChatInputPlusMenuProps {
   onAttachItem?: (item: MentionItem) => boolean
   /** Прикрепить MCP-сервер к сообщению (чип в тексте; main инжектит его тулы). */
   onAttachMcp?: (server: { id: string; name: string }) => boolean
+  /** Прикрепить скилл к сообщению (чип в тексте; инструкции идут в контекст запроса). */
+  onAttachSkill?: (skill: { id: string; name: string }) => boolean
+  /** Прикрепить плагин к сообщению (чип в тексте; описание и тулы идут в контекст). */
+  onAttachPlugin?: (plugin: { id: string; name: string }) => boolean
   customCommands?: SlashCommand[]
   /** Вставить slash-команду в инпут (ChatInput.selectCommand). */
   onInsertCommand?: (cmd: SlashCommand) => void
@@ -177,6 +181,8 @@ export function ChatInputPlusMenu({
   maxAttachments = 10,
   onAttachItem,
   onAttachMcp,
+  onAttachSkill,
+  onAttachPlugin,
   customCommands = [],
   onInsertCommand,
   orchestrationActive = false,
@@ -393,6 +399,52 @@ export function ChatInputPlusMenu({
     }
     if (onAttachMcp?.({ id: srv.id, name: srv.name }) === false) {
       showNotice(t('Не удалось прикрепить сервер', 'Could not attach the server'))
+    }
+  }
+
+  // Прикрепление скилла: чип в тексте, main инжектит инструкции в этот запрос.
+  // Тумблер слева по-прежнему управляет постоянным enabled/scope.
+  const attachSkill = (sk: SkillRow) => {
+    if (attachments.some(a => a.kind === 'skill' && a.skillId === sk.id)) {
+      showNotice(t('Скилл уже прикреплён', 'Skill is already attached'))
+      return
+    }
+    if (attachments.length >= maxAttachments) {
+      showNotice(t(`Лимит вложений — ${maxAttachments}`, `Attachment limit is ${maxAttachments}`))
+      return
+    }
+    if (onAttachSkill?.({ id: sk.id, name: sk.name }) === false) {
+      showNotice(t('Не удалось прикрепить скилл', 'Could not attach the skill'))
+    }
+  }
+
+  // Прикрепление плагина: выключенный сначала включаем (иначе его тулов нет
+  // в тулсете рана — как у MCP), потом чип.
+  const attachPlugin = async (pl: PluginRow) => {
+    if (attachments.some(a => a.kind === 'plugin' && a.pluginId === pl.id)) {
+      showNotice(t('Плагин уже прикреплён', 'Plugin is already attached'))
+      return
+    }
+    if (attachments.length >= maxAttachments) {
+      showNotice(t(`Лимит вложений — ${maxAttachments}`, `Attachment limit is ${maxAttachments}`))
+      return
+    }
+    if (!pl.state.enabled) {
+      setPendingPlugin(pl.id)
+      useExtensionsStore.setState(s => ({ plugins: s.plugins.map(x => x.id === pl.id ? { ...x, state: { ...x.state, enabled: true } } : x) }))
+      try {
+        await window.syntee.plugins.setState({ pluginId: pl.id, enabled: true })
+        await loadPlugins(projectId ?? undefined)
+      } catch {
+        useExtensionsStore.setState(s => ({ plugins: s.plugins.map(x => x.id === pl.id ? { ...x, state: pl.state } : x) }))
+        showNotice(t('Не удалось включить плагин', 'Could not enable the plugin'))
+        setPendingPlugin(null)
+        return
+      }
+      setPendingPlugin(null)
+    }
+    if (onAttachPlugin?.({ id: pl.id, name: pl.manifest.name }) === false) {
+      showNotice(t('Не удалось прикрепить плагин', 'Could not attach the plugin'))
     }
   }
 
@@ -646,27 +698,46 @@ export function ChatInputPlusMenu({
                       <div className="plus-hint">{skills.length === 0 ? t('Скиллов пока нет — добавьте .md в .syntee/skills/', 'No skills yet — add .md files to .syntee/skills/') : t('Ничего не найдено', 'Nothing found')}</div>
                     ) : (
                       <div className="plus-list">
-                        {filteredSkills.map(sk => (
-                          <button
-                            key={sk.id}
-                            type="button"
-                            className={`plus-row${sk.state.enabled ? ' plus-row--on' : ''}`}
-                            style={{ '--cat': '#a78bfa' } as React.CSSProperties}
-                            onClick={() => { if (pendingSkill !== sk.id) void toggleSkill(sk) }}
-                            aria-pressed={sk.state.enabled}
-                            title={sk.description}
-                          >
-                            <span className="plus-row-icon"><AppIcon name="sparkles" size="sm" /></span>
-                            <span className="plus-row-text">
-                              <span className="plus-row-label">{sk.name}</span>
-                              <span className="plus-row-sub">{sk.description || sk.relativePath}</span>
-                            </span>
-                            <span className="plus-chip">{sk.source === 'builtin' ? t('встроенный', 'builtin') : sk.source === 'project' ? t('проект', 'project') : t('мой', 'user')}</span>
-                            {pendingSkill === sk.id
-                              ? <span className="plus-row-spin"><AppIcon name="loader" size="xs" animation="spin" /></span>
-                              : <Switch on={sk.state.enabled} reducedMotion={reducedMotion} />}
-                          </button>
-                        ))}
+                        {filteredSkills.map(sk => {
+                          const attached = attachments.some(a => a.kind === 'skill' && a.skillId === sk.id)
+                          return (
+                            <div
+                              key={sk.id}
+                              className={`plus-row plus-row--split${sk.state.enabled ? ' plus-row--on' : ''}${attached ? ' plus-row--attached' : ''}`}
+                              style={{ '--cat': '#a78bfa' } as React.CSSProperties}
+                            >
+                              <button
+                                type="button"
+                                className="plus-row-main"
+                                onClick={() => { if (pendingSkill !== sk.id) void toggleSkill(sk) }}
+                                aria-pressed={sk.state.enabled}
+                                title={sk.description}
+                              >
+                                <span className="plus-row-icon"><AppIcon name="sparkles" size="sm" /></span>
+                                <span className="plus-row-text">
+                                  <span className="plus-row-label">{sk.name}</span>
+                                  <span className="plus-row-sub">{sk.description || sk.relativePath}</span>
+                                </span>
+                                <span className="plus-chip">{sk.source === 'builtin' ? t('встроенный', 'builtin') : sk.source === 'project' ? t('проект', 'project') : t('мой', 'user')}</span>
+                                {pendingSkill === sk.id
+                                  ? <span className="plus-row-spin"><AppIcon name="loader" size="xs" animation="spin" /></span>
+                                  : <Switch on={sk.state.enabled} reducedMotion={reducedMotion} />}
+                              </button>
+                              <button
+                                type="button"
+                                className={`plus-row-attach${attached ? ' plus-row-attach--done' : ''}`}
+                                onClick={() => attachSkill(sk)}
+                                title={attached
+                                  ? t('Скилл прикреплён к сообщению', 'Skill attached to the message')
+                                  : t('Прикрепить скилл к сообщению', 'Attach the skill to the message')}
+                                aria-label={t('Прикрепить скилл к сообщению', 'Attach skill to the message')}
+                                aria-pressed={attached}
+                              >
+                                <AppIcon name={attached ? 'check' : 'paperclip'} size="xs" />
+                              </button>
+                            </div>
+                          )
+                        })}
                       </div>
                     )}
                   </Category>
@@ -748,26 +819,43 @@ export function ChatInputPlusMenu({
                       <div className="plus-list">
                         {plugins.map(pl => {
                           const st = pluginStatus(pl)
+                          const attached = attachments.some(a => a.kind === 'plugin' && a.pluginId === pl.id)
                           return (
-                            <button
+                            <div
                               key={pl.id}
-                              type="button"
-                              className={`plus-row${pl.state.enabled ? ' plus-row--on' : ''}`}
+                              className={`plus-row plus-row--split${pl.state.enabled ? ' plus-row--on' : ''}${attached ? ' plus-row--attached' : ''}`}
                               style={{ '--cat': '#f472b6' } as React.CSSProperties}
-                              onClick={() => { if (pendingPlugin !== pl.id) void togglePlugin(pl) }}
-                              aria-pressed={pl.state.enabled}
-                              title={pl.manifest.name}
                             >
-                              <span className="plus-row-icon"><AppIcon name="puzzle" size="sm" /></span>
-                              <span className="plus-row-text">
-                                <span className="plus-row-label">{pl.manifest.name}</span>
-                                <span className={`plus-row-sub plus-row-sub--${st.tone}`}>{st.text}</span>
-                              </span>
-                              <span className={`plus-dot plus-dot--${st.tone}`} />
-                              {pendingPlugin === pl.id
-                                ? <span className="plus-row-spin"><AppIcon name="loader" size="xs" animation="spin" /></span>
-                                : <Switch on={pl.state.enabled} reducedMotion={reducedMotion} />}
-                            </button>
+                              <button
+                                type="button"
+                                className="plus-row-main"
+                                onClick={() => { if (pendingPlugin !== pl.id) void togglePlugin(pl) }}
+                                aria-pressed={pl.state.enabled}
+                                title={pl.manifest.name}
+                              >
+                                <span className="plus-row-icon"><AppIcon name="puzzle" size="sm" /></span>
+                                <span className="plus-row-text">
+                                  <span className="plus-row-label">{pl.manifest.name}</span>
+                                  <span className={`plus-row-sub plus-row-sub--${st.tone}`}>{st.text}</span>
+                                </span>
+                                <span className={`plus-dot plus-dot--${st.tone}`} />
+                                {pendingPlugin === pl.id
+                                  ? <span className="plus-row-spin"><AppIcon name="loader" size="xs" animation="spin" /></span>
+                                  : <Switch on={pl.state.enabled} reducedMotion={reducedMotion} />}
+                              </button>
+                              <button
+                                type="button"
+                                className={`plus-row-attach${attached ? ' plus-row-attach--done' : ''}`}
+                                onClick={() => { void attachPlugin(pl) }}
+                                title={attached
+                                  ? t('Плагин прикреплён к сообщению', 'Plugin attached to the message')
+                                  : t('Прикрепить плагин к сообщению', 'Attach the plugin to the message')}
+                                aria-label={t('Прикрепить плагин к сообщению', 'Attach plugin to the message')}
+                                aria-pressed={attached}
+                              >
+                                <AppIcon name={attached ? 'check' : 'paperclip'} size="xs" />
+                              </button>
+                            </div>
                           )
                         })}
                       </div>

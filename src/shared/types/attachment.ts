@@ -13,8 +13,10 @@
  *  'chat' — ссылка на другой чат (@пикер; инлайнится в контекст как
  *           summary + последние сообщения, клик в чате → переход в чат).
  *  'project' — ссылка на проект (@пикер; инлайнится имя+workdir+контекст,
- *           клик → переход в последний чат проекта). */
-export type AttachmentKind = 'file' | 'image' | 'audio' | 'video' | 'skill' | 'command' | 'chat' | 'project' | 'mcp'
+ *           клик → переход в последний чат проекта).
+ *  'mcp' / 'plugin' — прикреплённый к сообщению MCP-сервер или плагин:
+ *           main инжектит его имя, описание и список тулов в контекст запроса. */
+export type AttachmentKind = 'file' | 'image' | 'audio' | 'video' | 'skill' | 'command' | 'chat' | 'project' | 'mcp' | 'plugin'
 
 /** Источник прикрепления (для UI-бейджа и логирования).
  *  'reply' — вложение пришло из реплайнутого сообщения (дублируется в
@@ -60,6 +62,8 @@ export interface Attachment {
   projectId?: string
   /** ID MCP-сервера (для kind='mcp') — его инструменты инжектятся в запрос. */
   mcpServerId?: string
+  /** ID плагина (для kind='plugin') — его описание и тулы инжектятся в этот запрос. */
+  pluginId?: string
   snippet?: string
   /** Время прикрепления (для сортировки недавних в @-пикере). */
   attachedAt: number

@@ -147,6 +147,8 @@ const KIND_LABELS: Record<string, string> = {
   image: 'Изображения',
   skill: 'Скиллы',
   command: 'Команды',
+  mcp: 'MCP-серверы',
+  plugin: 'Плагины',
 }
 const SOURCE_LABELS: Record<string, string> = {
   mention: '@mention',
@@ -688,7 +690,7 @@ const AttachmentsGrid = memo(function AttachmentsGrid({
               >
                 <span className="stats-chip__icon">
                   <AppIcon
-                    name={k.kind === 'image' ? 'image' : k.kind === 'skill' ? 'puzzle' : k.kind === 'command' ? 'command' : k.kind === 'mcp' ? 'server' : 'fileText'}
+                    name={k.kind === 'plugin' ? 'puzzle' : k.kind === 'image' ? 'image' : k.kind === 'skill' ? 'puzzle' : k.kind === 'command' ? 'command' : k.kind === 'mcp' ? 'server' : 'fileText'}
                     size="xs"
                     tone={active ? 'accent' : 'muted'}
                   />
@@ -792,7 +794,9 @@ const ATTACH_KIND_ICON: Record<string, IconName> = {
   image: 'image',
   file: 'fileText',
   skill: 'puzzle',
+  plugin: 'puzzle',
   command: 'command',
+  mcp: 'server',
 }
 
 type AttachItem = StatsOverview['attachments']['items'][number]

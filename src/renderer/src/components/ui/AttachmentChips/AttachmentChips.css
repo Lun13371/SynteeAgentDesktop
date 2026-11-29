@@ -38,6 +38,7 @@
 .attachment-chip--video .attachment-chip-icon { color: var(--accent); }
 .attachment-chip--skill .attachment-chip-icon { color: #f59e0b; }
 .attachment-chip--command .attachment-chip-icon { color: #a78bfa; }
+.attachment-chip--plugin .attachment-chip-icon { color: #f472b6; }
 
 .attachment-chip-thumb {
   flex-shrink: 0;
