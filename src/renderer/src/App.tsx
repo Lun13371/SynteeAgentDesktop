@@ -1109,20 +1109,21 @@ export default function App() {
   // Spotlight (отдельное BrowserWindow) спрашивает chat:getActive чтобы
   // предложить "спросить в текущем чате". Подписываемся на currentChatId
   // в zustand и синхронизируем его в main через chat:setActive.
-  // Заодно перезагружаем MCP/skills — mcp:getAll/skills:getAll сами
-  // резолвят проект из chatId, поэтому не зависим от activeProjectId.
+  // Заодно перезагружаем расширения — getAll резолвит проект из chatId,
+  // поэтому не зависим от activeProjectId.
   const currentChatIdForMain = useChatStore(s => s.currentChatId)
   useEffect(() => {
     window.syntee.chat.setActive(currentChatIdForMain ?? null).catch(() => {})
-    if (currentChatIdForMain) {
-      // Даём main-процессу 300ms на обработку chat:setActive (детектор
-      // стартует и подхватит .mcp.json), затем перезагружаем списки.
-      const t = setTimeout(() => {
-        useExtensionsStore.getState().loadMcpServers()
-        useExtensionsStore.getState().loadSkills()
-      }, 300)
-      return () => clearTimeout(t)
-    }
+    if (!currentChatIdForMain) return undefined
+    // Даём main-процессу 300ms на обработку chat:setActive (детектор
+    // стартует и подхватит .mcp.json), затем перезагружаем списки.
+    const t = setTimeout(() => {
+      const { loadMcpServers, loadSkills, loadPlugins } = useExtensionsStore.getState()
+      void loadMcpServers()
+      void loadSkills()
+      void loadPlugins()
+    }, 300)
+    return () => clearTimeout(t)
   }, [currentChatIdForMain])
 
   // ── Синхронизация workdir для файловых табов (Monaco editor) ──

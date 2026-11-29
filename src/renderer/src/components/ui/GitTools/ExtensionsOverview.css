@@ -1,0 +1,137 @@
+.overview-extensions {
+  flex-shrink: 0;
+}
+
+.overview-extension-counts {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.overview-extension-count-slot {
+  display: inline-flex;
+  flex: none;
+  overflow: hidden;
+}
+
+.overview-extension-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 26px;
+  /* Отступ живёт внутри слота: его ширина входит в auto-ширину слота,
+     поэтому при сворачивании он схлопывается вместе с бейджем. */
+  margin-inline-start: 4px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--text-primary);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.overview-extension-count svg { color: var(--accent); }
+
+.overview-extension-count-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.overview-extension-group + .overview-extension-group .overview-extension-group-title {
+  margin-top: 3px;
+  border-top: 1px solid var(--border);
+}
+
+.overview-extension-group-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 2px;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.overview-extension {
+  gap: 7px;
+  padding-inline-start: 16px;
+}
+
+.overview-extension-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  color: var(--extension-tone);
+  background: color-mix(in srgb, var(--extension-tone) 13%, transparent);
+}
+
+.overview-extension-icon--plugin { --extension-tone: var(--accent); }
+.overview-extension-icon--skill { --extension-tone: var(--text-secondary); }
+.overview-extension-icon--mcp { --extension-tone: var(--text-muted); }
+
+.overview-extension-status {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  transition: background 0.18s ease;
+}
+
+.overview-extension-status--connected { background: var(--success, #4ade80); }
+.overview-extension-status--connecting { background: var(--warning, #fbbf24); }
+.overview-extension-status--error { background: var(--danger, #f87171); }
+
+.overview-extension-off {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  min-width: 36px;
+  height: 20px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 0.14s, background 0.14s, border-color 0.14s;
+}
+
+.overview-extension-off:hover:not(:disabled) {
+  color: var(--text-primary);
+  border-color: color-mix(in srgb, var(--text-primary) 24%, transparent);
+  background: color-mix(in srgb, var(--text-primary) 8%, transparent);
+}
+
+.overview-extension-off:focus-visible,
+.overview-extensions .overview-agents-toggle:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.overview-extension-off:disabled { cursor: wait; }
+
+.overview-extension-loader { animation: overview-extension-spin 0.85s linear infinite; }
+
+@keyframes overview-extension-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .overview-extension-status,
+  .overview-extension-off { transition: none; }
+  .overview-extension-loader { animation: none; }
+}

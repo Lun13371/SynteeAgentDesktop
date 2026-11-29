@@ -66,16 +66,23 @@ export default function SubagentOverview({ items, lang }: { items: SubagentOverv
   // Есть работающие агенты → блок раскрыт сам и показывает их; все
   // завершились → сворачивается. Ручной клик живёт до следующей смены этого
   // состояния, поэтому список завершённых не схлопывается на каждом апдейте.
+  //
+  // Выбор хранится ВМЕСТЕ со значением auto, при котором он сделан: смена auto
+  // делает выбор недействительным, и он просто перестаёт применяться. Это
+  // чистое вычисление в рендере — БЕЗ setState в теле рендера (давал лишние
+  // рендеры на каждом agent:update) и без setState в effect.
   const auto = items.some(isActive)
-  const [ui, setUI] = useState<{ auto: boolean; user: boolean | null; archive: boolean }>(
+  const [choice, setChoice] = useState<{ auto: boolean; user: boolean | null; archive: boolean }>(
     { auto, user: null, archive: false },
   )
-  if (ui.auto !== auto) setUI({ auto, user: null, archive: false })
+  const current = choice.auto === auto ? choice : { auto, user: null, archive: false }
+  const setUser = (value: boolean): void => setChoice({ auto, user: value, archive: current.archive })
+  const setArchive = (value: boolean): void => setChoice({ auto, user: current.user, archive: value })
 
   const bodyId = useId()
   const archiveId = useId()
-  const expanded = ui.user ?? ui.auto
-  const archiveOpen = expanded && ui.archive
+  const expanded = current.user ?? auto
+  const archiveOpen = expanded && current.archive
 
   if (!items.length) return null
 
@@ -91,7 +98,7 @@ export default function SubagentOverview({ items, lang }: { items: SubagentOverv
         className="overview-agents-toggle"
         aria-expanded={expanded}
         aria-controls={bodyId}
-        onClick={() => setUI(prev => ({ ...prev, user: !expanded }))}
+        onClick={() => setUser(!expanded)}
       >
         <span className="overview-agents-title">{lang === 'ru' ? 'Саб-агенты' : 'Subagents'}</span>
         <span className="overview-agents-count">{items.length}</span>
@@ -111,7 +118,7 @@ export default function SubagentOverview({ items, lang }: { items: SubagentOverv
                     className="overview-agents-archive-toggle"
                     aria-expanded={archiveOpen}
                     aria-controls={archiveId}
-                    onClick={() => setUI(prev => ({ ...prev, archive: !prev.archive }))}
+                    onClick={() => setArchive(!archiveOpen)}
                   >
                     <span>{lang === 'ru' ? 'Завершённые' : 'Finished'}</span>
                     <span className="overview-agents-archive-count">{finished.length}</span>

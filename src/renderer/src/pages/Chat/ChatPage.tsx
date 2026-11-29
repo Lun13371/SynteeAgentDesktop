@@ -2982,6 +2982,7 @@ const chatId = compactingCurrentChatIdRef.current
               <GitTools
                 workdir={currentWorkdir}
                 chatId={currentChatId}
+                projectId={currentProject?.id}
                 lang={lang}
                 todo={planTodo}
                 lastTurnChanges={lastTurnChanges}
