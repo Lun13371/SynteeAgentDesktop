@@ -37,8 +37,10 @@ function managerHarness() {
     '../../core/logger': { log: () => {} },
     '../assistants/modelManager': {
       detectModelSize: () => '1.2B', resolveCtxSize: () => 4096, isModelDownloaded: () => true,
+      getModelInfo: () => ({ expectedBytes: 731_000_000 }),
     },
     '../assistants/binaryManager': {},
+    '../assistants/hardware': { getAssistantStartupError: () => undefined, getAssistantCpuThreads: () => 4 },
     'node:timers/promises': { setTimeout: async () => {} },
   }, {
     setTimeout: (fn, ms) => {
@@ -475,12 +477,12 @@ test('janitor burst keeps the queue bounded and releases every timer on shutdown
   const { manager, queueTimers } = managerHarness()
   const tasks = Array.from({ length: 24 }, (_, i) => manager.complete(`refine ${i}`, { priority: 'janitor' }).catch(error => error.message))
   await tick()
-  assert.equal(manager.inFlight, 2)
+  assert.equal(manager.inFlight, 1, 'background work reserves the second slot for foreground advice')
   assert.equal(manager.queue.length, 8)
   assert.equal(queueTimers.size, 8)
   manager.shutdown()
   const results = await Promise.all(tasks)
-  assert.equal(results.filter(result => /overflow/.test(result)).length, 14)
+  assert.equal(results.filter(result => /overflow/.test(result)).length, 15)
   assert.equal(queueTimers.size, 0)
   assert.equal(manager.queue.length, 0)
   assert.equal(manager.inFlight, 0)

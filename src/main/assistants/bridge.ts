@@ -817,10 +817,12 @@ function appendLog(entry: AssistantLogEntry): void {
   }
 }
 
-export function getAssistantLog(since?: number): AssistantLogEntry[] {
+export function getAssistantLog(since?: number, limit?: number): AssistantLogEntry[] {
   const cutoff = Date.now() - ASSISTANTS_LOG_RETENTION_MS
   const filtered = assistantLog.filter(e => e.ts >= cutoff && (!since || e.ts >= since))
-  return filtered
+  if (typeof limit !== 'number' || !Number.isFinite(limit)) return filtered
+  const count = Math.max(0, Math.min(ASSISTANTS_LOG_MAX_ENTRIES, Math.trunc(limit)))
+  return count > 0 ? filtered.slice(-count) : []
 }
 
 export function pruneAssistantLog(): void {

@@ -10,13 +10,56 @@ export type AssistantRole = 'watcher' | 'janitor' | 'briefing' | 'navigator' | '
 
 /**
  * Контекст локального сервера llama.cpp в токенах.
- * 'auto' — подбирается по объёму RAM (см. resolveCtxSize), остальное — жёстко.
+ * 'auto' учитывает ОЗУ и доступные ядра.
  *
  * llama-server делит контекст между слотами (--parallel), поэтому «сколько
  * видит один запрос» = ctxSize / слоты. Больше контекста = больше KV-кэш
  * и медленнее prefill на CPU — отсюда консервативный дефолт.
  */
 export type AssistantCtxSize = 'auto' | 4096 | 8192 | 16384 | 24576 | 32768
+export const ASSISTANT_MODEL_OPTIONS = [
+  { value: 'lfm-350m', label: 'LFM2.5 350M', download: '229 МБ', use: 'Экономия памяти; может пропускать полезные подсказки' },
+  { value: '0.8B', label: 'Qwen3.5 0.8B', download: '580 МБ', use: 'Компактный универсальный вариант' },
+  { value: '1.2B', label: 'LFM2.5 1.2B', download: '731 МБ', use: 'Быстрые фоновые подсказки и память' },
+  { value: '1B', label: 'Gemma 3 1B', download: '810 МБ', use: 'Проверка следования правилам' },
+  { value: 'qwen-instruct-1.5b', label: 'Qwen2.5 1.5B Instruct', download: '1,12 ГБ', use: 'Многоязычные проверки и структурированные ответы' },
+  { value: 'qwen-coder-1.5b', label: 'Qwen2.5 Coder 1.5B', download: '1,12 ГБ', use: 'Подсказки по коду и инструментам' },
+  { value: 'qwen-coder-abliterated', label: 'Qwen2.5 Coder 1.5B Abliterated', download: '1,12 ГБ', use: 'Ручной вариант модели Coder' },
+] as const
+
+export type AssistantModelSize = typeof ASSISTANT_MODEL_OPTIONS[number]['value']
+
+export interface AssistantHardwareAssessment {
+  architecture: string
+  /** Logical CPUs available to this process. */
+  logicalCpus: number
+  totalMemoryGiB: number
+  availableMemoryGiB: number | null
+  runtimeSupported: boolean
+  tier: 'unsupported' | 'limited' | 'balanced' | 'performance'
+  recommendation: {
+    modelSize: AssistantModelSize
+    ctxSize: 4096 | 8192 | 16384
+    device: 'cpu'
+    threads: number
+  } | null
+}
+
+export interface AssistantRuntimeStatus {
+  serverState: 'idle' | 'preparing' | 'starting' | 'ready' | 'error'
+  modelSize: AssistantModelSize
+  ctxSize: number
+  ctxSetting: AssistantCtxSize
+  device: AssistantsSettings['device']
+  activeDevice: 'cpu' | 'gpu' | null
+  modelDownloaded: boolean
+  binaryReady: boolean
+  restarts: number
+  active: number
+  queueLength: number
+  idleUnloaded: boolean
+  lastError?: string
+}
 
 export type HintSource = 'memory' | 'skill' | 'capability' | 'briefing' | 'navigator' | 'archivist' | 'economist' | 'constitution'
 
@@ -31,12 +74,12 @@ export interface AssistantsSettings {
    *  сохранено, чтобы старые настройки не ломались; в UI и в логике не
    *  используется — Janitor решает сам. */
   economistEnabled: boolean
-  modelSize: 'auto' | '1.2B' | '1B' | '0.8B'
-  /** Контекст локальной модели: 'auto' — по RAM. */
+  modelSize: 'auto' | AssistantModelSize
+  /** Контекст локальной модели: 'auto' — по RAM и доступным ядрам. */
   ctxSize: AssistantCtxSize
   /**
-   * Устройство мини-агентов: 'auto' — Vulkan-GPU, если сервер поднялся и
-   * реально offload'ил слои, иначе CPU; 'gpu' — Vulkan с откатом на CPU;
+   * Устройство мини-агентов: 'auto' — CPU или уже проверенный в этой сессии
+   * Vulkan-GPU; 'gpu' — попытка запуска Vulkan с откатом на CPU;
    * 'cpu' — никогда не трогать видеокарту.
    */
   device: 'auto' | 'cpu' | 'gpu'
@@ -98,7 +141,6 @@ export interface HintCandidate {
   content: string
   score: number
   title?: string
-  /** Задача, к которой относится хинт: устаревшие хинты отбрасываются. */
   taskRevision?: number
 }
 
