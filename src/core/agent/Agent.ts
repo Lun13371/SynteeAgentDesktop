@@ -2380,7 +2380,17 @@ export class Agent {
           // Goal evidence must be observed in strict order.
           for (const item of normalizedCalls) await goalWait(executeCall(item))
         } else {
-          await runOrderedTools(normalizedCalls, this.workdir ?? process.cwd(), executeCall)
+          await runOrderedTools(normalizedCalls, this.workdir ?? process.cwd(), async item => {
+            try {
+              await executeCall(item)
+            } catch (error) {
+              if (signal?.aborted) return
+              const detail = error instanceof Error ? error.message : String(error)
+              const content = this.toolDispatcher.maskSecretValuesInText(`Tool failed: ${detail}`)
+              resultMap.set(item.callId, { contentForAI: content, callId: item.callId, name: item.fn.name, success: false })
+              callbacks.onStep({ type: 'tool_result', toolName: item.fn.name, content, success: false, callId: item.callId, hidden: item.isHiddenTool })
+            }
+          })
         }
 
         for (const item of normalizedCalls) {
@@ -2397,7 +2407,7 @@ export class Agent {
             // ПОСЛЕ всех парных tool-результатов раунда.
             content: r?.imageParts?.length
               ? [...r.imageParts, { type: 'text' as const, text: r.contentForAI }]
-              : r?.contentForAI ?? '',
+              : r?.contentForAI ?? (signal?.aborted ? 'Tool call cancelled.' : 'Tool call did not produce a result.'),
           })
         }
 

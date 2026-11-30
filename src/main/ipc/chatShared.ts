@@ -119,6 +119,7 @@ export interface ActiveRun {
   // чтобы при Стопе/краше снять висящий вопрос из QuestionPanel и удалить
   // ipcMain-листенер (иначе ответ пользователя уходил бы в мёртвый воркер).
   pendingQuestions?: Set<string>
+  pendingConfirms?: Set<string>
   // ── Единое зеркало ephemeral live-состояния ──────────────────────────
   // Накапливается параллельно с webContents.send в IPC-хендлерах событий
   // от worker'а (tool_progress, spawn_agent, и любые будущие ephemeral-блоки).

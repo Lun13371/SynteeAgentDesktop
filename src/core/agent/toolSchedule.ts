@@ -28,17 +28,27 @@ export async function runOrderedTools(
 ): Promise<void> {
   const batch: NormalizedToolCall[] = []
   const files = new Set<string>()
+  let spawning = false
   async function flush(): Promise<void> {
-    const results = await Promise.allSettled(batch.map(call => execute(call)))
+    const results = await Promise.allSettled(batch.map(async call => execute(call)))
     const failed = results.find(result => result.status === 'rejected')
     if (failed?.status === 'rejected') throw failed.reason
     batch.length = 0
     files.clear()
+    spawning = false
   }
   for (const call of calls) {
+    // Batch adjacent spawns only. The manager enforces capacity and isolation.
+    // Never overlap a child batch with tools that can observe its changes.
+    if (call.fn.name === 'spawn_agent' && !call.parseError) {
+      if (batch.length && !spawning) await flush()
+      spawning = true
+      batch.push(call)
+      continue
+    }
     const paths = readPaths(call, workdir)
     // Repeated reads of the same file share its per-run paging cursor.
-    if (batch.length && (!paths || paths.some(path => files.has(path)))) await flush()
+    if (batch.length && (spawning || !paths || paths.some(path => files.has(path)))) await flush()
     if (paths) {
       batch.push(call)
       for (const path of paths) files.add(path)

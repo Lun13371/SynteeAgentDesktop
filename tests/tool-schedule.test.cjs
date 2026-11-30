@@ -36,6 +36,30 @@ test('independent reads overlap while a write, plugin, MCP and command remain or
   await run
 })
 
+test('adjacent sub-agents overlap, with reads and writes kept outside the batch', async () => {
+  const calls = [call('read_file', { path: 'a' }), call('spawn_agent'), call('spawn_agent'), call('write_file'), call('spawn_agent')]
+  const pending = new Map()
+  const run = scheduler.runOrderedTools(calls, process.cwd(), item => new Promise(resolve => {
+    pending.set(calls.indexOf(item), resolve)
+  }))
+  await tick()
+  assert.deepEqual([...pending.keys()], [0])
+  pending.get(0)()
+  await tick()
+  assert.deepEqual([...pending.keys()], [0, 1, 2])
+  pending.get(2)()
+  await tick()
+  assert.deepEqual([...pending.keys()], [0, 1, 2])
+  pending.get(1)()
+  await tick()
+  assert.deepEqual([...pending.keys()], [0, 1, 2, 3])
+  pending.get(3)()
+  await tick()
+  assert.deepEqual([...pending.keys()], [0, 1, 2, 3, 4])
+  pending.get(4)()
+  await run
+})
+
 test('paging reads of overlapping paths, including multi-file aliases, finish in original order', async () => {
   const calls = [call('read_file', { path: 'a' }), call('read_files', { paths: ['b', 'sub/../a'] }), call('read_file', { path: './b' })]
   const events = []

@@ -90,7 +90,7 @@ import { createCompactDivider, emitChatCompacted, getLiveMessages, persistTailTo
 import { autoNameChat, isChatTitleDefault } from './chatAutoTitle'
 import {
   broadcastGoal, broadcastTaskSummary, cancelledDelegatedStarts, chatStopImpl, drainQueue,
-  emitQueueUpdate, ensureToolResults, failRunCleanup, flushRunIter, buildFinalIters,
+  dismissPendingInteractions, emitQueueUpdate, ensureToolResults, failRunCleanup, flushRunIter, buildFinalIters,
   refreshDelegationSummary, sendChatMessageProgrammatic, updateForegroundBusy, type IpcMainWindow,
 } from './chatRunSupport'
 import {
@@ -650,6 +650,10 @@ async function runChatSendScoped(
     ) => {
       if (run.doneSent) return
       run.doneSent = true
+      dismissPendingInteractions(win, run)
+      if (finishReason !== 'done' && activeRuns.get(params.chatId) === run) {
+        agentManager.cancelRunningInChat(params.chatId)
+      }
       // Останавливаем периодический checkpoint-таймер — финальный save
       // ниже перезапишет любую частичную запись полностью.
       if (run.streamCheckpointTimer) {
@@ -1549,7 +1553,12 @@ async function runChatSendScoped(
           const { reqId, toolName, args } = msg as unknown as { reqId: string; toolName: string; args: Record<string, unknown>; dangerLevel?: string; dangerReason?: string; previewDiff?: string }
           // Регистрируем callback в глобальной Map — NotificationManager
           // вызовет resolveConfirm() напрямую (тот же процесс, без IPC).
+          if (run.doneSent || activeRuns.get(params.chatId) !== run) break
+          ;(run.pendingConfirms ??= new Set()).add(reqId)
           confirmCallbacks.set(reqId, (approved: boolean, always?: string, toolWide?: boolean) => {
+            run.pendingConfirms?.delete(reqId)
+            ipcMain.removeAllListeners(`agent:confirm:response:${reqId}`)
+            if (run.doneSent) return
             const grant = persistApprovalGrant(store, { toolName, args, chatId: params.chatId, projectId: chatProjectId, workdir: chatWorkdir, approved, always, toolWide })
             worker.postMessage({ type: 'confirm_reply', replyId: `confirm-reply-${reqId}`, approved, always: grant?.scope, match: grant?.match })
           })
@@ -1716,20 +1725,18 @@ async function runChatSendScoped(
             // callId из live-итерации), не дожидаясь финального tool_result.
             // Накапливаем в ActiveRun.bufferedLiveState чтобы при переключении
             // чата и возврате hydrateFromMain мог восстановить карточки.
-            const saRun = activeRuns.get(msg.chatId as string)
-            if (saRun) {
-              const agentId = msg.id as string
-              if (!saRun.bufferedLiveState.spawnedAgents.some(a => a.agentId === agentId)) {
-                saRun.bufferedLiveState.spawnedAgents = [...saRun.bufferedLiveState.spawnedAgents, {
-                  agentId,
-                  callId: msg.callId as string | undefined,
-                  task: msg.task as string,
-                  msgId: msg.msgId as string,
-                  model: msg.model as string | undefined,
-                  role: (msg.role as string | undefined) ?? 'implementer',
-                  ts: Date.now(),
-                }]
-              }
+            if (activeRuns.get(params.chatId) !== run || run.doneSent || msg.msgId !== run.msgId) return
+            const agentId = msg.id as string
+            if (!run.bufferedLiveState.spawnedAgents.some(a => a.agentId === agentId)) {
+              run.bufferedLiveState.spawnedAgents = [...run.bufferedLiveState.spawnedAgents, {
+                agentId,
+                callId: msg.callId as string | undefined,
+                task: msg.task as string,
+                msgId: run.msgId,
+                model: msg.model as string | undefined,
+                role: (msg.role as string | undefined) ?? 'implementer',
+                ts: Date.now(),
+              }]
             }
             win?.webContents.send('agent:spawn', {
               agentId: msg.id as string,
@@ -1756,8 +1763,8 @@ async function runChatSendScoped(
               isolation: msg.isolation as 'auto' | 'worktree' | 'none' | undefined,
               role: msg.role as string | undefined,
               onFileSnapshot: (snapshots) => {
-                const parentRun = activeRuns.get(msg.chatId as string)
-                if (parentRun && !parentRun.doneSent) {
+                const parentRun = activeRuns.get(params.chatId)
+                if (parentRun === run && !parentRun.doneSent) {
                   parentRun.liveSnapshots.push(...snapshots)
                   parentRun.checkpointDirty = true
                 }
@@ -1784,7 +1791,13 @@ async function runChatSendScoped(
               summary: spawnResult.summary,
               error: spawnResult.error,
             })
-          })()
+          })().catch((error: unknown) => {
+            if (activeRuns.get(params.chatId) !== run || run.doneSent) return
+            const message = error instanceof Error ? error.message : String(error)
+            try {
+              worker.postMessage({ type: 'spawn_agent_reply', replyId: msg.replyId, summary: '', error: message })
+            } catch { /* worker already stopped */ }
+          })
           break
         }
 

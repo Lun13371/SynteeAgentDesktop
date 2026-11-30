@@ -98,7 +98,7 @@ import { compactDividerCreatedAt, createCompactDivider, emitChatCompacted, getLi
 import {
   broadcastGoal, buildFinalIters, buildLiveIters, cancelledDelegatedStarts,
   
-  dismissPendingQuestions, drainQueue, emitQueueUpdate, failRunCleanup,
+  dismissPendingInteractions, drainQueue, emitQueueUpdate, failRunCleanup,
   
   setChatSendImpl, setChatStopImpl, updateForegroundBusy,
 } from './chatRunSupport'
@@ -569,9 +569,7 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
       // в фоне после «Стоп» и попадали в «Завершённые» с галочкой, хотя
       // запрос остановлен. Отменяем их первыми — пока запись родителя жива.
       agentManager.cancelRunningInChat(run.chatId)
-      // Висящие ask_user этого запуска больше некому отвечать — снимаем их с
-      // панели до флеша (иначе пользователь отвечал бы в убитый воркер).
-      dismissPendingQuestions(win, run)
+      dismissPendingInteractions(win, run)
       // Флешим накопленный прогресс — пользователь увидит частичный ответ,
       // сохранённый в историю. sendDone также сбрасывает activeRunMeta и
       // дрейнит очередь этого чата. usage не передаём — sendDone возьмёт
