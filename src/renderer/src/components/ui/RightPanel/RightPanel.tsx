@@ -662,7 +662,11 @@ export default function RightPanel({ open, onClose, focusAgentId, currentChatId,
                           <GitPanel key={workdir ?? 'no-workdir'} workdir={workdir} visible={gitPanelVisible} />
                         )}
                         {panelKind === 'session' && (
-                          <SessionChangesPanel key={currentChatId ?? 'no-chat'} chatId={currentChatId} />
+                          <SessionChangesPanel
+                            key={currentChatId ?? 'no-chat'}
+                            chatId={currentChatId}
+                            visible={open && pageVisible && tab === 'session'}
+                          />
                         )}
                         {panelKind === 'terminal' && (
                           <TerminalPanel currentChatId={currentChatId} />
