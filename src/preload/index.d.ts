@@ -577,9 +577,6 @@ declare const synteeAPI: {
              *  Несовместимые режимы (Ask/Plan/image) main отклоняет броском —
              *  renderer показывает причину в блоке оркестрации. */
             orchestration?: import("../shared/orchestration").OrchestrationSelection;
-          /** §resume — «Продолжить» с карточки прерванного рана: план и
-           *  список сделанного. Ран стартует сразу с исполнения. */
-          orchestrationResume?: import("../shared/orchestration").OrchestrationResume;
         }) => Promise<any>;
         delete: (chatId: string) => Promise<any>;
         rename: (chatId: string, title: string) => Promise<any>;
@@ -609,14 +606,9 @@ declare const synteeAPI: {
         getLastTurnChanges: (chatId: string) => Promise<import("../shared/types").LastTurnChanges | null>;
         getTurnChanges: (chatId: string, userMessageId?: string) => Promise<import("../shared/types").LastTurnChanges | null>;
         getSessionTurnChanges: (chatId: string) => Promise<Record<string, import("../shared/types").LastTurnChanges>>;
-        getCheckpointFileDiffs: (chatId: string, userMessageId: string) => Promise<Array<{
-            filePath: string;
-            original: string;
-            modified: string;
-            added: number;
-            deleted: number;
-            created: boolean;
-        }>>;
+        // Кумулятивные per-file диффы «Сессии»: только unified patch
+        // (+added/deleted/created/removed), без содержимого версий «до/после».
+        getCheckpointFileDiffs: (chatId: string, userMessageId: string) => Promise<import("../shared/types").CheckpointFileDiff[]>;
         undoLastTurnFiles: (chatId: string) => Promise<{
             restored?: number;
             failed?: string[];
@@ -870,6 +862,7 @@ declare const synteeAPI: {
             root: string;
             relPath?: string;
             maxEntries?: number;
+            showAll?: boolean;
         }) => Promise<any>;
         readFile: (params: {
             root: string;
@@ -881,8 +874,23 @@ declare const synteeAPI: {
             query: string;
             maxResults?: number;
             scopeId?: string;
+            showAll?: boolean;
         }) => Promise<any>;
         cancelSearch: (scopeId: string) => void;
+        watchDirectories: (params: {
+            root: string;
+            relPaths: string[];
+            scopeId: string;
+        }) => Promise<{
+            success: boolean;
+            watching: string[];
+            error?: string;
+        }>;
+        unwatchDirectories: (scopeId: string) => void;
+        onDirectoriesChanged: (cb: (payload: {
+            scopeId: string;
+            relPaths: string[];
+        }) => void) => () => Electron.IpcRenderer;
         writeFile: (params: {
             root: string;
             relPath: string;

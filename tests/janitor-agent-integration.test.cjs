@@ -39,6 +39,7 @@ const { PlanProgress } = load('src/core/context/planProgress.ts')
 const { Agent } = load('src/core/agent/Agent.ts', {
   '../context/planProgress': load('src/core/context/planProgress.ts'),
   './toolSchedule': load('src/core/agent/toolSchedule.ts'),
+  './subagentBatches': load('src/core/agent/subagentBatches.ts'),
   './mcpResultPages': load('src/core/agent/mcpResultPages.ts'),
   './deferredMcpTools': load('src/core/agent/deferredMcpTools.ts'),
   '../ai/AIClient': { AIClient: class {} },

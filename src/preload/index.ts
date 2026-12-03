@@ -639,10 +639,11 @@ const synteeAPI = {
     getLastTurnChanges: (chatId: string) => ipcRenderer.invoke('chat:getLastTurnChanges', chatId) as Promise<import('../shared/types').LastTurnChanges | null>,
     getTurnChanges: (chatId: string, userMessageId?: string) => ipcRenderer.invoke('chat:getTurnChanges', chatId, userMessageId) as Promise<import('../shared/types').LastTurnChanges | null>,
     getSessionTurnChanges: (chatId: string) => ipcRenderer.invoke('chat:getSessionTurnChanges', chatId) as Promise<Record<string, import('../shared/types').LastTurnChanges>>,
-    // getCheckpointFileDiffs — кумулятивные per-file диффы с содержимым «до/после»
-    // (diff-панель «Сессии»). Раньше не был проброшен через preload: панель
+    // getCheckpointFileDiffs — кумулятивные per-file диффы «Сессии»: только
+    // unified patch (+added/deleted/created/removed), без полного содержимого
+    // версий «до/после». Раньше не был проброшен через preload: панель
     // молча падала в fallback-парсинг step-диффов.
-    getCheckpointFileDiffs: (chatId: string, userMessageId: string) => ipcRenderer.invoke('chat:getCheckpointFileDiffs', chatId, userMessageId) as Promise<Array<{ filePath: string; original: string; modified: string; added: number; deleted: number; created: boolean }>>,
+    getCheckpointFileDiffs: (chatId: string, userMessageId: string) => ipcRenderer.invoke('chat:getCheckpointFileDiffs', chatId, userMessageId) as Promise<import('../shared/types').CheckpointFileDiff[]>,
     undoLastTurnFiles: (chatId: string) => ipcRenderer.invoke('chat:undoLastTurnFiles', chatId) as Promise<{ restored?: number; failed?: string[]; error?: string }>,
     undoFile: (chatId: string, path: string) => ipcRenderer.invoke('chat:undoFile', chatId, path) as Promise<{ success?: boolean; error?: string }>,
     // ── Undo файлов любого чекпоинта (правая панель «Сессия») ──
@@ -971,13 +972,28 @@ const synteeAPI = {
   // Файловый просмотрщик/редактор для правой панели и основной области
   fs: {
     getWorkdir: (chatId: string) => ipcRenderer.invoke('fs:getWorkdir', chatId),
-    listDirectory: (params: { root: string; relPath?: string; maxEntries?: number }) =>
+    // showAll:true — режим проводника проекта (все файлы, включая dot/system,
+    // без лимита 500). Без showAll — прежнее фильтрованное поведение.
+    listDirectory: (params: { root: string; relPath?: string; maxEntries?: number; showAll?: boolean }) =>
       ipcRenderer.invoke('fs:listDirectory', params),
     readFile: (params: { root: string; relPath: string; maxBytes?: number }) =>
       ipcRenderer.invoke('fs:readFile', params),
-    searchFiles: (params: { root: string; query: string; maxResults?: number; scopeId?: string }) =>
+    searchFiles: (params: { root: string; query: string; maxResults?: number; scopeId?: string; showAll?: boolean }) =>
       ipcRenderer.invoke('fs:searchFiles', params),
     cancelSearch: (scopeId: string) => ipcRenderer.send('fs:cancelSearch', scopeId),
+    // Watcher видимых папок дерева: один fs.watch на папку (не рекурсивно).
+    // Вызывать при изменении набора раскрытых папок; ответ — какие папки
+    // реально отслеживаются. Чистка — unwatchDirectories(scopeId).
+    watchDirectories: (params: { root: string; relPaths: string[]; scopeId: string }) =>
+      ipcRenderer.invoke('fs:watchDirectories', params) as Promise<{ success: boolean; watching: string[]; error?: string }>,
+    unwatchDirectories: (scopeId: string) => ipcRenderer.send('fs:unwatchDirectories', scopeId),
+    // Подписка на изменения отслеживаемых папок. Payload:
+    // { scopeId, relPaths } — перечитать только эти папки.
+    onDirectoriesChanged: (cb: (payload: { scopeId: string; relPaths: string[] }) => void) => {
+      const handler = (_e: unknown, payload: unknown) => cb(payload as { scopeId: string; relPaths: string[] })
+      ipcRenderer.on('fs:directoriesChanged', handler)
+      return () => ipcRenderer.removeListener('fs:directoriesChanged', handler)
+    },
     writeFile: (params: { root: string; relPath: string; content: string }) =>
       ipcRenderer.invoke('fs:writeFile', params),
     checkFilesExist: (params: { root: string; relPaths: string[] }) =>

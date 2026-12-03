@@ -5,7 +5,7 @@ export const AGENT_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'spawn_agent',
-      description: 'Launch a sub-agent for a subtask with a clean context. Blocks the turn until completion, returns a full summary (what was done, changed files, diffs, executed commands — NOT truncated). For 2+ genuinely independent areas, prefer 2+ spawn_agent calls in the SAME assistant response so they run in parallel; for large multi-module tasks normally launch 2-3 specialized agents. maxParallelSubAgents is only a concurrency ceiling, not a target. Use your own tools for small local or strictly sequential tasks. The sub-agent already gets the parent context, so do not duplicate it. The task must be self-contained. Up to the configured maximum agents can run in parallel, then a queue.',
+      description: 'Launch a sub-agent for a subtask with a clean context. Blocks the turn until completion, returns a full summary (what was done, changed files, diffs, executed commands — NOT truncated). For 2+ genuinely independent areas, prefer 2+ spawn_agent calls in the SAME assistant response so they run in parallel; for large multi-module tasks normally launch 2-3 specialized agents. maxParallelSubAgents is only a concurrency ceiling, not a target. Use your own tools for small local or strictly sequential tasks. The sub-agent already gets the parent context, so do not duplicate it. The task must be self-contained. The concurrency limit is global across chats. If all slots are taken, the call returns an immediate error; it does not queue.',
       parameters: {
         type: 'object',
         properties: {
@@ -15,7 +15,7 @@ export const AGENT_TOOL_SCHEMAS = [
             enum: ['researcher', 'deep-researcher', 'editor', 'implementer', 'reviewer'],
             description: 'Sub-agent role determines available tools and built-in system prompt. researcher — read-only code investigation (no edits, no commands); deep-researcher — read-only + web search/HTTP for external research; editor — read + edit files (no run_command, verify via get_diagnostics); implementer — full capabilities (read + edit + run_command, default); reviewer — read-only code review. Choose the most restrictive role that can accomplish the task.',
           },
-          isolation: { type: 'string', enum: ['auto', 'worktree', 'none'], description: 'Sub-agent file isolation. auto (default) — worktree only if there is a parallel sub-agent on this workdir, otherwise shared (sees parent WIP); worktree — always a separate git worktree from HEAD (for independent tasks: the sub-agent does not see the parent uncommitted edits, the delta is merged via git apply --3way); none — explicitly write to the parent workdir (only for dependent/read-only tasks). Non-git workdir always falls back to shared.' },
+          isolation: { type: 'string', enum: ['auto', 'worktree', 'none'], description: 'Sub-agent file isolation. auto — use a worktree for a writing role if another writer is already active in that workdir; otherwise share the parent workdir (sees uncommitted edits). worktree — request a separate git worktree from HEAD; changes are merged back via git apply --3way. none — share the parent workdir; avoid overlapping edits to the same files. If worktree creation is unavailable, the agent runs in the shared workdir and reports the fallback.' },
         },
         required: ['task'],
       },

@@ -724,6 +724,10 @@ export default function App() {
             useRightPanelTabsStore.getState().restorePanels(v as RightPanelTab[])
           }
         }).catch(() => {})
+        // Восстанавливаем порядок табов правой панели (панели + файлы)
+        window.syntee.settings.get('rpTabOrder').then((v: unknown) => {
+          useRightPanelTabsStore.getState().restoreTabOrder(v)
+        }).catch(() => {})
         if (typeof glassBlur === 'number') st.setGlassBlur(glassBlur)
         if (density) st.setDensity(density as any)
         if (accentGradient) st.setAccentGradient(accentGradient as any)

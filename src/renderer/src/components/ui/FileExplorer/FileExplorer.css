@@ -5,8 +5,10 @@
   width: 100%;
   overflow: hidden;
   background: var(--bg-primary);
+  font-size: 12px;
 }
 
+/* ── Пустые / ошибочные состояния ─────────────────────────────────── */
 .file-explorer--empty {
   flex-direction: column;
   align-items: center;
@@ -49,6 +51,7 @@
   color: white;
 }
 
+/* ── Каркас дерева ────────────────────────────────────────────────── */
 .file-explorer__tree {
   flex: 1;
   min-width: 0;
@@ -63,57 +66,79 @@
 .file-explorer__tree-header {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
+  gap: 2px;
+  padding: 4px 6px 4px 4px;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
-  font-size: 11px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  color: var(--text-tertiary, var(--text-secondary));
+  min-height: 28px;
+}
+
+/* Корень проекта — кликабельная строка (сворачивает всё дерево) */
+.file-explorer__root {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  padding: 2px 4px;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  cursor: pointer;
+  text-align: left;
+  font-family: var(--font-family);
+  transition: background var(--transition, 0.1s ease);
+}
+
+.file-explorer__root:hover {
+  background: var(--overlay-3);
 }
 
 .file-explorer__root-name {
   flex: 1;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.file-explorer__refresh {
-  background: transparent;
-  border: none;
-  padding: 4px;
-  cursor: pointer;
-  color: var(--text-secondary);
-  border-radius: var(--radius-sm);
+.file-explorer__icon-btn {
   display: flex;
   align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
   transition: background var(--transition, 0.15s ease), color var(--transition, 0.15s ease);
 }
 
-.file-explorer__refresh:hover {
+.file-explorer__icon-btn:hover {
   background: var(--bg-tertiary);
   color: var(--accent);
 }
 
-.file-explorer__tree-body {
-  flex: 1;
-  overflow: auto;
-  padding: 4px 0;
-  min-height: 0;
+.file-explorer__icon-btn--active {
+  background: var(--accent-bg);
+  color: var(--accent);
 }
 
-/* ── Search / Filter ────────────────────────────────────────────── */
+/* ── Поиск (простой, опциональный) ────────────────────────────────── */
 .file-explorer__search {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px 6px;
+  padding: 5px 8px;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
@@ -160,35 +185,55 @@
   color: var(--text-primary);
 }
 
-.file-tree-node {
-  display: flex;
-  flex-direction: column;
+/* ── Тело дерева ──────────────────────────────────────────────────── */
+.file-explorer__tree-body {
+  flex: 1;
+  overflow: auto;
+  padding: 2px 0 6px;
+  min-height: 0;
+  contain: layout paint;
 }
 
-.file-tree-node__children {
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
+.file-explorer__vlist {
+  position: relative;
+  width: 100%;
 }
 
+.file-explorer__notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.35;
+  flex-shrink: 0;
+}
+
+.file-explorer__notice--error {
+  color: var(--danger, #f87171);
+}
+
+/* ── Строка дерева (VS Code-ish, компактная) ──────────────────────── */
 .file-tree-item {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 8px 2px 4px;
+  width: 100%;
+  height: 100%;
+  padding: 0 8px 0 6px;
   background: transparent;
   border: none;
   border-left: 2px solid transparent;
   color: var(--text-primary);
   font-size: 12px;
   font-family: var(--font-family);
+  line-height: 1;
   cursor: pointer;
   text-align: left;
-  width: 100%;
-  min-height: 22px;
-  transition: background var(--transition, 0.1s ease);
+  white-space: nowrap;
   user-select: none;
-  position: relative;
+  transition: background var(--transition, 0.1s ease);
 }
 
 .file-tree-item:hover {
@@ -198,57 +243,48 @@
 .file-tree-item--selected {
   background: var(--overlay-4);
   border-left-color: var(--accent);
-  color: var(--text-primary);
 }
 
 .file-tree-item--selected:hover {
   background: var(--overlay-5);
 }
 
-.file-tree-item__spacer {
-  width: 14px;
-  display: inline-block;
-  flex-shrink: 0;
+.file-tree-item--active .file-tree-item__name {
+  color: var(--accent);
 }
 
-.file-tree-item__type-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
+.file-tree-item__chev {
   flex-shrink: 0;
-  display: inline-block;
+  width: 12px;
 }
 
-/* VS Code-style indentation guide lines */
-.file-tree-item::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  background: var(--overlay-2);
-  pointer-events: none;
-}
-.file-tree-item:hover::before {
-  background: var(--overlay-3);
+.file-tree-item__chev-spacer {
+  width: 12px;
+  flex-shrink: 0;
+  display: inline-block;
 }
 
 .file-tree-item__name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  flex: 1;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
-.file-tree-empty {
-  padding: 4px 8px;
-  font-size: 11px;
-  color: var(--text-tertiary, #777);
-  font-style: italic;
+/* Подсказка «где лежит» — для результатов поиска */
+.file-tree-item__path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 10px;
+  color: var(--text-muted);
+  opacity: 0.8;
 }
 
-/* Badge для файлов открытых в редакторе */
+/* Badge для файлов, открытых в редакторе */
 .file-tree-item__open-badge {
   width: 6px;
   height: 6px;
@@ -256,9 +292,17 @@
   background: var(--accent-color, #60a5fa);
   flex-shrink: 0;
   margin-left: auto;
-  margin-right: 4px;
 }
 
-.file-tree-item--active {
-  color: var(--accent-color, #60a5fa);
+/* ── Шапка контекстного меню (путь) ───────────────────────────────── */
+.file-ctx-label {
+  padding: 4px 10px 6px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--border);
+  font-size: 10px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
 }

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { structuredPatch } from 'diff'
 import type { DiffOnMount } from '@monaco-editor/react'
 import type { ParsedFileDiff } from '../../../utils/diffParser'
 import AppIcon from '../AppIcon/AppIcon'
@@ -13,11 +14,81 @@ interface Props {
   onToggleSplit: () => void
 }
 
+/** Строк контекста вокруг каждой правки — как в git diff. */
+const CONTEXT_LINES = 3
+/** Очень большие файлы не сжимаем в рендерере — панель откроется медленно. */
+const MAX_CONDENSE_CHARS = 150_000
+
+export interface CondensedDiff {
+  original: string
+  modified: string
+  /** Сколько блоков правок осталось после сжатия. */
+  hunks: number
+}
+
+/**
+ * Сжимает версии файла до самих правок: оставляет hunks с CONTEXT_LINES
+ * строками контекста, а пропущенные куски заменяет метками с реальными
+ * номерами строк. Monaco получает компактный текст, поэтому в панели видно
+ * изменение, а не файл целиком.
+ *
+ * null — сжимать нечего (версии совпадают) или файл слишком большой.
+ */
+export function condenseToChanges(original: string, modified: string): CondensedDiff | null {
+  if (original === modified) return null
+  if (original.length + modified.length > MAX_CONDENSE_CHARS) return null
+  const { hunks } = structuredPatch('', '', original, modified, '', '', { context: CONTEXT_LINES })
+  if (!hunks.length) return null
+
+  const before: string[] = []
+  const after: string[] = []
+  // Реальные номера строк на границах пропущенных кусков.
+  let originalLine = 1
+  let modifiedLine = 1
+
+  hunks.forEach((hunk, index) => {
+    if (index === 0 && hunk.oldStart > 1) {
+      before.push(`// ... строки 1–${hunk.oldStart - 1}`)
+      after.push(`// ... строки 1–${hunk.newStart - 1}`)
+    } else if (index > 0) {
+      before.push(`// ... строки ${originalLine}–${hunk.oldStart - 1}`)
+      after.push(`// ... строки ${modifiedLine}–${hunk.newStart - 1}`)
+    }
+
+    for (const line of hunk.lines) {
+      // "\ No newline at end of file" — служебная строка патча, не контент.
+      if (line.startsWith('\\')) continue
+      const text = line.slice(1)
+      if (line.startsWith('-')) before.push(text)
+      else if (line.startsWith('+')) after.push(text)
+      else {
+        before.push(text)
+        after.push(text)
+      }
+    }
+
+    originalLine = hunk.oldStart + hunk.oldLines
+    modifiedLine = hunk.newStart + hunk.newLines
+  })
+
+  const originalLines = original.split('\n').length
+  const modifiedLines = modified.split('\n').length
+  if (originalLine <= originalLines) before.push(`// ... строки ${originalLine}–${originalLines}`)
+  if (modifiedLine <= modifiedLines) after.push(`// ... строки ${modifiedLine}–${modifiedLines}`)
+
+  return { original: before.join('\n'), modified: after.join('\n'), hunks: hunks.length }
+}
+
 export default function SessionReviewDiff({ diff, light, canSplit, split, onToggleSplit }: Props) {
   const editorRef = useRef<Parameters<DiffOnMount>[0] | null>(null)
   const subscriptionRef = useRef<{ dispose: () => void } | null>(null)
   const [changeCount, setChangeCount] = useState(0)
   const sideBySide = canSplit && split
+
+  const condensed = useMemo(
+    () => condenseToChanges(diff.original, diff.modified),
+    [diff.original, diff.modified],
+  )
 
   useEffect(() => () => {
     subscriptionRef.current?.dispose()
@@ -53,8 +124,8 @@ export default function SessionReviewDiff({ diff, light, canSplit, split, onTogg
       {sideBySide && <div className="session-review__diff-labels" aria-hidden="true"><span>До</span><span>После</span></div>}
       <div className="session-review__editor">
         <SafeDiffEditor
-          original={diff.original}
-          modified={diff.modified}
+          original={condensed?.original ?? diff.original}
+          modified={condensed?.modified ?? diff.modified}
           language={getLanguage(diff.filePath)}
           theme={light ? 'light' : 'vs-dark'}
           onMount={onMount}
@@ -69,7 +140,14 @@ export default function SessionReviewDiff({ diff, light, canSplit, split, onTogg
             useInlineViewWhenSpaceIsLimited: false,
             renderIndicators: true,
             experimental: { useTrueInlineView: true },
-            hideUnchangedRegions: { enabled: true, contextLineCount: 3 },
+            // Контент уже сжат до правок; схлопывание остаётся страховкой для
+            // случая, когда пришлось показать файл целиком (слишком большой).
+            hideUnchangedRegions: {
+              enabled: !condensed,
+              contextLineCount: CONTEXT_LINES,
+              minimumLineCount: CONTEXT_LINES,
+              revealLineCount: 10,
+            },
             scrollBeyondLastLine: false,
             wordWrap: 'on',
             diffWordWrap: 'on',

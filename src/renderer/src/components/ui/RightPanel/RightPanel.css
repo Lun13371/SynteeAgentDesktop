@@ -89,6 +89,18 @@
 .right-panel__tabs::-webkit-scrollbar { display: none; }
 
 /* ── Unified tab (panels + files in one row) ── */
+/* Список табов — Reorder.Group (framer-motion). Позиция relative нужна,
+   чтобы z-index перетаскиваемого таба работал поверх соседей. */
+.rp-tabs-list {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  height: 100%;
+  flex: 0 0 auto;
+  overflow: visible;
+  position: relative;
+}
+
 .rp-tab {
   display: flex;
   align-items: center;
@@ -106,6 +118,7 @@
   white-space: nowrap;
   flex-shrink: 0;
   position: relative;
+  user-select: none;
   transition: color var(--transition, 0.15s ease), background var(--transition, 0.15s ease);
 }
 
@@ -357,7 +370,7 @@
   border-color: var(--accent);
 }
 
-/* ── File view: редактор слева + tree справа ── */
+/* Одно дерево для вкладки «Файлы» и редактора. */
 .rp-file-view {
   display: flex;
   flex: 1;
@@ -366,25 +379,84 @@
 }
 
 .rp-tree-sidebar {
-  border-left: 1px solid var(--border);
+  display: flex;
+  flex: 1;
+  flex-direction: column;
   min-width: 0;
   overflow: hidden;
+}
+
+.rp-tree-sidebar > .file-explorer {
+  flex: 1;
+  min-height: 0;
+}
+
+.rp-tree-sidebar--split {
+  flex: 0 0 auto;
 }
 
 .rp-file-view__editor {
+  display: flex;
+  flex: 1;
   min-width: 0;
   overflow: hidden;
 }
 
-/* ── Drag-and-drop табов ── */
-.rp-tab--dragging {
-  opacity: 0.4;
+.rp-file-view[hidden],
+.rp-tree-sidebar[hidden],
+.rp-file-view__editor[hidden] {
+  display: none;
 }
 
-.rp-tab[draggable="true"] {
-  cursor: grab;
+.rp-file-divider {
+  flex: 0 0 5px;
+  cursor: col-resize;
+  touch-action: none;
+  background: linear-gradient(90deg, var(--border) 1px, transparent 1px);
 }
 
-.rp-tab[draggable="true"]:active {
+.rp-file-divider:hover,
+.rp-file-divider:focus-visible {
+  background: var(--accent-subtle, var(--overlay-4));
+}
+
+.rp-file-back {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 7px;
+  padding: 7px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  text-align: left;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.rp-file-back:hover {
+  color: var(--text-primary);
+  background: var(--overlay-3);
+}
+
+.rp-file-back > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-file-loader {
+  display: grid;
+  flex: 1;
+  place-items: center;
+}
+
+/* ── Drag-reorder табов (framer-motion Reorder) ── */
+/* Перетаскиваемый таб получает z-index через motion (x/y !== 0) — этого
+   достаточно, чтобы он был поверх соседей. Курсор grab — только при захвате,
+   чтобы hover/клик по табу оставались привычными (pointer). */
+.rp-tabs-list .rp-tab:active {
   cursor: grabbing;
 }

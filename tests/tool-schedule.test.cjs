@@ -5,10 +5,15 @@ const fs = require('node:fs')
 const path = require('node:path')
 const ts = require('typescript')
 
-const source = fs.readFileSync(path.join(__dirname, '../src/core/agent/toolSchedule.ts'), 'utf8')
-const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
-const scheduler = {}
-new Function('require', 'exports', js)(require, scheduler)
+function load(name) {
+  const source = fs.readFileSync(path.join(__dirname, `../src/core/agent/${name}.ts`), 'utf8')
+  const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
+  const exports = {}
+  new Function('require', 'exports', js)(require, exports)
+  return exports
+}
+const scheduler = load('toolSchedule')
+const { runWithSubagentBatches } = load('subagentBatches')
 const call = (name, args = {}) => ({ fn: { name }, args })
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
@@ -36,12 +41,14 @@ test('independent reads overlap while a write, plugin, MCP and command remain or
   await run
 })
 
-test('adjacent sub-agents overlap, with reads and writes kept outside the batch', async () => {
+test('adjacent sub-agents bypass the scheduler but keep barriers around other tools', async () => {
   const calls = [call('read_file', { path: 'a' }), call('spawn_agent'), call('spawn_agent'), call('write_file'), call('spawn_agent')]
   const pending = new Map()
-  const run = scheduler.runOrderedTools(calls, process.cwd(), item => new Promise(resolve => {
-    pending.set(calls.indexOf(item), resolve)
-  }))
+  const execute = item => new Promise(resolve => { pending.set(calls.indexOf(item), resolve) })
+  const run = runWithSubagentBatches(calls, tools => {
+    assert.ok(tools.every(item => item.fn.name !== 'spawn_agent'))
+    return scheduler.runOrderedTools(tools, process.cwd(), execute)
+  }, execute)
   await tick()
   assert.deepEqual([...pending.keys()], [0])
   pending.get(0)()

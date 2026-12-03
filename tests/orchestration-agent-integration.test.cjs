@@ -79,6 +79,7 @@ function harness(responses, options = {}) {
   }
   const { Agent } = loadAgent({
     './toolSchedule': loadTsModule('src/core/agent/toolSchedule.ts'),
+    './subagentBatches': loadTsModule('src/core/agent/subagentBatches.ts'),
     './mcpResultPages': loadTsModule('src/core/agent/mcpResultPages.ts'),
     './deferredMcpTools': loadTsModule('src/core/agent/deferredMcpTools.ts'),
     './orchestration': loadTsModule('src/core/agent/orchestration.ts'),

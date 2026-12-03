@@ -1,7 +1,7 @@
 import { app, BrowserWindow, ipcMain } from 'electron'
 import { Worker } from 'worker_threads'
 import { attachBrowserWorkerBroker, disposeBrowserWorkerBroker } from '../../core/agent/browserWorkerBroker'
-import { join } from 'path'
+import { join, resolve } from 'path'
 import type Store from 'electron-store'
 import type { ChatMode } from '../../shared/types'
 import { getToolSchemas } from '../../core/tools'
@@ -30,7 +30,6 @@ import { saveSubagent, loadAllSubagents, loadSubagentOverview, deleteSubagentsBy
 import type { SubagentOverviewItem } from '../../shared/types/subagentOverview'
 import { getChatBrowserMode } from '../../core/db/chats'
 import { getSubagentRole, buildSubagentSystemPrompt } from '../../shared/subagent-roles'
-import { pickNextAdmissible, roleWritesFiles, workdirKey, type QueueItem } from './agentQueue'
 import { buildSubagentMapGuidance } from '../../shared/codeNavigationGuidance'
 import { stripFinalMarkers } from '../../shared/finalAnswer'
 import { activeRuns, confirmCallbacks, questionCallbacks } from '../ipc/chatShared'
@@ -90,8 +89,8 @@ function resolveSubagentModelAssignment(
  *                WIP родителя; безопасно только при отсутствии параллелизма.
  * - 'worktree' — отдельный git worktree от HEAD родителя; дельта сливается
  *                обратно через `git apply --3way` после завершения.
- * - 'auto'     — 'worktree' если уже есть pending/running суб-агент на этом
- *                workdir (реальный параллелизм), иначе 'none'.
+ * - 'auto'     — 'worktree' для пишущей роли, если в той же папке уже
+ *                допущен другой пишущий агент, иначе 'none'.
  */
 export type IsolationMode = 'auto' | 'worktree' | 'none'
 
@@ -145,11 +144,7 @@ export interface AgentRecord {
   thinkingMs?: number
   /** Live-статус агента ("Думаю...", "Анализирую...", "Rate limit — жду 3с..."). */
   statusText?: string
-  /**
-   * §очередь — роль может менять файлы рабочего дерева. Не персистится:
-   * выводится из role allowlist при spawn и используется только для допуска
-   * к запуску (пишущие агенты одной общей папки не запускаются одновременно).
-   */
+  /** Возможность менять файлы; используется только для auto-изоляции. */
   writesFiles?: boolean
 }
 
@@ -178,35 +173,20 @@ export interface SubagentContext {
   isolation?: IsolationMode
 }
 
-/**
- * §очередь — запись в глобальной FIFO-очереди запуска.
- *
- * `spawn()` больше не отказывает при достижении лимита параллельности: вызов
- * ставится в очередь и стартует, когда освобождается слот и (для пишущих
- * агентов в общей папке) когда в этой папке не осталось другого писателя.
- * `prepared` = режим изоляции резолвнут и worktree (если нужен) уже создан.
- */
-interface QueuedSpawn {
-  record: AgentRecord
-  subStoreData: Record<string, unknown>
-  context?: SubagentContext
-  onFileSnapshot?: (snapshots: Array<{ path: string; contentBefore: string | null }>) => void
-  /** Запрошенный режим изоляции (до резолва 'auto'). */
-  isolationRequest: IsolationMode
-  prepared: boolean
-  resolve: (result: { summary: string; error?: string }) => void
+const SUBAGENT_CANCELLED = 'Суб-агент отменен пользователем'
+const WRITE_TOOLS = new Set(['edit_file', 'write_file', 'run_command'])
+
+function workdirKey(workdir?: string): string {
+  const absolute = resolve(workdir ?? process.cwd())
+  return process.platform === 'win32' ? absolute.toLowerCase() : absolute
 }
 
 class AgentManager {
   private agents = new Map<string, AgentRecord>()
   private workers = new Map<string, Worker>()
-  /** §очередь — глобальная FIFO-очередь ожидающих запуска суб-агентов. */
-  private spawnQueue: QueuedSpawn[] = []
-  /** Защита от параллельных проходов pumpQueue (он async из-за prep). */
-  private pumping = false
-  // Hold slots through worker startup, termination and worktree merge-back.
+  // Hold global slots through worker startup, termination and worktree merge-back.
   private admitted = new Map<string, AgentRecord>()
-  private terminating = new Map<string, Promise<number>>()
+  private terminating = new Map<string, Promise<void>>()
   /** Throttle: последний broadcast thinking_token (мс). */
   private _lastThinkingBroadcast = 0
   /** Throttle: последний broadcast token (стриминг result). */
@@ -449,222 +429,48 @@ class AgentManager {
     ).length
   }
 
-  /**
-   * Число pending+running суб-агентов на данном workdir. Считаем и 'pending'
-   * (между agents.set и переходом в 'running' есть окно) — это закрывает TOCTOU:
-   * второй spawn, проверяя count в той же синхронной секции, где делает set,
-   * видит первого ещё до старта его worker'а.
-   */
-  getRunningCountByWorkdir(workdir: string, excludeId?: string): number {
-    return this.getAll().filter(a =>
-      (a.status === 'pending' || a.status === 'running') &&
-      a.workdir === workdir &&
-      a.id !== excludeId
-    ).length
+  /** Auto isolation is a preference, not a launch restriction. */
+  private resolveIsolation(request: IsolationMode, record: AgentRecord): 'worktree' | 'none' {
+    if (request !== 'auto') return request
+    if (!record.workdir || !record.writesFiles) return 'none'
+    const key = workdirKey(record.workdir)
+    return [...this.admitted.values()].some(other => other.writesFiles && workdirKey(other.workdir) === key)
+      ? 'worktree'
+      : 'none'
   }
 
-  /**
-   * §очередь — снимок агента для политики допуска (см. agentQueue.ts).
-   * Изолированным считается только агент с реально созданным worktree:
-   * 'worktree' без worktreeInfo — это провалившийся fallback на общую папку.
-   */
-  private queueItemOf(record: AgentRecord): QueueItem {
-    return {
-      id: record.id,
-      workdir: record.workdir,
-      isolationMode: record.isolationMode,
-      isolated: !!record.worktreeInfo,
-      writesFiles: record.writesFiles ?? true,
-    }
-  }
-
-  private activeQueueItems(): QueueItem[] {
-    return Array.from(this.admitted.values(), record => this.queueItemOf(record))
-  }
-
-  /**
-   * §очередь — есть ли в этой папке работающий ПИШУЩИЙ агент в общей папке.
-   * Только 'running': ожидающие в FIFO не должны заставлять первого агента
-   * уходить в worktree — иначе 'auto' почти всегда давал бы worktree и
-   * «последовательный агент видит WIP родителя» перестало бы работать.
-   * Ожидающих пишущих в той же папке и так разводит допуск (canAdmit).
-   */
-  private hasRunningSharedWriter(workdir: string, excludeId?: string): boolean {
-    for (const record of this.admitted.values()) {
-      if (record.id === excludeId) continue
-      if (workdirKey(record.workdir) !== workdirKey(workdir)) continue
-      const item = this.queueItemOf(record)
-      if (item.writesFiles && !(item.isolationMode === 'worktree' && item.isolated)) return true
-    }
-    return false
-  }
-
-  /**
-   * §очередь — глобальная FIFO-очередь запуска. Вызывается после любого
-   * изменения, которое может освободить слот: enqueue, завершение агента,
-   * отмена, prep. Пока идёт один проход (в т.ч. await на создании worktree),
-   * повторные вызовы ничего не делают — цикл сам дойдёт до новых записей.
-   */
-  private async pumpQueue(): Promise<void> {
-    if (this.pumping) return
-    this.pumping = true
-    try {
-      for (;;) {
-        if (this.spawnQueue.length === 0) return
-        const maxParallel = Math.max(1, Math.floor(this.getMaxParallel()) || 1)
-        const active = this.activeQueueItems()
-        if (active.length >= maxParallel) return
-
-        // Допускаем ТОЛЬКО подготовленные записи: у неподготовленной ещё не
-        // резолвнут режим изоляции и нет worktree — старт означал бы запуск в
-        // общей папке без защиты.
-        const prepared = this.spawnQueue.filter(item => item.prepared)
-        const index = pickNextAdmissible(
-          prepared.map(item => this.queueItemOf(item.record)),
-          active,
-          maxParallel,
-        )
-        if (index >= 0) {
-          const item = prepared[index]
-          this.spawnQueue.splice(this.spawnQueue.indexOf(item), 1)
-          this.startQueued(item)
-          continue
-        }
-
-        // Никто из подготовленных не проходит (папка занята писателем).
-        // Готовим следующего в FIFO — иначе read-only агент, стоящий за
-        // заблокированным писателем, ждал бы его завершения впустую.
-        // Цикл ограничен числом неподготовленных записей.
-        const unprepared = this.spawnQueue.find(item => !item.prepared)
-        if (!unprepared) return
-        try {
-          await this.prepareQueued(unprepared)
-        } catch (error) {
-          this.removeFromQueue(unprepared.record.id)
-          const record = unprepared.record
-          const message = error instanceof Error ? error.message : String(error)
-          unprepared.resolve({ summary: '', error: message })
-          if (!this.isCancelled(record)) {
-            record.status = 'error'
-            record.error = message
-            record.finishedAt = Date.now()
-            await this.finalizeWorktreeOnError(record)
-            this.persistNow(record)
-          }
-        }
-      }
-    } finally {
-      this.pumping = false
-    }
-  }
-
-  /**
-   * §очередь — резолв режима изоляции и создание worktree ДО старта worker'а.
-   *
-   * 'auto' резолвится здесь, а не в spawn(): решение зависит от того, кто
-   * реально работает в этой папке в момент запуска. Иначе два пишущих агента,
-   * поставленных в очередь одним ответом модели, оба получали 'none' и
-   * затирали правки друг друга.
-   */
-  private async prepareQueued(item: QueuedSpawn): Promise<void> {
-    const { record } = item
-    if (this.isCancelled(record)) {
-      this.removeFromQueue(record.id)
-      item.resolve({ summary: '', error: 'Суб-агент отменен пользователем' })
-      return
-    }
-    const workdir = record.workdir
-    const request = item.isolationRequest
-    let mode: 'worktree' | 'none' = request === 'worktree' ? 'worktree' : 'none'
-    if (request === 'auto' && workdir) {
-      // Read-only роль в общей папке никому не мешает — worktree ей не нужен.
-      // Пишущей роли изоляция нужна, только если в папке уже есть другой
-      // ПИШУЩИЙ агент (read-only сосед не конфликтует).
-      mode = record.writesFiles !== false && this.hasRunningSharedWriter(workdir, record.id)
-        ? 'worktree'
-        : 'none'
-    }
-    record.isolationMode = mode
-    item.prepared = true
-
-    if (mode !== 'worktree' || !workdir) {
-      this.persist(record)
-      this.broadcast('agent:update', record)
+  private async prepareWorktree(record: AgentRecord): Promise<void> {
+    if (record.isolationMode !== 'worktree') return
+    if (!record.workdir) {
+      record.isolationMode = 'none'
+      record.isolationFallback = 'not-git'
       return
     }
     try {
-      const info = await createSubagentWorktree(workdir, record.id)
+      const info = await createSubagentWorktree(record.workdir, record.id)
       if (info) {
         record.worktreeInfo = info
       } else {
-        // не-git → shared, как и без изоляции
         record.isolationMode = 'none'
         record.isolationFallback = 'not-git'
       }
-    } catch (e: any) {
-      // Не удалось создать worktree (git error, нет прав и т.п.) — fallback на
-      // shared, чтобы суб-агент хотя бы запустился. Логируем для диагностики.
+    } catch (error) {
       record.isolationMode = 'none'
       record.isolationFallback = 'error'
-      console.warn(`[AgentManager] worktree creation failed for ${record.id} (fallback to shared): ${e.message}`)
+      console.warn(`[AgentManager] worktree creation failed for ${record.id} (fallback to shared): ${error}`)
     }
-    if (this.isCancelled(record)) {
-      this.removeFromQueue(record.id)
-      if (record.worktreeInfo && record.workdir) {
-        try { await discardWorktree(record.workdir, record.worktreeInfo) } catch { /* noop */ }
-      }
-      item.resolve({ summary: '', error: 'Суб-агент отменен пользователем' })
-      return
-    }
-    this.persist(record)
-    this.broadcast('agent:update', record)
   }
 
-  private removeFromQueue(id: string): void {
-    this.spawnQueue = this.spawnQueue.filter(item => item.record.id !== id)
-  }
-
-  /**
-   * §очередь — отменён ли агент. Отдельный метод, а не инлайн-сравнение:
-   * TypeScript сужает тип `record.status` после первой проверки и считает
-   * повторную сверку с 'cancelled' (после await) ошибкой TS2367.
-   */
   private isCancelled(record: AgentRecord): boolean {
     return record.status === 'cancelled'
   }
 
-  /** Reserve the slot before any async worker setup. */
-  private startQueued(item: QueuedSpawn): void {
-    const { record } = item
-    if (this.isCancelled(record)) {
-      item.resolve({ summary: '', error: 'Суб-агент отменен пользователем' })
-      return
-    }
-    this.admitted.set(record.id, record)
-    record.statusText = 'Подготовка к запуску'
-    void (async () => {
-      try {
-        this.persist(record)
-        this.broadcast('agent:update', record)
-        item.resolve(await this._runWorker(record, item.subStoreData, item.context, item.onFileSnapshot))
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        item.resolve({ summary: '', error: message })
-        if (!this.isCancelled(record)) {
-          record.status = 'error'
-          record.error = message
-          record.finishedAt = Date.now()
-          await this.finalizeWorktreeOnError(record)
-          this.persistNow(record)
-          this.broadcast('agent:update', record)
-        }
-      } finally {
-        await this.terminating.get(record.id)?.catch(() => {})
-        this.terminating.delete(record.id)
-        this.admitted.delete(record.id)
-        void this.pumpQueue()
-      }
-    })()
+  private stopWorker(id: string, worker: Worker): Promise<void> {
+    disposeBrowserWorkerBroker(worker)
+    this.workers.delete(id)
+    const terminating = worker.terminate().then(() => {}, () => {})
+    this.terminating.set(id, terminating)
+    return terminating
   }
 
   /**
@@ -777,14 +583,7 @@ class AgentManager {
       ],
     }
 
-    const workdir = opts.context?.workdir
-    // Isolation: явный override > context > role default > 'auto'.
-    // Read-only роли (researcher/deep-researcher/reviewer) → 'none' (безопасно),
-    // пишущие (editor/implementer) → 'worktree' (защита от гонок).
-    // 'auto' резолвится в prepareQueued() — в момент реального запуска, а не
-    // здесь: иначе пачка spawn'ов из одного ответа модели вся получала 'none'.
-    const isolationRequest: IsolationMode = opts.isolation ?? opts.context?.isolation ?? roleDef.defaultIsolation
-
+    const isolationRequest = opts.isolation ?? opts.context?.isolation ?? roleDef.defaultIsolation
     const record: AgentRecord = {
       id: opts.id,
       parentId: opts.parentId,
@@ -797,35 +596,56 @@ class AgentManager {
       result: '',
       summary: '',
       createdAt: Date.now(),
-      workdir,
-      // Предварительное значение: prepareQueued() перезапишет его фактическим
-      // режимом (worktree может не создаться → fallback на 'none').
-      isolationMode: isolationRequest === 'worktree' ? 'worktree' : 'none',
+      workdir: opts.context?.workdir,
+      isolationMode: 'none',
       role: roleDef.id,
-      writesFiles: roleWritesFiles(roleDef.allowedTools),
+      writesFiles: !roleDef.allowedTools.length || roleDef.allowedTools.some(tool => WRITE_TOOLS.has(tool)),
     }
 
-    this.agents.set(opts.id, record)
-    // §очередь — spawn больше не отказывает при достижении лимита: агент
-    // встаёт в FIFO-очередь и стартует, когда освободится слот (и, для пишущих
-    // ролей, когда в общей папке не останется другого писателя). 'pending' +
-    // statusText — live-статус в панели агентов.
-    record.statusText = 'В очереди'
-    this.persist(record)
-    this.broadcast('agent:update', record)
+    this.agents.set(record.id, record)
+    const maxParallel = Math.max(1, Math.floor(this.getMaxParallel()) || 1)
+    if (this.admitted.size >= maxParallel) {
+      record.status = 'error'
+      record.error = `Достигнут глобальный лимит параллельных суб-агентов (${maxParallel}). Повторите вызов после завершения одного из них.`
+      record.finishedAt = Date.now()
+      this.persistNow(record)
+      this.broadcast('agent:update', record)
+      return { summary: '', error: record.error }
+    }
 
-    return new Promise<{ summary: string; error?: string }>((resolve) => {
-      this.spawnQueue.push({
-        record,
-        subStoreData,
-        context: opts.context,
-        onFileSnapshot: opts.onFileSnapshot,
-        isolationRequest,
-        prepared: false,
-        resolve,
-      })
-      void this.pumpQueue()
-    })
+    // Resolve isolation and reserve the slot synchronously: sibling spawns see
+    // this reservation before starting their own setup, without waiting for it.
+    record.isolationMode = this.resolveIsolation(isolationRequest, record)
+    this.admitted.set(record.id, record)
+    record.statusText = 'Подготовка к запуску'
+    try {
+      this.persist(record)
+      this.broadcast('agent:update', record)
+      if (record.isolationMode === 'worktree' && !this.isCancelled(record)) await this.prepareWorktree(record)
+      if (this.isCancelled(record)) return { summary: '', error: SUBAGENT_CANCELLED }
+      return await this._runWorker(record, subStoreData, opts.context, opts.onFileSnapshot)
+    } catch (error) {
+      if (this.isCancelled(record)) return { summary: '', error: SUBAGENT_CANCELLED }
+      const message = error instanceof Error ? error.message : String(error)
+      record.status = 'error'
+      record.statusText = undefined
+      record.error = message
+      record.finishedAt = Date.now()
+      const worker = this.workers.get(record.id)
+      if (worker) await this.stopWorker(record.id, worker)
+      this.resolvers.get(record.id)?.({ summary: '', error: message })
+      await this.finalizeWorktreeOnError(record)
+      this.persistNow(record)
+      this.broadcast('agent:update', record)
+      return { summary: record.summary, error: message }
+    } finally {
+      await this.terminating.get(record.id)
+      this.terminating.delete(record.id)
+      if (this.isCancelled(record) && record.worktreeInfo && record.workdir) {
+        try { await discardWorktree(record.workdir, record.worktreeInfo) } catch { /* noop */ }
+      }
+      this.admitted.delete(record.id)
+    }
   }
 
   private async _runWorker(
@@ -836,15 +656,6 @@ class AgentManager {
   ): Promise<{ summary: string; error?: string }> {
     // §roles — получаем roleDef из record.role (roleDef из spawn здесь не виден).
     const roleDef = getSubagentRole(record.role)
-    // §очередь — режим изоляции и worktree уже подготовлены в prepareQueued()
-    // (до допуска к запуску). Здесь только проверяем отмену: cancel() ставит
-    // status='cancelled' синхронно.
-    if (this.isCancelled(record)) {
-      if (record.worktreeInfo && record.workdir) {
-        try { await discardWorktree(record.workdir, record.worktreeInfo) } catch { /* noop */ }
-      }
-      return { summary: '', error: 'Суб-агент отменен пользователем' }
-    }
     const effectiveWorkdir = record.worktreeInfo?.worktreePath ?? context?.workdir
     // §worktree — маппинг projectRoot → worktreePath для авто-перенаправления
     // путей мутирующих тулов суб-агента (см. Agent.worktreeMap).
@@ -878,7 +689,7 @@ class AgentManager {
     const briefingContinuity = assistantsSettingsSnapshot.enabled && assistantsSettingsSnapshot.briefingEnabled
       ? await getBriefingContinuityWithin(effectiveWorkdir)
       : ''
-    if (this.isCancelled(record)) return { summary: '', error: 'Суб-агент отменен пользователем' }
+    if (this.isCancelled(record)) return { summary: '', error: SUBAGENT_CANCELLED }
 
     return new Promise((resolvePromise) => {
       const workerPath = join(__dirname, 'ai-worker.js')
@@ -903,7 +714,6 @@ class AgentManager {
         }
         pendingRequests.clear()
         resolvePromise(result)
-        // startQueued releases admission after worker and merge-back settle.
       }
       this.resolvers.set(record.id, resolve)
 
@@ -951,12 +761,15 @@ class AgentManager {
         record.status = 'error'
         record.error = e.message
         record.finishedAt = Date.now()
-        this.persistNow(record)
-        this.broadcast('agent:update', record)
-        resolve({ summary: '', error: e.message })
+        void this.finalizeWorktreeOnError(record).finally(() => {
+          this.persistNow(record)
+          this.broadcast('agent:update', record)
+          resolve({ summary: record.summary, error: e.message })
+        })
         return
       }
 
+      this.workers.set(record.id, worker)
       attachBrowserWorkerBroker(worker, async (payload, signal) => {
         const { browserManager } = await import('./BrowserManager')
         if (signal.aborted || record.status !== 'running') return { success: false, error: 'Browser run stopped.' }
@@ -964,7 +777,6 @@ class AgentManager {
       })
       record.status = 'running'
       record.statusText = undefined
-      this.workers.set(record.id, worker)
       // A parent turn must not wait forever for a delegated job. This is an
       // outer safety net; individual tools and the worker still have their
       // own timeouts. Keep it long enough for genuine implementation tasks.
@@ -973,14 +785,10 @@ class AgentManager {
         record.status = 'error'
         record.error = 'Суб-агент превысил общий лимит времени (60 минут)'
         record.finishedAt = Date.now()
-        disposeBrowserWorkerBroker(worker)
-        void worker.terminate().then(async () => {
+        void this.stopWorker(record.id, worker).then(async () => {
           record.summary = buildSubagentSummary(record.result.trim(), undefined)
           if (record.worktreeInfo && record.workdir) await this.finalizeWorktreeOnError(record)
-        }).catch(() => {
-          if (record.worktreeInfo) record.summary += `\nWorktree сохранён: ${record.worktreeInfo.worktreePath}`
         }).finally(() => {
-          this.workers.delete(record.id)
           this.persistNow(record)
           this.broadcast('agent:update', record)
           resolve({ summary: record.summary, error: record.error })
@@ -1185,15 +993,14 @@ class AgentManager {
             // §изоляция — предупредить, что суб-агент работал в общей папке
             // проекта (worktree не создался), а не в изолированной копии.
             if (record.isolationFallback) this.appendIsolationFallbackNote(record)
-            this.workers.delete(record.id)
-            disposeBrowserWorkerBroker(worker)
-            worker.terminate()
+            const terminated = this.stopWorker(record.id, worker)
             this.resolvers.delete(record.id)
             // §изоляция — merge-back worktree в родительский workdir (сериализованно
             // per workdir). Отменённый суб-агент уже discard'нут cancel() — не трогаем.
             if (record.worktreeInfo && record.workdir) {
               ;(async () => {
                 try {
+                  await terminated
                   const mergeResult = await this.serializedMerge(record.workdir!, record.worktreeInfo!)
                   onFileSnapshot?.(mergeResult.fileSnapshots)
                   if (!onFileSnapshot) this.appendMergedSnapshots(record.chatId, mergeResult.fileSnapshots)
@@ -1242,9 +1049,7 @@ resolve({ summary: record.summary })
             // родительский агент теряет весь прогресс суб-агента.
             record.summary = buildSubagentSummary(record.result.trim(), msg.agentSummary)
             if (record.isolationFallback) this.appendIsolationFallbackNote(record)
-            this.workers.delete(record.id)
-            disposeBrowserWorkerBroker(worker)
-            worker.terminate()
+            const terminated = this.stopWorker(record.id, worker)
             this.resolvers.delete(record.id)
              // §изоляция — при ошибке суб-агент мог успеть сделать полезные
              // правки (ошибка API на последнем шаге, rate limit и т.п.).
@@ -1253,6 +1058,7 @@ resolve({ summary: record.summary })
              // нет → discard.
              if (record.worktreeInfo && record.workdir) {
                ;(async () => {
+                 await terminated
                  await this.finalizeWorktreeOnError(record)
                  this.persistNow(record)
                  this.broadcast('agent:update', record)
@@ -1533,13 +1339,12 @@ resolve({ summary: record.summary, error: record.error })
         record.status = 'error'
         record.error = e.message
         record.finishedAt = Date.now()
-        this.workers.delete(record.id)
-        disposeBrowserWorkerBroker(worker)
-        worker.terminate()
+        const terminated = this.stopWorker(record.id, worker)
         // §изоляция — при crash worker'а правки не выбрасываем молча:
         // есть изменения → сохраняем worktree + note в summary.
         if (record.worktreeInfo && record.workdir) {
           ;(async () => {
+            await terminated
             await this.finalizeWorktreeOnError(record)
             this.persistNow(record)
             this.broadcast('agent:update', record)
@@ -1579,46 +1384,24 @@ resolve({ summary: '', error: e.message })
   }
 
   cancel(id: string) {
-    const worker = this.workers.get(id)
     const record = this.agents.get(id)
-    // §очередь — агент мог ещё стоять в FIFO-очереди (worker'а нет, status
-    // 'pending'): снимаем запись и разрешаем её promise, иначе родительский
-    // spawn_agent ждал бы вечно. Делаем это ДО смены статуса, чтобы
-    // prepareQueued/pumpQueue не увидели 'cancelled' дважды.
-    const queuedIndex = this.spawnQueue.findIndex(item => item.record.id === id)
-    const queued = queuedIndex >= 0 ? this.spawnQueue.splice(queuedIndex, 1)[0] : undefined
-    if (worker) {
-      disposeBrowserWorkerBroker(worker)
-      try { worker.postMessage({ type: 'abort_run' }) } catch { /* worker already stopped */ }
-      this.terminating.set(id, worker.terminate())
-      this.workers.delete(id)
-    }
     if (record && (record.status === 'pending' || record.status === 'running')) {
-      // The outer timeout also checks status, so cancellation is idempotent.
       record.status = 'cancelled'
+      record.statusText = undefined
       record.finishedAt = Date.now()
+      const worker = this.workers.get(id)
+      if (worker) {
+        try { worker.postMessage({ type: 'abort_run' }) } catch { /* worker already stopped */ }
+        this.stopWorker(id, worker)
+      }
       this.persistNow(record)
       this.broadcast('agent:update', record)
-      // §изоляция — discard worktree при cancel. Если worktree ещё создаётся
-      // (record.worktreeInfo не установлен), discard сделает _runWorker по
-      // проверке status === 'cancelled'. Идемпотентен — двойной discard безопасен.
-      if (record.worktreeInfo && record.workdir) {
-        ;(async () => {
-          try { await discardWorktree(record.workdir!, record.worktreeInfo!) } catch { /* noop */ }
-        })()
-      }
+      // During setup the spawn itself sees cancellation and discards the worktree.
+      this.resolvers.get(id)?.({ summary: '', error: SUBAGENT_CANCELLED })
     }
-    const resolver = this.resolvers.get(id)
-    if (resolver) {
-      this.resolvers.delete(id)
-      resolver({ summary: '', error: 'Суб-агент отменен пользователем' })
-    }
-    queued?.resolve({ summary: '', error: 'Суб-агент отменен пользователем' })
     for (const child of this.getChildren(id)) {
       this.cancel(child.id)
     }
-    // §очередь — освободившийся слот/папка: пробуем запустить следующего.
-    if (queued || record) queueMicrotask(() => { void this.pumpQueue() })
   }
 
   /**
@@ -1641,11 +1424,7 @@ resolve({ summary: '', error: e.message })
     return cancelled
   }
 
-  /**
-   * §очередь — отменяет ВСЕХ живых агентов (running + pending в FIFO-очереди).
-   * Раньше IPC-хендлер `agent:cancel` без id фильтровал только 'running':
-   * агенты, ждавшие в очереди, не отменялись и стартовали позже «сами».
-   */
+  /** Останавливает всех живых агентов, включая тех, кто ещё запускается. */
   cancelAll(): number {
     let cancelled = 0
     for (const [id, record] of [...this.agents]) {

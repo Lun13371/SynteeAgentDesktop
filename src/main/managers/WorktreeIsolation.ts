@@ -61,9 +61,6 @@ export async function createSubagentWorktree(
   const repoOk = await isGitRepo(parentWorkdir)
   if (!repoOk) return null
 
-  // Подчищаем битые метаданные от прошлых сессий (краши и т.п.).
-  try { await runGit(parentWorkdir, ['worktree', 'prune']) } catch { /* noop */ }
-
   const worktreesRoot = worktreesRootFor(parentWorkdir)
   const worktreePath = join(worktreesRoot, agentId)
   const branch = `syntee-sub/${agentId}`

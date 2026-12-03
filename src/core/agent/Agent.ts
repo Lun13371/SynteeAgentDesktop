@@ -62,6 +62,7 @@ import type { CodeTraceEntry } from '../codeMode'
 import { Janitor } from '../context/janitor'
 import { PlanProgress } from '../context/planProgress'
 import { runOrderedTools } from './toolSchedule'
+import { runWithSubagentBatches } from './subagentBatches'
 import { DeferredMcpTools } from './deferredMcpTools'
 import { McpResultPages, MCP_INLINE_CHARS, READ_MCP_RESULT, readMcpResultSchema } from './mcpResultPages'
 import { loadAssistantState, saveAssistantState, ASSISTANT_STATE_VERSION } from '../context/assistantState'
@@ -2376,22 +2377,25 @@ export class Agent {
           })
         }
 
-        if (goalRuntime) {
-          // Goal evidence must be observed in strict order.
-          for (const item of normalizedCalls) await goalWait(executeCall(item))
-        } else {
-          await runOrderedTools(normalizedCalls, this.workdir ?? process.cwd(), async item => {
-            try {
-              await executeCall(item)
-            } catch (error) {
-              if (signal?.aborted) return
-              const detail = error instanceof Error ? error.message : String(error)
-              const content = this.toolDispatcher.maskSecretValuesInText(`Tool failed: ${detail}`)
-              resultMap.set(item.callId, { contentForAI: content, callId: item.callId, name: item.fn.name, success: false })
-              callbacks.onStep({ type: 'tool_result', toolName: item.fn.name, content, success: false, callId: item.callId, hidden: item.isHiddenTool })
-            }
-          })
+        const executeWithResult = async (item: NormalizedToolCall): Promise<void> => {
+          try {
+            await executeCall(item)
+          } catch (error) {
+            if (signal?.aborted) return
+            const detail = error instanceof Error ? error.message : String(error)
+            const content = this.toolDispatcher.maskSecretValuesInText(`Tool failed: ${detail}`)
+            resultMap.set(item.callId, { contentForAI: content, callId: item.callId, name: item.fn.name, success: false })
+            callbacks.onStep({ type: 'tool_result', toolName: item.fn.name, content, success: false, callId: item.callId, hidden: item.isHiddenTool })
+          }
         }
+        await runWithSubagentBatches(normalizedCalls, async tools => {
+          if (goalRuntime) {
+            // Goal evidence from ordinary tools must be observed in strict order.
+            for (const item of tools) await goalWait(executeCall(item))
+          } else {
+            await runOrderedTools(tools, this.workdir ?? process.cwd(), executeWithResult)
+          }
+        }, item => goalWait(executeWithResult(item)))
 
         for (const item of normalizedCalls) {
           const r = resultMap.get(item.callId)

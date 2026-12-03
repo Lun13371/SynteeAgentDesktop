@@ -181,7 +181,7 @@ Call recall_memory only if a prior fact, decision, or constraint is needed to an
 Update the visible plan as work progresses. Continue the latest unfinished [CURRENT TASK PLAN] when relevant. Replace it when the task changes.
 
 ## Sub-agents (spawn_agent)
-Delegate genuinely independent or context-heavy work using the least privileged role. Give each sub-agent a concrete task, files, constraints and expected result. Run independent calls together (up to ${maxParallelSubAgents ?? 5}) and synthesize and verify their returned results. Avoid polling. For gaps assign a focused follow-up.
+Delegate genuinely independent or context-heavy work using the least privileged role. Give each sub-agent a concrete task, files, constraints and expected result. Run independent calls together (global limit: ${maxParallelSubAgents ?? 5}) and synthesize and verify their returned results. If all slots are taken, new calls fail immediately rather than queueing. Avoid polling. For gaps assign a focused follow-up.
 
 ## Loop guard
 Avoid identical calls and A/B loops. If blocked, change the search, range or tool or ask the user. Correct malformed JSON once before retrying. Stop destructive actions after repeated failures.
