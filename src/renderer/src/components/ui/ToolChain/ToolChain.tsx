@@ -389,10 +389,9 @@ const ASSISTANT_SOURCE_META: Record<string, { label: string; color: string; icon
   archivist: { label: 'Archivist · память', color: '#34d399', icon: 'archive' },
 }
 
-const AssistantCard = memo(function AssistantCard({ step, isRunning, animateEntrance }: {
+const AssistantCard = memo(function AssistantCard({ step, isRunning }: {
   step: ToolStep
   isRunning: boolean
-  animateEntrance: boolean
 }) {
   const [open, setOpen] = useState(false)
   const [working, setWorking] = useState(false)
@@ -414,10 +413,10 @@ const AssistantCard = memo(function AssistantCard({ step, isRunning, animateEntr
     : `${step.janitorActions?.length ?? 1} действ.${step.janitorTokensSaved ? ` · −${step.janitorTokensSaved} tok` : ''}`
 
   return (
-    <div className={`tc2-iter${animateEntrance ? ' tc2-iter--enter' : ''}`}>
+    <div className="tc2-iter" data-tc-step={step.id}>
       <div className="tc2-rail">
         <div
-          className={`tc2-dot ${working ? 'tc2-dot--pulse' : 'tc2-dot--done'}`}
+          className={working ? 'tc2-dot tc2-dot--pulse' : 'tc2-dot'}
           style={{ '--dot-color': color } as React.CSSProperties}
         >
           {working ? <AppIcon name={icon as 'zap'} size="xs" /> : (
@@ -847,7 +846,7 @@ const DiffBlock = memo(function DiffBlock({ diff, path, isFail }: {
 
 // Один блок итерации
 const IterationBlock = memo(function IterationBlock({
-  iter, isLast, isRunning, mode, liveSessionId, animateEntrance, chatId,
+  iter, isLast, isRunning, mode, liveSessionId, chatId,
 }: {
   iter: Iteration
   isLast: boolean
@@ -856,11 +855,6 @@ const IterationBlock = memo(function IterationBlock({
   liveSessionId?: string
   /** §stop-tool — chatId для остановки выполняющегося run_command. */
   chatId?: string
-  // Entrance-анимация только у последнего (нового) шага живой ленты.
-  // Раньше флаг стоял у всех и каскадная задержка index*0.04 давала до 4с
-  // «пустоты» при раскрытии длинной цепочки, а смена флага перезапускала
-  // анимацию у всех шагов разом.
-  animateEntrance: boolean
   // Тулы закрыты по умолчанию; раскрытие — только по клику.
 }) {
   const remeasure = useChatRemeasure()
@@ -967,12 +961,10 @@ const IterationBlock = memo(function IterationBlock({
       : String(Object.values(iter.call.toolArgs ?? {})[0] ?? '')
 
   return (
-    <div
-      className={`tc2-iter${animateEntrance ? ' tc2-iter--enter' : ''}`}
-    >
+    <div className="tc2-iter" data-tc-step={iter.id}>
       <div className="tc2-rail">
         <div
-          className={`tc2-dot ${(running || pending || analyzing) ? 'tc2-dot--pulse' : ''} ${iter.result ? ((failed || vaFailed) ? 'tc2-dot--fail' : vaUnresolved ? '' : 'tc2-dot--done') : ''}`}
+          className={`tc2-dot${running || pending || analyzing ? ' tc2-dot--pulse' : ''}${failed || vaFailed ? ' tc2-dot--fail' : ''}`}
           style={{ '--dot-color': statusColor } as React.CSSProperties}
         >
           {vaUnresolved ? (
@@ -1285,56 +1277,39 @@ const IterationBlock = memo(function IterationBlock({
   )
 }, (prev, next) => prev.iter === next.iter && prev.isLast === next.isLast &&
   prev.isRunning === next.isRunning && prev.mode === next.mode &&
-  prev.liveSessionId === next.liveSessionId && prev.animateEntrance === next.animateEntrance &&
+  prev.liveSessionId === next.liveSessionId &&
   prev.chatId === next.chatId)
 
 // Сколько итераций показываем при раскрытии цепочки и шаг догрузки.
 const ITERS_PAGE = 15
 const ITERS_CHUNK = 10
 
-// ── Живая шапка с тикающим таймером ─────────────────────────────────
-// Вынесена в отдельный memo-компонент: setInterval 1s ре-рендерит только
-// шапку, а не всю цепочку (десятки IterationBlock).
-const LiveHeader = memo(function LiveHeader({
-  currentTool, currentArg, startTime,
-}: {
-  currentTool: string
-  currentArg: string
-  startTime: number
-}) {
-  const [liveElapsed, setLiveElapsed] = useState(0)
+// Тик таймера обновляет только цифры, не цепочку и не подпись действия.
+const LiveTimer = memo(function LiveTimer({ startTime }: { startTime?: number }) {
+  const [mountedAt] = useState(Date.now)
+  const [now, setNow] = useState(mountedAt)
   useEffect(() => {
-    setLiveElapsed(Date.now() - startTime)
-    const id = setInterval(() => setLiveElapsed(Date.now() - startTime), 1000)
+    const id = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(id)
-  }, [startTime])
+  }, [])
 
+  const liveElapsed = Math.max(0, now - (startTime ?? mountedAt))
   const elapsedStr = liveElapsed >= 60000
     ? `${Math.floor(liveElapsed / 60000)}м ${Math.round((liveElapsed % 60000) / 1000)}с`
     : liveElapsed >= 1000
       ? `${(liveElapsed / 1000).toFixed(0)}с`
       : `${liveElapsed}мс`
 
-  return (
-    <>
-      <span className="tc2-spinner" />
-      {/* key по имени тула: при смене действия строка плавно проявляется
-          (CSS-анимация fade+slide), а не мигает пустотой между шагами. */}
-      <span key={currentTool} className="tc2-header-title tc2-live-title">{currentTool}</span>
-      {currentArg && <code className="tc2-header-current-arg">{currentArg}</code>}
-      <span className="tc2-elapsed tc2-elapsed--live">{elapsedStr}</span>
-    </>
-  )
+  return <span className="tc2-elapsed tc2-elapsed--live">{elapsedStr}</span>
 })
 
 // ── Группа повторяющихся тулов ──────────────────────────────────────
 // Схлопывает N одинаковых итераций в одну раскрывающуюся строку.
 const GroupBlock = memo(function GroupBlock({
-  group, mode, animateEntrance,
+  group, mode,
 }: {
   group: { type: 'group'; meta: ReturnType<typeof getToolMeta>; iters: Iteration[] }
   mode: ToolOutputMode
-  animateEntrance: boolean
 }) {
   const [open, setOpen] = useState(false)
   const remeasure = useChatRemeasure()
@@ -1347,9 +1322,7 @@ const GroupBlock = memo(function GroupBlock({
   }, 0)
 
   return (
-    <div
-      className={`tc2-iter tc2-iter--group${animateEntrance ? ' tc2-iter--enter' : ''}`}
-    >
+    <div className="tc2-iter tc2-iter--group">
       <div className="tc2-rail">
         <div
           className="tc2-dot tc2-dot--group"
@@ -1395,7 +1368,6 @@ const GroupBlock = memo(function GroupBlock({
                   isLast={i === iters.length - 1}
                   isRunning={false}
                   mode={mode}
-                  animateEntrance={false}
                 />
               ))}
             </motion.div>
@@ -1538,8 +1510,9 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   // в IterationBlock — не в store, чтобы pty:data-стрим не триггерил ре-рендер.
   const runCmdSessionId = toolProgress?.['run_command']?.sessionId
   const runCmdActive = toolProgress?.['run_command']?.stage === 'start'
-  const [collapsed, setCollapsed] = useState(!isRunning)  // история — свёрнут; идёт работа — открыт
-  const remeasure = useChatRemeasure()
+  const liveMode = isRunning || !!busy
+  const autoOpen = isRunning || (liveMode && iters.length > 0)
+  const [collapsed, setCollapsed] = useState(!autoOpen)
   const itersRef = useRef<HTMLDivElement>(null)
   const innerRef = useRef<HTMLDivElement>(null)
 
@@ -1547,7 +1520,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   // Наборы плагинов совпадают с MessageBubble: маршрут по наличию математики
   // (KaTeX дорог — включаем только если реально есть формулы).
   const textHasMath = useMemo(
-    () => sections?.some(s => (s.textBefore ?? '').length > 0 && containsMathMarkers(s.textBefore as string)) ?? false,
+    () => sections?.some(s => !!s.text && containsMathMarkers(s.text)) ?? false,
     [sections],
   )
   const textRemarkPlugins = useMemo(() => (textHasMath ? [remarkGfm, remarkMath] : [remarkGfm]), [textHasMath])
@@ -1570,16 +1543,14 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   // Не сворачиваем ленту по завершении: автоматическое закрытие через секунду
   // прерывало чтение результата и воспринималось как «тулы сами схлопнулись».
   // Закрыть блок можно вручную по шапке.
-  const prevRunningRef = useRef(isRunning)
-  useEffect(() => {
-    const wasRunning = prevRunningRef.current
-    prevRunningRef.current = isRunning
-    if (isRunning && !wasRunning) {
+  const [wasAutoOpen, setWasAutoOpen] = useState(autoOpen)
+  if (wasAutoOpen !== autoOpen) {
+    setWasAutoOpen(autoOpen)
+    if (autoOpen) {
       setCollapsed(false)
       setItersExtra(0)
-      remeasure?.()
     }
-  }, [isRunning, remeasure])
+  }
 
   // ── Мемоизированные агрегаты — раньше 4× filter/some на каждом рендере ──
   // ToolChain ре-рендерится при каждом токен-флеше (50мс) во время стриминга.
@@ -1649,8 +1620,8 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   // Берём выполняющийся шаг, а если такого нет (тул завершился, следующий ещё
   // не начался / агент пишет ответ) — последний шаг ленты. Раньше в этот
   // момент шапка падала на «Агент работает» / пустоту, и казалось, что показ
-  // действия «пропадает с задержкой». Смена названия анимируется
-  // (key по имени тула → fade-in), таймер тикает только пока шаг реален.
+  // действия «пропадает с задержкой». Название и аргумент меняются одним
+  // блоком по ID вызова, таймер тикает только пока шаг реален.
   const headerIter = currentRunningIter ?? (iters.length > 0 ? iters[iters.length - 1] : null)
   const headerMeta = headerIter ? getToolMeta(headerIter.call.toolName, headerIter.call.serverName) : null
   const headerArg = headerIter?.call.toolArgs
@@ -1658,12 +1629,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
     : ''
 
   // Время старта для тикающего таймера (стабильное — timestamp первого шага).
-  const runStartTime = allSteps.length > 0 && allSteps[0]?.timestamp ? allSteps[0].timestamp : Date.now()
-
-  // «Живой» режим: идут тулы ИЛИ прогон ещё стримит ответ (агент пишет текст).
-  // До конца прогона окно живёт по правилам живого режима — см. prevActiveRef.
-  // Объявлен ДО chain/эффектов: от него зависит структура ленты и автоскролл.
-  const liveMode = isRunning || !!busy
+  const runStartTime = allSteps[0]?.timestamp
 
   // ── Видимое окно ленты ──
   // ITERS_PAGE ограничивает количество монтируемых тул-блоков: длинные
@@ -1698,6 +1664,11 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
     }
     return startIdx > 0 ? chain.slice(startIdx) : chain
   }, [chain, hiddenCount])
+
+  // Появление новых строк анимирует CSS (.tc2--running .tc2-iter-header),
+  // а не JS: анимация привязана к монтированию элемента в DOM, поэтому не
+  // зависит от того, «видел» ли компонент шаг раньше, и не может молча
+  // пропуститься после перемонтирования чата или виртуализатора.
 
   // Источник отклика — ResizeObserver на внутреннем контейнере ленты
   // (см. эффект ниже): отдельный счётчик длины текста больше не нужен,
@@ -1863,12 +1834,12 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   if (mode === 'compact') {
     return (
       <div className="tc2 tc2--compact">
-        <div className="tc2-compact-row">
+        <div className="tc2-compact-row" ref={innerRef}>
           {isRunning && <span className="tc2-spinner" />}
           {iters.map(({ id, call }, i) => {
             const meta = getToolMeta(call.toolName, call.serverName)
             return (
-              <span key={id} className="tc2-compact-chip" style={{ '--chip-color': meta.color } as React.CSSProperties}>
+              <span key={id} data-tc-step={id} className="tc2-compact-chip" style={{ '--chip-color': meta.color } as React.CSSProperties}>
                 <AppIcon name={meta.icon as 'zap'} size="xs" />
                 {i < iters.length - 1 && <span className="tc2-compact-arrow">›</span>}
               </span>
@@ -1902,19 +1873,16 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
           {label
             ? <span className="tc2-header-title tc2-header-title--label">{label}</span>
             : liveMode
-              ? headerMeta
-                ? currentRunningIter
-                  // Шаг реально выполняется — тикающий таймер.
-                  ? <LiveHeader currentTool={headerMeta.label} currentArg={headerArg} startTime={runStartTime} />
-                  // Шаг завершён, следующий ещё не пришёл / агент пишет ответ:
-                  // название последнего действия остаётся, спиннер показывает,
-                  // что работа продолжается (без врущего таймера).
-                  : <>
-                      <span className="tc2-spinner" />
-                      <span key={headerMeta.label} className="tc2-header-title tc2-live-title">{headerMeta.label}</span>
+              ? <>
+                  <span className="tc2-spinner" />
+                  {headerMeta && headerIter ? (
+                    <span key={headerIter.id} className="tc2-live-action">
+                      <span className="tc2-header-title">{headerMeta.label}</span>
                       {headerArg && <code className="tc2-header-current-arg">{headerArg}</code>}
-                    </>
-                : <><span className="tc2-spinner" /><span className="tc2-header-title">Агент работает</span></>
+                    </span>
+                  ) : <span className="tc2-header-title">Агент работает</span>}
+                  {currentRunningIter && <LiveTimer startTime={runStartTime} />}
+                </>
               : (() => {
                   // «Выполнено за 22с · 3 действия» — одной фразой вместо
                   // бейджа-счётчика + отдельного бейджа с часами: строка короче
@@ -2001,7 +1969,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                 return <SteerCard key={entry.key} step={entry.step} chatId={chatId} />
               }
               if (entry.kind === 'assistant') {
-                return <AssistantCard key={entry.key} step={entry.step} isRunning={!!isRunning} animateEntrance={liveMode && isLastVisible} />
+                return <AssistantCard key={entry.key} step={entry.step} isRunning={!!isRunning} />
               }
               if (entry.kind === 'group') {
                 return (
@@ -2012,7 +1980,6 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                     key={entry.key}
                     group={{ type: 'group', meta: entry.meta, iters: entry.iters }}
                     mode={mode}
-                    animateEntrance={false}
                   />
                 )
               }
@@ -2034,11 +2001,6 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                     mode={mode}
                     liveSessionId={runCmdActive && iter.call.toolName === 'run_command' && !iter.result ? runCmdSessionId : undefined}
                     chatId={chatId}
-                    // Анимация появления — ТОЛЬКО у последнего (только что
-                    // добавленного) шага. Раньше флаг стоял у всех: при любом
-                    // ре-рендере/смене флага класс пересоздавался и анимация
-                    // перезапускалась у всей ленты разом.
-                    animateEntrance={liveMode && isLastVisible}
                   />
                   {extra && <div className="tc2-iter-extra">{extra}</div>}
                 </Fragment>

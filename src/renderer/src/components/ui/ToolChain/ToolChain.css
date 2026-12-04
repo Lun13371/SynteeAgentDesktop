@@ -163,21 +163,61 @@
 }
 
 .tc2-header-summary {
-  display: flex; align-items: center; gap: 6px; flex: 1;
+  display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0;
 }
 .tc2-header-title {
   font-size: 12px; font-weight: 500;
   color: var(--text-secondary);
 }
 
-/* Смена текущего действия в живой шапке: плавное проявление вместо резкой
-   подмены текста. key по имени тула перезапускает анимацию. */
-.tc2-live-title {
-  animation: tc2-live-title-in 0.28s cubic-bezier(0.22, 0.61, 0.36, 1);
+.tc2-live-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
-@keyframes tc2-live-title-in {
-  from { opacity: 0; transform: translateY(3px); }
-  to   { opacity: 1; transform: translateY(0); }
+
+/* ── Появление новых строк в живом окне ───────────────────────────────
+   Анимация привязана к МОНТИРОВАНИЮ элемента, а не к JS-сравнению шагов:
+   новая строка = новый DOM-узел = анимация проигрывается ровно один раз.
+   Поэтому она не может «потеряться» после перемонтирования чата или
+   виртуализатора, и не повторяется у уже показанных строк.
+
+   Скоуп .tc2--running: в истории (свёрнутый/раскрытый прошлый ход) строки
+   появляются без движения — там анимация была бы шумом.
+
+   Анимируются только заголовок строки и точка на рельсе: содержимое
+   карточки (терминал, diff, вывод) не трогаем — иначе дёргается скролл
+   и перерисовывается тяжёлый контент. translate/opacity композитятся на
+   GPU, layout не пересчитывается. */
+@keyframes tc2-row-in {
+  from { opacity: 0; translate: 0 8px; }
+  to   { opacity: 1; translate: 0 0; }
+}
+.tc2--running .tc2-iter-header,
+.tc2--running .tc2-live-action {
+  /* Без fill-mode: если анимация почему-то не запустится, строка просто
+     останется видимой, а не застынет прозрачной. */
+  animation: tc2-row-in 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+}
+/* Точку-индикатор не трогаем у «Думаю…»: у неё своя пульсация opacity,
+   наша анимация её бы перебила. */
+.tc2--running .tc2-iter > .tc2-rail > .tc2-dot:not(.tc2-dot--thinking) {
+  animation: tc2-row-in 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .tc2--running .tc2-iter-header,
+  .tc2--running .tc2-live-action,
+  .tc2--running .tc2-iter > .tc2-rail > .tc2-dot:not(.tc2-dot--thinking) {
+    animation: none;
+  }
+}
+.tc2-live-action .tc2-header-title {
+  flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Итоговая строка свёрнутого блока: «Выполнено за 22с · 3 действия».
@@ -290,7 +330,7 @@
   animation: tc2-pulse-opacity 1.2s infinite;
 }
 
-/* Живая шапка — текущий аргул */
+/* Живая шапка — текущий аргумент */
 .tc2-header-current-arg {
   font-family: var(--font-mono);
   font-size: 11px;
@@ -299,13 +339,17 @@
   padding: 1px 6px;
   border-radius: 3px;
   max-width: 200px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .tc2-elapsed--live {
   color: var(--accent, #6366f1);
+  margin-inline-start: auto;
   opacity: 1;
+  flex-shrink: 0;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 
@@ -448,30 +492,6 @@
   gap: 10px;
   position: relative;
 }
-/* CSS entrance-анимация вместо framer-motion motion.div.
-   CSS-анимации дешевле (нет JS-side state tracking, нет inline
-   transform после завершения) и не создают постоянный compositing layer. */
-@keyframes tc2-iter-enter {
-  0%   { opacity: 0; transform: translate3d(0, 12px, 0) scale(0.97); filter: blur(3px); }
-  65%  { opacity: 1; transform: translate3d(0, -1px, 0) scale(1.005); filter: blur(0); }
-  100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); filter: blur(0); }
-}
-.tc2-iter--enter {
-  animation: tc2-iter-enter 0.46s cubic-bezier(0.2, 0.8, 0.2, 1) both;
-}
-@keyframes tc2-dot-pop {
-  0% { transform: scale(0.55); }
-  70% { transform: scale(1.18); }
-  100% { transform: scale(1); }
-}
-.tc2-iter--enter .tc2-dot {
-  animation: tc2-dot-pop 0.42s cubic-bezier(0.2, 0.8, 0.2, 1) both;
-  animation-delay: 0.06s;
-}
-@media (prefers-reduced-motion: reduce) {
-  .tc2-iter--enter,
-  .tc2-iter--enter .tc2-dot { animation-duration: 0.01ms; animation-delay: 0ms; }
-}
 
 /* Вертикальная линия + точка с иконкой */
 .tc2-rail {
@@ -506,9 +526,6 @@
   border-right-color: currentColor;
   animation: tc2-spin 0.7s linear infinite;
 }
-.tc2-dot--done {
-  animation: tc2-dot-pop 0.35s ease-out;
-}
 /* Ошибка шага: без красного свечения. Точка остаётся нейтральной — статус
    читается по крестику внутри и по бейджу «ошибка» в строке. */
 .tc2-dot--fail {
@@ -519,17 +536,9 @@
   background: color-mix(in srgb, var(--dot-color, #94a3b8) 15%, transparent);
   color: var(--dot-color, #94a3b8);
 }
-.tc2-dot-check {
-  width: 12px; height: 12px;
-  stroke-dasharray: 20;
-  stroke-dashoffset: 20;
-  animation: tc2-check-draw 0.3s ease-out forwards;
-}
+.tc2-dot-check,
 .tc2-dot-cross {
   width: 12px; height: 12px;
-  stroke-dasharray: 16;
-  stroke-dashoffset: 16;
-  animation: tc2-check-draw 0.3s ease-out forwards;
 }
 .tc2-dot--thinking {
   background: var(--border) !important;
@@ -1300,14 +1309,6 @@
 @keyframes tc2-pulse-opacity {
   0%, 100% { opacity: 1; }
   50%       { opacity: 0.35; }
-}
-@keyframes tc2-check-draw {
-  to { stroke-dashoffset: 0; }
-}
-@keyframes tc2-dot-pop {
-  0%   { transform: scale(1); }
-  50%  { transform: scale(1.25); }
-  100% { transform: scale(1); }
 }
 
 /* ── Conic-gradient рамка на running-блоке ── */
