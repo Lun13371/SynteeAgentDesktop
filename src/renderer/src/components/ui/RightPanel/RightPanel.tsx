@@ -672,7 +672,7 @@ export default function RightPanel({ open, onClose, focusAgentId, focusRequestId
             <div className="right-panel__content-fade">
               {contentReady && (
                 <>
-                  <div className="rp-file-view" hidden={!treeVisible && !activeFileTab}>
+                  <div className="rp-file-view" hidden={!open || (!treeVisible && !activeFileTab)}>
                     <div className={`rp-tree-sidebar${splitFiles ? ' rp-tree-sidebar--split' : ''}`} hidden={!treeVisible} style={splitFiles ? { width: treeWidth } : undefined}>
                       {activeFileTab && !wideFiles && narrowTreeOpen && (
                         <button className="rp-file-back" onClick={showFileEditor}>
@@ -737,13 +737,14 @@ export default function RightPanel({ open, onClose, focusAgentId, focusRequestId
                         ))}
                       </div>
                     </div>
-                  ) : activeFileTab ? null : (
-                    Array.from(mountedPanels).filter(panelKind => panelKind !== 'files').map(panelKind => {
-                      // Agent-таб скрываем (display:none), когда панель закрыта —
-                      // иначе его layout участвует в width-tween закрытия. При
-                      // этом компонент остаётся смонтированным (keep-alive).
+                  ) : (
+                    Array.from(mountedPanels).filter(panelKind =>
+                      panelKind !== 'files' && (panelKind === 'git' ? openPanels.includes('git') : !activeFileTab)
+                    ).map(panelKind => {
                       const isAgentsTab = panelKind === 'agents'
-                      const active = tab === panelKind && (!isAgentsTab || open)
+                      // Не пересчитываем layout Git/Monaco на каждом кадре закрытия.
+                      // Git остаётся смонтированным поверх переключений на файловые табы.
+                      const active = !activeFileTab && tab === panelKind && (open || (!isAgentsTab && panelKind !== 'git'))
                       return (
                         <div
                           key={panelKind}
