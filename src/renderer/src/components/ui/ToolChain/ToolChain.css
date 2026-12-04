@@ -117,7 +117,6 @@
   );
   background-size: 33.3333% 100%;
   background-repeat: repeat;
-  will-change: transform;
 }
 .tc2--running .tc2-header-glow {
   opacity: 1;
@@ -128,7 +127,12 @@
     filter 0.5s cubic-bezier(0.22, 0.61, 0.36, 1),
     transform 0.5s cubic-bezier(0.22, 0.61, 0.36, 1);
 }
+/* will-change: transform — только пока блик реально бежит. Базовое правило
+   его больше не держит: в истории чата у каждой карточки висел промотированный
+   слой шириной 600 % от шапки (~5 тыс. px) при полностью прозрачной дымке
+   (opacity: 0). На картинку подсказка не влияет. */
 .tc2--running .tc2-header-glow::before {
+  will-change: transform;
   animation: tc2-header-shimmer-x 5s linear infinite;
 }
 .tc2-header > *:not(.tc2-header-glow) {
@@ -595,6 +599,12 @@
 .tc2-iter-header--running {
   position: relative;
   overflow: hidden;
+  /* contain: paint — клип тот же, что у overflow (оба по padding-box),
+     визуально ничего не меняется. Блик в ::before здесь 600 % ширины:
+     771×22 → 4626×22 ≈ 102 кпикс, containment обрезает его до строки.
+     Вклад в загрузку GPU не измерялся отдельно (суммарный эффект всей
+     группы правок — в пределах шума, см. комментарий на .tc2-border-arc). */
+  contain: paint;
   /* Блик теперь в ::before, поэтому фон должен быть пустым: иначе при
      --open (bg-hover) градиент лёг бы ПОВЕРХ фона, а раньше он его заменял. */
   background: none;
@@ -1327,6 +1337,23 @@
   -webkit-mask-composite: xor;
           mask-composite: exclude;
   overflow: hidden;
+  /* contain: paint — визуально НИЧЕГО не меняет: клип containment и клип
+     overflow режут по одному и тому же padding-box, картинка побитово та же
+     (проверено снимками окна через PrintWindow).
+
+     Зачем: ::before здесь 200 % ширины + aspect-ratio 1 → на карточке
+     833×505 это квадрат 1666×1666 = 2.78 Мпикс, хотя рамка — 1 пиксель
+     (CDP показывал его крупнейшим слоем в дереве с причинами
+     ActiveRotateAnimation/WillChangeRotate). Containment обрезает растр
+     рамкой карточки — 0.42 Мпикс, в 6.6 раза меньше работы на слой.
+
+     ЧЕСТНО О ВЫИГРЫШЕ: замеренная нагрузка GPU 3D от этого НЕ упала
+     (45 % → 46 %, в пределах шума). Стоимость кадра здесь определяется не
+     размером растра, а самим фактом производства ~144 кадров/с (панель
+     144 Гц) и пересчётом backdrop-filter по 1 млн px каждый кадр. Правка
+     оставлена как сокращение памяти под слои и лишней растеризации, а не
+     как средство снизить загрузку видеокарты. */
+  contain: paint;
   pointer-events: none;
   z-index: 0;
   opacity: 0;
@@ -1345,14 +1372,18 @@
     var(--accent, #6366f1) 80%,
     transparent 90%
   );
-  will-change: rotate;
 }
 /* Вращение только в --running: в истории чата рамка с opacity: 0 не должна
-   крутить невидимый композитированный слой. */
+   крутить невидимый композитированный слой.
+   will-change тоже ТОЛЬКО здесь. Раньше он висел на базовом ::before, и
+   каждая карточка в истории (а их десятки) держала в памяти промотированный
+   слой 1666×1666 — при том что ни одна из них ничего не анимирует.
+   Свойство-подсказка на картинку не влияет. */
 .tc2--running .tc2-border-arc {
   opacity: 1;
 }
 .tc2--running .tc2-border-arc::before {
+  will-change: rotate;
   animation: tc2-border-rotate 2.5s linear infinite;
 }
 @keyframes tc2-border-rotate {
