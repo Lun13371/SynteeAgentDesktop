@@ -597,6 +597,10 @@ const synteeAPI = {
       ipcRenderer.invoke('chat:deleteMessage', messageId) as Promise<boolean>,
     reloadClient: () => ipcRenderer.invoke('chat:reloadClient'),
     stop: (chatId?: string) => ipcRenderer.invoke('chat:stop', chatId),
+    // Остановить ОДИН выполняющийся tool-call (кнопка «Стоп» в карточке
+    // run_command). Ран не прерывается — агент продолжит после tool_result.
+    cancelTool: (chatId: string, callId: string) =>
+      ipcRenderer.invoke('chat:tool:cancel', chatId, callId) as Promise<{ cancelled: boolean; reason?: string }>,
     getLiveState: (chatId: string) => ipcRenderer.invoke('chat:getLiveState', chatId),
     archive: (chatId: string, archived: boolean) => ipcRenderer.invoke('chat:archive', chatId, archived),
     pinChat: (chatId: string, pinned: boolean) => ipcRenderer.invoke('chat:pinChat', chatId, pinned),

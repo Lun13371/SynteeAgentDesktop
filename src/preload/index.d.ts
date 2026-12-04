@@ -587,6 +587,10 @@ declare const synteeAPI: {
         deleteMessage: (messageId: string) => Promise<boolean>;
         reloadClient: () => Promise<any>;
         stop: (chatId?: string) => Promise<any>;
+        cancelTool: (chatId: string, callId: string) => Promise<{
+            cancelled: boolean;
+            reason?: string;
+        }>;
         getLiveState: (chatId: string) => Promise<any>;
         archive: (chatId: string, archived: boolean) => Promise<any>;
         pinChat: (chatId: string, pinned: boolean) => Promise<any>;
@@ -606,8 +610,6 @@ declare const synteeAPI: {
         getLastTurnChanges: (chatId: string) => Promise<import("../shared/types").LastTurnChanges | null>;
         getTurnChanges: (chatId: string, userMessageId?: string) => Promise<import("../shared/types").LastTurnChanges | null>;
         getSessionTurnChanges: (chatId: string) => Promise<Record<string, import("../shared/types").LastTurnChanges>>;
-        // Кумулятивные per-file диффы «Сессии»: только unified patch
-        // (+added/deleted/created/removed), без содержимого версий «до/после».
         getCheckpointFileDiffs: (chatId: string, userMessageId: string) => Promise<import("../shared/types").CheckpointFileDiff[]>;
         undoLastTurnFiles: (chatId: string) => Promise<{
             restored?: number;

@@ -86,7 +86,7 @@ function harness(responses, options = {}) {
     '../ai/AIClient': { AIClient },
     '../ai/visionSupport': { agentModelSupportsVision: () => false },
     '../ai/toolImageHistory': { hydrateHistoryContents: () => [] },
-    '../ai/shared': { MAX_TOOL_TIMEOUT_MS: 1000 },
+    '../ai/shared': { MAX_TOOL_TIMEOUT_MS: 1000, MAX_RUN_COMMAND_TIMEOUT_MS: 1000 },
     '../../shared/imageFormat': { ImageRequestBudget: class { accept() {} } },
     '../../shared/steer': { STEER_MARKER: '[[steer]]' },
     '../../shared/finalAnswer': {

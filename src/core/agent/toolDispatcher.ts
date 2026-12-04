@@ -10,7 +10,7 @@ import { existsSync } from 'fs'
 import { stat } from 'fs/promises'
 import {
   runCommand, readFile, writeFile, listDirectory,
-  findFiles,
+  findFiles, DEFAULT_COMMAND_TIMEOUT_SEC,
   searchWeb, generateImage, analyzeImageFile, analyzeVideoFile, analyzeAudioFile,
   readFiles, searchCode,
   fetchPage, searchImages, getDiagnostics,
@@ -317,8 +317,13 @@ export class ToolDispatcher {
         }
         const effectiveCwd = (resolvedArgs.cwd as string | undefined) ?? this.lastShellCwd ?? this.workdir
         const rawTimeout = resolvedArgs.timeout
-        const timeoutSec = typeof rawTimeout === 'number' ? rawTimeout : Number(rawTimeout) || 60
-        const cmdResult: ToolResult = await runCommand(cmd, effectiveCwd, resolvedArgs.shell as string | undefined, timeoutSec)
+        const timeoutSec = typeof rawTimeout === 'number' ? rawTimeout : Number(rawTimeout) || DEFAULT_COMMAND_TIMEOUT_SEC
+        const cmdResult: ToolResult = await runCommand(
+          cmd, effectiveCwd, resolvedArgs.shell as string | undefined, timeoutSec,
+          // Отмена конкретного вызова (кнопка «Остановить» в карточке тула) —
+          // сигнал приходит из Agent.executeTool, он же несёт chat-level abort.
+          { signal },
+        )
         if (cmdResult.cwd) {
           this.lastShellCwd = cmdResult.cwd
         }

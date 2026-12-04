@@ -190,6 +190,14 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
     runAbort.abort()
     return
   }
+  // §stop-tool — остановка ОДНОГО выполняющегося tool-call'а (кнопка
+  // «Остановить» в карточке run_command). Ран не прерываем: агент получит
+  // tool_result «остановлено пользователем» и продолжит работу.
+  if (msg.type === 'cancel_tool') {
+    const callId = typeof msg.callId === 'string' ? msg.callId : ''
+    if (callId && steerAgent) steerAgent.cancelToolCall(callId)
+    return
+  }
   // --- §steer: реплика пользователя внутрь активного рана ---
   // НЕ прерываем текущий стрим/тул: Agent придержит её до границы раунда и
   // вставит в messages как user-сообщение с маркером. Обрабатываем ДО

@@ -781,6 +781,24 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
     return { cancelled: true }
   })
 
+  // ── chat:tool:cancel — остановить ОДИН выполняющийся tool-call ──────────
+  // Кнопка «Остановить» в живой карточке run_command. Гасим конкретный вызов
+  // по callId: агент получает tool_result «остановлено пользователем» и
+  // продолжает ран. chat:stop для этого не годится — он убивает воркер
+  // целиком, теряя весь остальной прогресс хода.
+  ipcMain.handle('chat:tool:cancel', (_, chatId: string, callId: string) => {
+    if (!chatId || !callId) return { cancelled: false, reason: 'bad_args' }
+    const run = activeRuns.get(chatId)
+    if (!run || run.doneSent) return { cancelled: false, reason: 'no_active_run' }
+    try {
+      run.worker.postMessage({ type: 'cancel_tool', callId })
+    } catch {
+      return { cancelled: false, reason: 'worker_dead' }
+    }
+    log('[chat:tool:cancel] остановка тула chatId=%s callId=%s', chatId, callId)
+    return { cancelled: true }
+  })
+
   ipcMain.handle('chat:reloadClient', () => {})
 
   ipcMain.handle('chat:archive', (_, chatId: string, archived: boolean) => {

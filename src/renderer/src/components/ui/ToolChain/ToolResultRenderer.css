@@ -285,6 +285,69 @@
   color: var(--text-primary);
 }
 
+/* ── Кнопка остановки выполняющейся команды ────────────────────────────
+   Компактный квадрат рядом с «Копировать»: шапка карточки узкая, текстовая
+   подпись ломала строку команды. Глиф — CSS-квадратик, чтобы не тянуть иконку
+   и не зависеть от набора AppIcon. Видна только пока команда идёт. */
+.trr-stop-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.trr-stop-btn-glyph {
+  width: 8px;
+  height: 8px;
+  border-radius: 1.5px;
+  background: currentColor;
+  transition: background 0.15s;
+}
+
+.trr-stop-btn:hover {
+  background: rgba(248, 113, 113, 0.14);
+  border-color: rgba(248, 113, 113, 0.35);
+  color: #f87171;
+}
+
+.trr-stop-btn:active {
+  background: rgba(248, 113, 113, 0.22);
+}
+
+.trr-stop-btn:focus-visible {
+  outline: 2px solid rgba(248, 113, 113, 0.55);
+  outline-offset: 1px;
+}
+
+/* Остановка запрошена — глиф пульсирует, кнопка заблокирована. */
+.trr-stop-btn--pending {
+  cursor: default;
+  color: #f87171;
+  background: rgba(248, 113, 113, 0.12);
+}
+
+.trr-stop-btn--pending .trr-stop-btn-glyph {
+  animation: trr-stop-pulse 0.9s ease-in-out infinite;
+}
+
+@keyframes trr-stop-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trr-stop-btn--pending .trr-stop-btn-glyph { animation: none; }
+}
+
 .trr-term-out {
   margin: 0;
   padding: 9px 12px;

@@ -184,7 +184,7 @@ const { Agent } = load('src/core/agent/Agent.ts', {
   '../../shared/assistants': assistants,
   '../context/constitution': load('src/core/context/constitution.ts', { '../../shared/assistants': assistants }),
   '../context/janitor': load('src/core/context/janitor.ts', { '../../shared/assistants': assistants, '../tokens/usageTracker': tokenHelpers }),
-  '../ai/shared': { MAX_TOOL_TIMEOUT_MS: 100 }, '../../shared/subagent-roles': empty,
+  '../ai/shared': { MAX_TOOL_TIMEOUT_MS: 100, MAX_RUN_COMMAND_TIMEOUT_MS: 100 }, '../../shared/subagent-roles': empty,
   '../logger': { log() {} }, './utils': { FALLBACK_SYSTEM_PROMPT: 'test', normalizeToolName: x => x, dropOldestRoundsIfOverflow: x => x },
   './validateArgs': empty, './toolDispatcher': { ToolDispatcher: class {
     resetForRun() { this.fileMap = new Map() }

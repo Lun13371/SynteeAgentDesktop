@@ -669,11 +669,15 @@ function stripAnsiRenderer(text: string): string {
 // маркер __SYNTEE_DONE вырезан) в <pre> с авто-скроллом. rAF-throttle чтобы
 // не ре-рендерить на каждый чанк. Buffer capped 50KB (хвост) — иначе длинный
 // вывод (npm install) раздул бы DOM.
-const LiveCommandOutput = memo(function LiveCommandOutput({ sessionId, command }: {
+const LiveCommandOutput = memo(function LiveCommandOutput({ sessionId, command, chatId, callId }: {
   sessionId?: string
   command: string
+  /** §stop-tool — нужны для остановки именно этого вызова из карточки. */
+  chatId?: string
+  callId?: string
 }) {
   const [output, setOutput] = useState('')
+  const [stopping, setStopping] = useState(false)
   const bufRef = useRef('')
   const rafRef = useRef<number | null>(null)
   const pendingRef = useRef(false)
@@ -728,11 +732,51 @@ const LiveCommandOutput = memo(function LiveCommandOutput({ sessionId, command }
         <span className="trr-term-prompt">$</span>
         <code className="trr-term-cmd-text">{command || '(команда не записана)'}</code>
         {command && <CopyCommandButton value={command} />}
+        {callId && chatId && (
+          <StopCommandButton
+            stopping={stopping}
+            onStop={() => {
+              if (stopping) return
+              setStopping(true)
+              // Возврат в исходное состояние — на случай если main не ответил
+              // (воркер уже умер): кнопка не должна залипнуть навсегда.
+              window.setTimeout(() => setStopping(false), 8000)
+              void window.syntee.chat.cancelTool(chatId, callId)
+            }}
+          />
+        )}
       </div>
       <pre ref={preRef} className="trr-term-out">{output || 'ожидание вывода…'}</pre>
     </div>
   )
-}, (prev, next) => prev.sessionId === next.sessionId && prev.command === next.command)
+}, (prev, next) => prev.sessionId === next.sessionId && prev.command === next.command &&
+  prev.chatId === next.chatId && prev.callId === next.callId)
+
+/**
+ * §stop-tool — компактная кнопка остановки команды.
+ *
+ * Живёт рядом с «Копировать» только пока команда выполняется: после
+ * результата карточка рендерится другим компонентом, и кнопки там нет.
+ * Квадратик, а не текст: шапка карточки узкая, подпись «Остановить» ломала
+ * строку команды. Смысл раскрывает title.
+ */
+const StopCommandButton = memo(function StopCommandButton({ stopping, onStop }: {
+  stopping: boolean
+  onStop: () => void
+}) {
+  return (
+    <button
+      type="button"
+      className={`trr-stop-btn${stopping ? ' trr-stop-btn--pending' : ''}`}
+      title={stopping ? 'Останавливаю команду…' : 'Остановить команду'}
+      aria-label="Остановить команду"
+      disabled={stopping}
+      onClick={onStop}
+    >
+      <span className="trr-stop-btn-glyph" aria-hidden="true" />
+    </button>
+  )
+}, (prev, next) => prev.stopping === next.stopping)
 
 /** Копирование команды прямо из живой карточки (без импорта рендера результата). */
 const CopyCommandButton = memo(function CopyCommandButton({ value }: { value: string }) {
@@ -803,13 +847,15 @@ const DiffBlock = memo(function DiffBlock({ diff, path, isFail }: {
 
 // Один блок итерации
 const IterationBlock = memo(function IterationBlock({
-  iter, isLast, isRunning, mode, liveSessionId, animateEntrance,
+  iter, isLast, isRunning, mode, liveSessionId, animateEntrance, chatId,
 }: {
   iter: Iteration
   isLast: boolean
   isRunning: boolean
   mode: ToolOutputMode
   liveSessionId?: string
+  /** §stop-tool — chatId для остановки выполняющегося run_command. */
+  chatId?: string
   // Entrance-анимация только у последнего (нового) шага живой ленты.
   // Раньше флаг стоял у всех и каскадная задержка index*0.04 давала до 4с
   // «пустоты» при раскрытии длинной цепочки, а смена флага перезапускала
@@ -1220,6 +1266,8 @@ const IterationBlock = memo(function IterationBlock({
                     <LiveCommandOutput
                       sessionId={liveSessionId}
                       command={String(iter.call.toolArgs?.command ?? '')}
+                      chatId={chatId}
+                      callId={iter.call.callId}
                     />
                   ) : (
                     <div className="tc2-section tc2-section--running">
@@ -1237,7 +1285,8 @@ const IterationBlock = memo(function IterationBlock({
   )
 }, (prev, next) => prev.iter === next.iter && prev.isLast === next.isLast &&
   prev.isRunning === next.isRunning && prev.mode === next.mode &&
-  prev.liveSessionId === next.liveSessionId && prev.animateEntrance === next.animateEntrance)
+  prev.liveSessionId === next.liveSessionId && prev.animateEntrance === next.animateEntrance &&
+  prev.chatId === next.chatId)
 
 // Сколько итераций показываем при раскрытии цепочки и шаг догрузки.
 const ITERS_PAGE = 15
@@ -1984,6 +2033,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                     isRunning={!!isRunning}
                     mode={mode}
                     liveSessionId={runCmdActive && iter.call.toolName === 'run_command' && !iter.result ? runCmdSessionId : undefined}
+                    chatId={chatId}
                     // Анимация появления — ТОЛЬКО у последнего (только что
                     // добавленного) шага. Раньше флаг стоял у всех: при любом
                     // ре-рендере/смене флага класс пересоздавался и анимация

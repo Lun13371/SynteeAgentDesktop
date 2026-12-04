@@ -21,7 +21,7 @@ import {
 } from '../context/contextManager'
 import type { ChatMessage } from '../context/contextManager'
 import { calibrationKey, computeRequestContextSnapshot, type UsageSnapshot } from '../tokens/usageTracker'
-import { MAX_TOOL_TIMEOUT_MS } from '../ai/shared'
+import { MAX_TOOL_TIMEOUT_MS, MAX_RUN_COMMAND_TIMEOUT_MS } from '../ai/shared'
 import { getSubagentRole } from '../../shared/subagent-roles'
 import type { FileCacheEntry } from '../context/fileCacheTypes'
 import { resolve } from 'path'
@@ -183,6 +183,24 @@ export class Agent {
   private loopGuardHits = new Map<string, number>()
   // §1.8 — undo/rollback: стек {path, originalContent} для отмены последних изменений
   private undoStack: Array<{ path: string; originalContent: string | null }> = []
+
+  /**
+   * §stop-tool — AbortController'ы выполняющихся tool-call'ов по callId.
+   *
+   * Кнопка «Остановить» в карточке run_command должна гасить ОДНУ команду, а не
+   * весь ран: chat:stop убивает воркер целиком (теряется остальной прогресс),
+   * а здесь мы прерываем конкретный вызов. Сигнал доходит до runCommand, и тот
+   * убивает дерево процессов команды.
+   */
+  private toolCallAborts = new Map<string, AbortController>()
+
+  /** Прерывает конкретный выполняющийся tool-call. true — вызов найден. */
+  cancelToolCall(callId: string): boolean {
+    const ctrl = this.toolCallAborts.get(callId)
+    if (!ctrl) return false
+    ctrl.abort()
+    return true
+  }
 
   /**
    * §steer — реплики пользователя, присланные ПОСРЕДИ активного рана
@@ -2084,17 +2102,34 @@ export class Agent {
               codeTrace = codeResult.trace
               result = { success: codeResult.success, output: codeResult.output, error: codeResult.error }
             } else {
-              const toolPromise = this.executeTool(fn.name, args, callbacks, dryRunMode, callId, callSignal)
-              // MCP and sub-agents manage their own timeouts and cancellation.
-              if (isMcpTool || fn.name === 'spawn_agent') {
-                result = await toolPromise
-              } else {
-                let timer: ReturnType<typeof setTimeout> | undefined
-                const timeout = new Promise<never>((_, reject) => {
-                  timer = setTimeout(() => reject(new Error(`Tool ${fn.name} exceeded the execution timeout (${MAX_TOOL_TIMEOUT_MS / 1000}s).`)), MAX_TOOL_TIMEOUT_MS)
-                })
-                try { result = await Promise.race([toolPromise, timeout]) }
-                finally { clearTimeout(timer) }
+              // §stop-tool — per-call AbortController: кнопка «Остановить» в
+              // карточке тула гасит именно этот вызов, не весь ран. Сигнал
+              // комбинируем с ran-level: chat:stop по-прежнему рвёт всё.
+              const callAbort = new AbortController()
+              if (callId) this.toolCallAborts.set(callId, callAbort)
+              const combinedSignal = callSignal
+                ? AbortSignal.any([callSignal, callAbort.signal])
+                : callAbort.signal
+              const toolPromise = this.executeTool(fn.name, args, callbacks, dryRunMode, callId, combinedSignal)
+              try {
+                // MCP and sub-agents manage their own timeouts and cancellation.
+                if (isMcpTool || fn.name === 'spawn_agent') {
+                  result = await toolPromise
+                } else {
+                  // run_command живёт по своему таймауту (900 с по умолчанию) —
+                  // общий guard в 180 с срезал бы долгую сборку раньше времени.
+                  const toolTimeoutMs = fn.name === 'run_command' ? MAX_RUN_COMMAND_TIMEOUT_MS : MAX_TOOL_TIMEOUT_MS
+                  let timer: ReturnType<typeof setTimeout> | undefined
+                  const timeout = new Promise<never>((_, reject) => {
+                    timer = setTimeout(() => reject(new Error(`Tool ${fn.name} exceeded the execution timeout (${toolTimeoutMs / 1000}s).`)), toolTimeoutMs)
+                  })
+                  try { result = await Promise.race([toolPromise, timeout]) }
+                  finally { clearTimeout(timer) }
+                }
+              } finally {
+                // Снимаем регистрацию всегда: и по успеху, и по таймауту/ошибке,
+                // иначе map копил бы мёртвые контроллеры весь ран.
+                if (callId) this.toolCallAborts.delete(callId)
               }
             }
           } catch (toolErr) {
