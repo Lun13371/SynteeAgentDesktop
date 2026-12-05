@@ -16,8 +16,14 @@
  *    сбой парсера не удаляет узлы файла;
  *  - импортёр перерезолвивается из кэша importDetails/callSites: файл не
  *    перечитывается и не переразбирается;
+ *  - правки, сделанные при закрытом приложении (стартовая сверка), тоже
+ *    пересчитывают рёбра неизменённых импортёров и чистят висячие;
  *  - foreground: живые правки активного проекта дренируются раньше фоновой
- *    сборки другого проекта.
+ *    сборки другого проекта;
+ *  - уступка фореграунду — ДОЛЕЙ времени, а не простоем на каждый файл:
+ *    занятый чат не превращает проход в «8 минут ожидания» на 100 файлах;
+ *  - правки открытого проекта дренируются на месте, а проход сворачивается
+ *    только если активному проекту нужна ПОЛНАЯ сборка.
  *
  * mapBuilder транспилируется на лету (паттерн map-semantic.test.mjs), все
  * зависимости подменяются in-memory шимами.
@@ -593,6 +599,38 @@ test('incremental: импортёр перерезолвивается из кэ
   assert.ok([...store.edges.values()].some(e => e.fromNode === 'a.ts' && e.toNode === 'b.ts'))
 })
 
+test('startup: правка при закрытом приложении пересчитывает рёбра импортёра', async () => {
+  const workdir = makeWorkdir({
+    'a.ts': "import { b } from './b'\nexport function a() {}\n",
+    'b.ts': 'export function b() {}\n',
+  })
+  const store = createStore()
+  const semantic = createSemantic()
+  const sidecar = createSidecar()
+  const projectId = 'p1'
+  const indexer = createIndexer(workdir, { files: ['a.ts', 'b.ts'], status: inventoryStatus({ files: 2, workdir }) })
+  const mod = loadMapBuilder({ store, indexer, sidecar, semantic, projects: { [projectId]: { id: projectId, name: 'P1', workdir } } })
+  const manager = bootManager(mod)
+
+  await manager.buildProject(projectId, true)
+  assert.ok(
+    [...store.edges.values()].some(e => e.fromNode === 'a.ts' && e.toNode === 'b.ts'),
+    'импорт a → b разрешён на первом проходе',
+  )
+
+  // Приложение было закрыто: b.ts изменился на диске, граф остался прежним.
+  // Полный проход стартовой сверки раньше переразбирал только изменённый файл,
+  // поэтому у неизменённого импортёра оставались рёбра на старые символы.
+  fs.writeFileSync(path.join(workdir, 'b.ts'), 'export function b() {}\nexport function b2() {}\n', 'utf8')
+  store.calls.replaceFileEdges.length = 0
+  const pruneBefore = store.calls.pruneDanglingEdges
+  await manager.buildProject(projectId, false)
+
+  assert.ok(store.calls.replaceFile.includes('b.ts'), 'изменённый файл переразобран')
+  assert.ok(store.calls.replaceFileEdges.includes('a.ts'), 'рёбра неизменённого импортёра не пересчитаны')
+  assert.ok(store.calls.pruneDanglingEdges > pruneBefore, 'висячие рёбра не подчищены (файлов не удаляли)')
+})
+
 test('foreground: живые правки активного проекта дренируются раньше фоновой сборки', async () => {
   const activeDir = makeWorkdir({ 'a.ts': 'export function a() {}\n' })
   const backgroundDir = makeWorkdir({ 'z.ts': 'export function z() {}\n' })
@@ -815,7 +853,47 @@ test('opening a watched map reuses it while explicit rebuild and inventory repla
   assert.ok(await ready(3), 'replaced inventory needs reconciliation')
 })
 
-test('preempt: фоновая сборка уступает активному проекту и возвращается в очередь', async () => {
+test('truncated: усечённый лимитами инвентарь не зацикливает полную пересборку', async () => {
+  // Проект, упирающийся в лимиты скана (глубина/число файлов), никогда не
+  // станет authoritative. Раньше из-за этого schemaVersion не фиксировалась →
+  // каждый проход шёл с force=true (полный перепарс всех файлов), а
+  // watchedBuilds не запоминался → любое открытие проекта запускало новую
+  // полную сборку. На проекте в 11 783 файла это повторные блокировки main.
+  const workdir = makeWorkdir({ 'a.ts': 'export function a() {}\n' })
+  const store = createStore()
+  const sidecar = createSidecar()
+  const projectId = 'p1'
+  const indexer = createIndexer(workdir, {
+    files: ['a.ts'],
+    status: inventoryStatus({ files: 1, workdir, truncated: true, complete: false, authoritative: false }),
+  })
+  const manager = bootManager(loadMapBuilder({
+    store, indexer, sidecar, semantic: createSemantic(),
+    projects: { [projectId]: { id: projectId, name: 'P1', workdir } },
+  }))
+
+  await manager.buildProject(projectId, false)
+  assert.equal(store.getStatus(projectId).state, 'partial', 'карта честно помечена partial')
+  assert.equal(
+    store.getMeta(projectId, 'schemaVersion'), '5',
+    'схема не зафиксирована — следующий проход снова пойдёт с force',
+  )
+
+  const builds = store.calls.setStatus.filter(p => p.state === 'building').length
+  const parses = sidecar.calls.length
+  manager.setActiveProject(projectId)
+  manager.ensureProject(projectId)
+  await waitFor(() => !manager.loopActive, 2000)
+  await sleep(120)
+
+  assert.equal(
+    store.calls.setStatus.filter(p => p.state === 'building').length, builds,
+    'открытие проекта запустило полную пересборку заново',
+  )
+  assert.equal(sidecar.calls.length, parses, 'файлы переразобраны повторно')
+})
+
+test('preempt: фон не сворачивается ради правок открытого проекта, но уступает его полной сборке', async () => {
   const backgroundFiles = {}
   for (let i = 0; i < 60; i++) backgroundFiles[`f${i}.ts`] = `export function f${i}() {}\n`
   const activeDir = makeWorkdir({ 'a.ts': 'export function a() {}\n' })
@@ -835,14 +913,27 @@ test('preempt: фоновая сборка уступает активному �
   manager.activeProjectId = 'p1'
   manager.pendingChanges.set(activeDir, new Set(['a.ts']))
 
-  const build = manager.buildProject('p2', true)
-  // Даём фоновой сборке начать паузы между файлами.
-  await sleep(60)
-  await build
+  await manager.buildProject('p2', true)
 
-  assert.ok(store.files.size < 60, 'фоновая сборка прервалась, не дойдя до конца')
-  assert.notEqual(store.getStatus('p2').state, 'ready', 'статус не остался «building» и не соврал про ready')
-  assert.ok(manager.queue.includes('p2'), 'прерванный проект вернулся в очередь')
+  // Раньше проход сворачивался на первой же правке активного проекта и
+  // начинался заново (на 11k файлов — бесконечный цикл и повторные
+  // `schema none → 5`). Теперь правки дренируются на месте.
+  assert.ok(Object.keys(backgroundFiles).every(f => store.files.has(f)),
+    'фоновая сборка дошла до конца, а не перезапустилась')
+  // store в шиме не разделён по проектам, поэтому проверяем запись, а не
+  // содержимое карты: правка открытого проекта применена ВО ВРЕМЯ прохода.
+  assert.ok(store.calls.replaceFile.includes('a.ts'),
+    'правка открытого проекта применена во время фонового прохода')
+  assert.ok(!manager.queue.includes('p2'), 'проход не ушёл на повтор')
+
+  // А если открытому проекту нужна ПОЛНАЯ сборка — фон уступает: два
+  // писателя в один граф недопустимы.
+  manager.queue.push('p1')
+  manager.pendingChanges.set(activeDir, new Set(['a.ts']))
+  await manager.buildProject('p2', true)
+
+  assert.notEqual(store.getStatus('p2').state, 'building', 'статус не остался «building»')
+  assert.ok(manager.queue.includes('p2'), 'вытесненный проект вернулся в очередь')
 })
 
 test('loop: проект с идущим инкременталом не берётся в полную сборку', async () => {
@@ -954,3 +1045,154 @@ test('recovery: удаление цели пересоздаёт след, по�
     'ребро a.ts → b.ts вернулось после повторного появления файла')
   assert.ok(![...store.unresolved.keys()].some(k => k.startsWith('a.ts|import|b|')))
 })
+
+// ─── Живые цифры прохода (панель «Проекты» ↔ полоска активности) ────────────
+
+test('live progress: снимок прохода доступен вне потока событий, семантика его не перебивает', async () => {
+  const workdir = makeWorkdir({ 'a.ts': 'export function a() {}\n' })
+  const store = createStore()
+  const semantic = createSemantic()
+  const sidecar = createSidecar()
+  const projectId = 'p1'
+  const indexer = createIndexer(workdir, { files: ['a.ts'], status: inventoryStatus({ files: 1, workdir }) })
+  const mod = loadMapBuilder({ store, indexer, sidecar, semantic, projects: { [projectId]: { id: projectId, name: 'P1', workdir } } })
+  const manager = bootManager(mod)
+
+  // Проход: 328 из 740 просмотрено, в графе пока 163 файла с прошлой сборки.
+  manager.emit({ projectId, phase: 'parsing', percent: 40, indexedFiles: 328, processedFiles: 328, totalFiles: 740 })
+  let live = manager.getLiveProgress(projectId)
+  assert.equal(live.phase, 'parsing')
+  assert.equal(live.processedFiles, 328)
+  assert.equal(live.totalFiles, 740)
+
+  // Событие семантики несёт ДОКУМЕНТЫ: файловые счётчики прохода не трогаем,
+  // иначе панель показала бы «40/4373 файлов».
+  manager.emit({
+    projectId, phase: 'semantic', percent: 1, indexedFiles: 40, totalFiles: 4373,
+    semantic: { state: 'warming', indexedDocs: 40, totalDocs: 4373 },
+  })
+  live = manager.getLiveProgress(projectId)
+  assert.equal(live.phase, 'parsing', 'семантика не перекрывает снимок прохода')
+  assert.equal(live.totalFiles, 740)
+
+  // Терминальная фаза перекрывает снимок: дальше панель читает БД.
+  manager.emit({ projectId, phase: 'ready', percent: 100, indexedFiles: 706, processedFiles: 740, totalFiles: 706 })
+  live = manager.getLiveProgress(projectId)
+  assert.equal(live.phase, 'ready')
+  assert.equal(live.indexedFiles, 706)
+})
+
+test('listStats и UI берут один и тот же числитель (иначе панель врёт)', () => {
+  const ipc = fs.readFileSync(path.join(root, 'src/main/ipc/projectMap.ipc.ts'), 'utf8')
+  // Живые цифры подмешиваются только для идущей сборки: готовую карту не подменяем.
+  assert.match(ipc, /status\.state === 'building'/)
+  assert.match(ipc, /getLiveProgress\(p\.id\)/)
+  assert.match(ipc, /live\.processedFiles \?\? live\.indexedFiles/)
+
+  const strip = fs.readFileSync(path.join(root, 'src/renderer/src/components/ui/ActivityStrip/ChatActivityStrip.tsx'), 'utf8')
+  assert.match(strip, /map\.processedFiles \?\? map\.indexedFiles/)
+  // Семантика — отдельная активность: свои документы, свой прогресс.
+  assert.match(strip, /id: 'projectMapSemantic'/)
+
+  const tab = fs.readFileSync(path.join(root, 'src/renderer/src/components/settings/ProjectMapSettingsTab/ProjectMapSettingsTab.tsx'), 'utf8')
+  assert.match(tab, /p\.processedFiles \?\? p\.indexedFiles/)
+  // Таблица обновляется и на нетерминальных фазах, а не только по семантике.
+  assert.match(tab, /now - lastStatsReload\.current > 1000/)
+})
+
+test('abandon: прерванный проход не оставляет дробь «файлы графа / инвентарь»', async () => {
+  const workdir = makeWorkdir({ 'a.ts': 'export function a() {}\n', 'b.ts': 'export function b() {}\n' })
+  const store = createStore()
+  const semantic = createSemantic()
+  const sidecar = createSidecar()
+  const projectId = 'p1'
+  const indexer = createIndexer(workdir, { files: ['a.ts', 'b.ts'], status: inventoryStatus({ files: 2, workdir }) })
+  const mod = loadMapBuilder({ store, indexer, sidecar, semantic, projects: { [projectId]: { id: projectId, name: 'P1', workdir } } })
+  const manager = bootManager(mod)
+
+  await manager.buildProject(projectId, true)
+  // Начало нового прохода: инвентарь посчитан (740), файлы ещё не записаны.
+  store.setStatus(projectId, { state: 'building', totalFiles: 740 })
+  manager.abandonBuild(projectId)
+
+  const st = store.getStatus(projectId)
+  assert.equal(st.state, 'ready')
+  assert.equal(st.indexedFiles, 2, 'числитель — фактическое содержимое графа')
+  assert.equal(st.totalFiles, 2, 'знаменатель не остаётся от прерванного прохода')
+})
+
+// ─── Уступка фореграунду: доля времени, а не простой на каждый файл ──────────
+
+test('foreground: занятый чат не превращается в простой по 5 с на файл', async () => {
+  const files = {}
+  for (let i = 0; i < 8; i++) files[`f${i}.ts`] = `export function f${i}() {}\n`
+  const workdir = makeWorkdir(files)
+  const store = createStore()
+  const semantic = createSemantic()
+  const sidecar = createSidecar()
+  const projectId = 'p1'
+  const indexer = createIndexer(workdir, { files: Object.keys(files), status: inventoryStatus({ files: 8, workdir }) })
+  const mod = loadMapBuilder({ store, indexer, sidecar, semantic, projects: { [projectId]: { id: projectId, name: 'P1', workdir } } })
+  const manager = bootManager(mod)
+  // Чат занят (ответ идёт в ДРУГОМ проекте), фоновый проект — не активный.
+  manager.setForegroundPredicate(() => true)
+  manager.activeProjectId = 'other-project'
+  let last = null
+  manager.setProgressCallback(p => { last = p })
+
+  const started = Date.now()
+  await manager.buildProject(projectId, true)
+  const elapsed = Date.now() - started
+
+  assert.equal(store.files.size, 8, 'все файлы проиндексированы, а не отложены')
+  // Старое поведение: до 5 с ожидания на каждый из 8 файлов (≥ 40 с).
+  assert.ok(elapsed < 5000, `проход не стоит секундами на каждом файле (было ${elapsed} мс)`)
+  assert.ok(last?.stats && typeof last.stats.parseMs === 'number', 'прогресс несёт замеры прохода')
+  assert.ok(last.stats.waitMs < elapsed, 'уступки чату — часть прохода, а не весь проход')
+})
+
+test('foreground: правки открытого проекта дренируются без сворачивания прохода', async () => {
+  const workdir = makeWorkdir({ 'a.ts': 'export function a() {}\n' })
+  const store = createStore()
+  const semantic = createSemantic()
+  const sidecar = createSidecar()
+  const projectId = 'p1'
+  const indexer = createIndexer(workdir, { files: ['a.ts'], status: inventoryStatus({ files: 1, workdir }) })
+  const mod = loadMapBuilder({ store, indexer, sidecar, semantic, projects: { [projectId]: { id: projectId, name: 'P1', workdir } } })
+  const manager = bootManager(mod)
+
+  await manager.buildProject(projectId, true)
+  manager.activeProjectId = projectId
+
+  // Фоновая сборка чужого проекта дошла до уступки, а у открытого проекта
+  // появилась живая правка: проход не сворачивается, правка применяется.
+  fs.writeFileSync(path.join(workdir, 'b.ts'), 'export function b() {}\n', 'utf8')
+  indexer.state.files = ['a.ts', 'b.ts']
+  manager.pendingChanges.set(workdir, new Set(['b.ts']))
+  const keepGoing = await manager.yieldForForeground('background-project', false, 1)
+
+  assert.equal(keepGoing, true, 'фоновый проход продолжается, а не начинается заново')
+  assert.ok(store.files.has('b.ts'), 'правка открытого проекта применена на месте')
+
+  // А вот полная сборка открытого проекта вытесняет фоновый проход:
+  // два писателя в один граф недопустимы.
+  manager.queue.push(projectId)
+  manager.pendingChanges.set(workdir, new Set(['b.ts']))
+  const preempted = await manager.yieldForForeground('background-project', false, 1)
+  assert.equal(preempted, false, 'активному проекту нужна полная сборка — фон уступает')
+})
+
+test('source guard: уступка чату — доля времени, а не 5 с на файл', () => {
+  const src = fs.readFileSync(path.join(root, 'src/core/projectMap/mapBuilder.ts'), 'utf8')
+  // Старое поведение: до 5 с ожидания на КАЖДЫЙ файл, лимит начинался заново.
+  assert.doesNotMatch(src, /const FOREGROUND_WAIT_MS = /)
+  assert.match(src, /const BUSY_WORK_QUANTUM_MS = \d+/)
+  assert.match(src, /busyWorkMs \+= Math\.max\(0, costMs\)/, 'уступка пропорциональна стоимости шага')
+  // Правки активного проекта дренируются на месте, а не ценой перезапуска.
+  assert.match(src, /private async serveActiveProject/)
+  assert.doesNotMatch(src, /shouldDeferToActive/)
+  // Замеры прохода уходят и в лог, и в прогресс (панель настроек).
+  assert.match(src, /уступки чату %dмс/)
+  assert.match(src, /stats: this\.statsSnapshot\(\)/)
+})
+

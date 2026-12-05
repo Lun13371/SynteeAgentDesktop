@@ -726,3 +726,15 @@ test('getSemanticStatus — незапрошенный проект честно
   const empty = loadMapSemantic({ store: { countDocs: () => ({ total: 0, indexed: 0 }) } })
   assert.equal(empty.getSemanticStatus('p1').state, 'off')
 })
+
+test('worker: занятый чат не останавливает прогрев на минуту', () => {
+  const src = fs.readFileSync(path.join(root, 'src/core/projectMap/mapSemantic.ts'), 'utf8')
+  // Раньше здесь было ожидание до 60 с: прогрев вставал целиком на каждый
+  // проект, пока в чате шёл ответ (а он большую часть времени ждёт API).
+  assert.doesNotMatch(src, /FOREGROUND_WAIT_CAP_MS/)
+  assert.match(src, /const FOREGROUND_PAUSE_MS = \d/)
+  assert.match(src, /const BATCH_BUSY = \d+/, 'во время чата пачка меньше')
+  assert.match(src, /pauseForForeground\(\)/, 'пауза перед пачкой, а не полный стоп')
+  // embed и запись в SQLite меряются отдельно: лечатся они по-разному.
+  assert.match(src, /embed %dms, save %dms/)
+})

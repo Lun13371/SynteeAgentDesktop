@@ -74,6 +74,7 @@ import { parseCompactArgs } from '../../shared/slashCommands'
 import { buildContextHistory, countToolCalls } from './chatContextHelpers'
 import { loadAssistantState } from '../../core/context/assistantState'
 import { buildContextUsagePayload } from '../../shared/contextUsage'
+import { forgetContextUsage, getLastContextUsage, rememberContextUsage } from './contextUsageCache'
 import { slimMessagesForUI } from './slimMessages'
 import { getMessagesCached, getMessagesAfterLatestCompactCached, recoverStreamingBuffersForChat } from './historyCache'
 import {
@@ -311,18 +312,21 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
     setActiveAssistantMemoryAllowed(chatId, result.sources.memory)
     invalidateHistoryCache(chatId)
     clearChatLastUsage(chatId)
+    forgetContextUsage(chatId)
     return result
   })
   ipcMain.handle('context:setMessageHidden', (_, chatId: string, messageId: string, hidden: boolean) => {
     const result = setContextMessageHidden(chatId, messageId, hidden)
     invalidateHistoryCache(chatId)
     clearChatLastUsage(chatId)
+    forgetContextUsage(chatId)
     return result
   })
   ipcMain.handle('context:setMessagePinned', (_, chatId: string, messageId: string, pinned: boolean) => {
     const result = setContextMessagePinned(chatId, messageId, pinned)
     invalidateHistoryCache(chatId)
     clearChatLastUsage(chatId)
+    forgetContextUsage(chatId)
     return result
   })
   ipcMain.handle('context:inspect', async (_, chatId: string): Promise<ContextInspection> => {
@@ -343,13 +347,20 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
     return inspection
   })
 
+  // Последний замер контекста по чату (real или estimate). Renderer просит его
+  // при смене чата: `context:calculate` молчит во время активного рана, и без
+  // этого кольцо показывало «…» до следующего события рана.
+  ipcMain.handle('context:getLast', (_, chatId: string) => getLastContextUsage(chatId))
+
   const contextCalculations = new Map<string, symbol>()
-  ipcMain.handle('context:calculate', async (_, chatId: string) => {
+  // `done: false` — расчёт не выполнен (активный ран, выключенный счётчик или
+  // нет окна). Renderer по этому флагу повторяет запрос, когда ран завершится.
+  ipcMain.handle('context:calculate', async (_, chatId: string): Promise<{ done: boolean }> => {
     const calculation = Symbol()
     contextCalculations.set(chatId, calculation)
     try {
       const win = mainWindow.getWindow()
-      if (!win || activeRuns.has(chatId) || activeRunMeta.has(chatId)) return
+      if (!win || activeRuns.has(chatId) || activeRunMeta.has(chatId)) return { done: false }
 
       const storeData: Record<string, unknown> = {}
       const storeKeys = [
@@ -371,13 +382,13 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
       const providerId = chatModel?.modelProvider ?? main?.providerId ?? ''
 
       const ctxSettings = getContextSettings(storeData)
-      if (!ctxSettings.tokenCounterEnabled) return
+      if (!ctxSettings.tokenCounterEnabled) return { done: false }
 
       const contextWindow = getModelContextWindow(storeData, 'main', { modelId, providerId })
       const calibration = calibrationKey(providerId, modelId)
       const sysPrompt = await getSystemPrompt(store, chatId)
       if (contextCalculations.get(chatId) !== calculation || win.isDestroyed()
-        || activeRuns.has(chatId) || activeRunMeta.has(chatId)) return
+        || activeRuns.has(chatId) || activeRunMeta.has(chatId)) return { done: false }
 
       // Загружаем историю (как в chat:send) — для incognito-чатов она пуста.
       // Live-подмножество: сообщения после последнего divider'а (старые
@@ -397,12 +408,12 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
         calibrationKey: calibration,
       })
 
-      win.webContents.send(IPC_EVENTS.CONTEXT_USAGE, {
+      const payload = {
         ...buildContextUsagePayload({
           chatId,
           snapshot,
-          source: 'estimate',
-          scope: 'next_request',
+          source: 'estimate' as const,
+          scope: 'next_request' as const,
           providerId,
           modelId,
           pricing: getModelPriceInfo(providerId, modelId),
@@ -410,9 +421,13 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
           toolCallsCount: countToolCalls(liveMessages),
         }),
         ...getChatCost(chatId),
-      })
+      }
+      rememberContextUsage(payload)
+      win.webContents.send(IPC_EVENTS.CONTEXT_USAGE, payload)
+      return { done: true }
     } catch (e) {
       log('[context:calculate] error chatId=%s: %s', chatId, (e as Error).message)
+      return { done: false }
     } finally {
       if (contextCalculations.get(chatId) === calculation) contextCalculations.delete(chatId)
     }
@@ -1074,6 +1089,7 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
       // покажет старое значение. Эмитим пост-сжатый estimate честно как
       // 'estimate' (в UI «≈»): provider usage после сжатия ещё не существует.
       clearChatLastUsage(chatId)
+      forgetContextUsage(chatId)
       if (ctxSettings.tokenCounterEnabled) {
         try {
           const contextWindow = realContextWindow
@@ -1086,12 +1102,12 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
             calibrationKey: calibration,
           })
           const win = mainWindow.getWindow()
-          win?.webContents.send(IPC_EVENTS.CONTEXT_USAGE, {
+          const payload = {
             ...buildContextUsagePayload({
               chatId,
               snapshot,
-              source: 'estimate',
-              scope: 'next_request',
+              source: 'estimate' as const,
+              scope: 'next_request' as const,
               compressed: true,
               // Кол-во сообщений должно соответствовать breakdown.history —
               // он посчитан по result.messages (tail). Раньше здесь стоял
@@ -1101,7 +1117,9 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
               toolCallsCount: countToolCalls(history),
             }),
             ...getChatCost(chatId),
-          })
+          }
+          rememberContextUsage(payload)
+          win?.webContents.send(IPC_EVENTS.CONTEXT_USAGE, payload)
         } catch (e) {
           log('[chat:compact] post-compact CONTEXT_USAGE emit failed: %s', (e as Error).message)
         }

@@ -897,8 +897,12 @@ const synteeAPI = {
     setMessagePinned: (chatId: string, messageId: string, pinned: boolean) => ipcRenderer.invoke('context:setMessagePinned', chatId, messageId, pinned) as Promise<boolean>,
     estimateInput: (params: { text: string }) =>
       ipcRenderer.invoke('context:estimateInput', params),
+    // `done:false` — расчёт не выполнялся (активный ран / выключен счётчик).
     calculate: (chatId: string) =>
-      ipcRenderer.invoke('context:calculate', chatId),
+      ipcRenderer.invoke('context:calculate', chatId) as Promise<{ done: boolean }>,
+    // Последний замер контекста этого чата (real или estimate) или null.
+    getLast: (chatId: string) =>
+      ipcRenderer.invoke('context:getLast', chatId) as Promise<import('../shared/contextUsage').ContextUsagePayload | null>,
   },
 
   models: {

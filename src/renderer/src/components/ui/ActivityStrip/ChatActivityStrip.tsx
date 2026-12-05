@@ -35,6 +35,11 @@ export default function ChatActivityStrip() {
   const [assistVisible, setAssistVisible] = useState(false)
   const [map, setMap] = useState<CodeMapProgress | null>(null)
   const [mapVisible, setMapVisible] = useState(false)
+  // Семантика — ОТДЕЛЬНАЯ активность: у неё свои единицы (документы) и свой
+  // прогресс. Раньше она переиспользовала поля сборки карты, и полоска
+  // откатывалась со 100% на 1%, а «файлы» превращались в документы.
+  const [semantic, setSemantic] = useState<CodeMapProgress | null>(null)
+  const [semanticVisible, setSemanticVisible] = useState(false)
   // Активный проект открытого чата: чужие проекты не перебивают уведомлениями,
   // пока идёт его индексация (карта и/или семантика). Когда у активного всё
   // готово — прогресс других проектов снова показывается.
@@ -82,12 +87,19 @@ export default function ChatActivityStrip() {
       // Мелкие быстрые правки (инкрементал на пару файлов) — молча, чтобы
       // полоска не надоедала. Показываем только заметные синки/сборки.
       if (p.incremental && (p.changedFiles ?? 0) < 20) return
-      // Трекинг готовности активного проекта по его же событиям.
-      if (p.projectId === activeProjectId) {
-        if (p.semantic) activeDoneRef.current = isCodeMapSemanticSettled(p.semantic.state)
-        else if (isCodeMapPhaseTerminal(p.phase)) activeDoneRef.current = true
-        else activeDoneRef.current = false
+      // Семантика — своя активность со своими счётчиками (документы).
+      if (p.semantic) {
+        if (p.projectId === activeProjectId) activeDoneRef.current = isCodeMapSemanticSettled(p.semantic.state)
+        setSemantic(p)
+        setSemanticVisible(true)
+        // Ошибка семантики приходит состоянием, а не фазой: иначе полоска
+        // висела бы «готовой» вечно.
+        if (p.phase === 'ready') setTimeout(() => setSemanticVisible(false), 3000)
+        if (p.phase === 'error' || p.semantic.state === 'error') setTimeout(() => setSemanticVisible(false), 6000)
+        return
       }
+      // Трекинг готовности активного проекта по его же событиям.
+      if (p.projectId === activeProjectId) activeDoneRef.current = isCodeMapPhaseTerminal(p.phase)
       setMap(p)
       setMapVisible(true)
       // Терминальные фазы (ready / partial / error) сами прячутся — partial
@@ -117,9 +129,12 @@ export default function ChatActivityStrip() {
     // partial — терминальная фаза: не спиннер и не «готово», а «неполная».
     const partial = map.phase === 'partial'
     const busy = !isCodeMapPhaseTerminal(map.phase)
+    // processedFiles — сколько файлов просмотрено в проходе (включая
+    // неизменённые/исключённые); indexedFiles в статусе — файлы в графе.
+    const processed = map.processedFiles ?? map.indexedFiles
     const detail: string[] = []
     if (map.projectName) detail.push(map.projectName)
-    if (busy && map.totalFiles > 0) detail.push(`${map.indexedFiles}/${map.totalFiles}`)
+    if (busy && map.totalFiles > 0) detail.push(`${processed}/${map.totalFiles}`)
     if (busy && (map.pendingProjects ?? 0) > 0) detail.push(`ещё ${map.pendingProjects} пр.`)
     if (partial) {
       if (map.totalFiles > map.indexedFiles) detail.push(`${map.indexedFiles}/${map.totalFiles} файлов`)
@@ -133,6 +148,22 @@ export default function ChatActivityStrip() {
       label: MAP_LABELS[map.phase] ?? 'Карта проекта',
       detail: detail.join(' · ') || undefined,
       percent: map.percent,
+      progress: busy,
+    })
+  }
+
+  if (semanticVisible && semantic?.semantic) {
+    const s = semantic.semantic
+    const busy = s.state === 'warming'
+    const detail: string[] = []
+    if (semantic.projectName) detail.push(semantic.projectName)
+    detail.push(`${s.indexedDocs}/${s.totalDocs} док.`)
+    items.push({
+      id: 'projectMapSemantic',
+      state: busy ? 'busy' : s.state === 'error' ? 'error' : 'ready',
+      label: 'Индексирую семантику',
+      detail: detail.join(' · '),
+      percent: semantic.percent,
       progress: busy,
     })
   }

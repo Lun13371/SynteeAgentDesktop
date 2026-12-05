@@ -62,6 +62,7 @@ import { getFileCacheSnapshot, mergeFileCache } from '../../core/context/fileRea
 import { getMessagesAfterLatestCompactCached } from './historyCache'
 import { buildContextHistory, countToolCalls, formatReplyQuote } from './chatContextHelpers'
 import { buildContextUsagePayload, type ContextUsageBreakdown, type ContextUsagePayload } from '../../shared/contextUsage'
+import { rememberContextUsage } from './contextUsageCache'
 import { slimMessageForUI } from './slimMessages'
 import { log, withLogPrivacy } from '../../core/logger'
 import { perfMark, perfEvent, perfPhaseAsync } from '../../core/performanceDiagnostics'
@@ -2490,11 +2491,11 @@ async function runChatSendScoped(
               ? { estimated: rawEstimate, key: calibrationKey(workerUsage.providerId, workerUsage.modelId) }
               : null
           }
-          win?.webContents.send(IPC_EVENTS.CONTEXT_USAGE, {
+          const payload = {
             ...buildContextUsagePayload({
               chatId: params.chatId,
               snapshot: usageSnapshot,
-              source: workerUsage.source === 'real' ? 'real' : 'estimate',
+              source: workerUsage.source === 'real' ? 'real' as const : 'estimate' as const,
               scope: workerUsage.scope,
               compressed: contextCompressed,
               historyMessages: history.length,
@@ -2505,7 +2506,9 @@ async function runChatSendScoped(
               modelId: workerUsage.modelId,
             }),
             ...getChatCost(params.chatId),
-          })
+          }
+          rememberContextUsage(payload)
+          win?.webContents.send(IPC_EVENTS.CONTEXT_USAGE, payload)
           break
         }
 
@@ -2809,18 +2812,20 @@ ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}
         { role: 'user', content: run.imageParts?.length
           ? [...run.imageParts, { type: 'text', text: effectiveContent }] : effectiveContent },
       ], getModelContextWindow(storeData), requestSchemas, calibration)
-      win?.webContents.send(IPC_EVENTS.CONTEXT_USAGE, {
+      const payload = {
         ...buildContextUsagePayload({
           chatId: params.chatId,
           snapshot: requestSnapshot,
-          source: 'estimate',
-          scope: 'next_request',
+          source: 'estimate' as const,
+          scope: 'next_request' as const,
           compressed: contextCompressed,
           historyMessages: estimatedHistory.length,
           toolCallsCount: countToolCalls(history),
         }),
         ...getChatCost(params.chatId),
-      })
+      }
+      rememberContextUsage(payload)
+      win?.webContents.send(IPC_EVENTS.CONTEXT_USAGE, payload)
     }
     worker.postMessage({
       goal: activeGoal,

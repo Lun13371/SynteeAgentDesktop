@@ -82,6 +82,7 @@ export function useContextCounter({
   // the main model's context usage, and later estimates must retain totals.
   const lastCostRef = useRef<Partial<CostFields> | null>(null)
   const isRunningRef = useRef(isRunning)
+  const wasRunningRef = useRef(isRunning)
   useEffect(() => {
     isRunningRef.current = isRunning
     const base = lastPushRef.current
@@ -148,10 +149,38 @@ export function useContextCounter({
     inputTokensRef.current = 0
   }, [chatId, enabled])
 
+  // Гидрируем последний замер этого чата из main. Смена чата снапшот стирает,
+  // а `context:calculate` во время активного рана молчит — без гидратации
+  // возврат в работающий чат показывал «…» вместо прошлого замера.
+  useEffect(() => {
+    if (!enabled || !chatId) return
+    let active = true
+    window.syntee.context.getLast(chatId).then((last: ContextUsagePayload | null) => {
+      if (!active || !last || last.chatId !== chatId) return
+      // Живой push уже пришёл — он свежее кэша.
+      if (lastPushRef.current) return
+      lastPushRef.current = last
+      if (last.pricing !== undefined) pricingRef.current = last.pricing
+      setInfo(buildContextInfo(last, inputTokensRef.current, modelId, isRunningRef.current, pricingRef.current))
+    }).catch(() => { /* тихо — не критично */ })
+    return () => { active = false }
+  }, [chatId, enabled, modelId])
+
   useEffect(() => {
     if (!enabled || !chatId) return
     window.syntee.context.calculate(chatId).catch(() => { /* тихо — не критично */ })
   }, [chatId, enabled, modelId, providerId])
+
+  // Ран завершился, а замера по чату так и нет (расчёт был пропущен из-за
+  // активного рана, а его события не дошли) — просим расчёт ещё раз. Если
+  // данные уже есть, не повторяем: estimate затёр бы точное значение «✓».
+  useEffect(() => {
+    const wasRunning = wasRunningRef.current
+    wasRunningRef.current = isRunning
+    if (!enabled || !chatId || !wasRunning || isRunning) return
+    if (lastPushRef.current) return
+    window.syntee.context.calculate(chatId).catch(() => { /* тихо — не критично */ })
+  }, [isRunning, chatId, enabled])
 
   // Live-обновление при печати — эвристика в renderer (без IPC и tiktoken).
   useEffect(() => {

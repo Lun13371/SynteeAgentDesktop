@@ -10,6 +10,7 @@ import { getSemanticStatus, semanticWorker } from '../../core/projectMap/mapSema
 import { sidecarHealth } from '../../core/sidecar/sidecarClient'
 import { getAllProjects } from '../../core/db'
 import type { GetGraphOptions, CodeMapProgress, ProjectMapProjectStats } from '../../shared/projectMap'
+import { isCodeMapPhaseTerminal } from '../../shared/projectMap'
 
 let _initialized = false
 
@@ -70,12 +71,24 @@ export function registerProjectMapIPC(): void {
   })
 
   ipcMain.handle('projectMap:listStats', (): ProjectMapProjectStats[] => {
-    return getAllProjects().map(p => ({
-      ...store.getStatus(p.id),
-      name: p.name,
-      workdir: p.workdir,
-      semantic: getSemanticStatus(p.id),
-    }))
+    return getAllProjects().map(p => {
+      const status = store.getStatus(p.id)
+      const live = projectMapManager.getLiveProgress(p.id)
+      // Пока идёт проход, БД держит числитель с ПРОШЛОЙ сборки: файлы пишутся
+      // в граф только в фазе резолвинга, а refreshCounts вызывается в конце.
+      // Отдаём живые цифры прохода, чтобы колонка «Файлы» и полоска активности
+      // показывали одно и то же число (было: 163/740 против 328/740).
+      if (status.state === 'building' && live && !isCodeMapPhaseTerminal(live.phase) && live.totalFiles > 0) {
+        status.indexedFiles = live.processedFiles ?? live.indexedFiles
+        status.totalFiles = live.totalFiles
+      }
+      return {
+        ...status,
+        name: p.name,
+        workdir: p.workdir,
+        semantic: getSemanticStatus(p.id),
+      }
+    })
   })
 
   ipcMain.handle('projectMap:getAutoInfo', () => projectMapManager.autoInfo())

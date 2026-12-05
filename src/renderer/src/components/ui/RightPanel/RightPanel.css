@@ -11,6 +11,7 @@
 .right-panel-wrapper {
   position: relative;
   flex-shrink: 0;
+  width: calc(var(--right-panel-docked-width, 0) * 1px);
   height: 100%;
   overflow: hidden;
   display: flex;
@@ -22,9 +23,33 @@
   opacity: 1;
 }
 
-/* Expanded: ширина управляется widthMV (анимация), тень не нужна */
+/* Expanded: overlay the chat without taking up space in its flex row. */
 .right-panel-wrapper--expanded {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 0;
+  z-index: 50;
   box-shadow: none;
+  transition: width 0.22s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.right-panel-wrapper--expanded.right-panel-wrapper--open {
+  width: calc(100% - 8px);
+}
+
+.right-panel-wrapper:not(.right-panel-wrapper--open) {
+  interactivity: inert;
+}
+
+.right-panel-wrapper--expanded .right-panel {
+  background: color-mix(in srgb, var(--bg-primary) 77%, transparent);
+  backdrop-filter: blur(2px) brightness(0.65);
+  -webkit-backdrop-filter: blur(2px) brightness(0.65);
+  border-left: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .right-panel-wrapper--expanded { transition: none; }
 }
 
 .right-panel-inner {

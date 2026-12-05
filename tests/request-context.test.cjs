@@ -156,7 +156,7 @@ test('the latest measurement wins and a foreign chat never leaks in', () => {
   }, {
     window: { syntee: {
       on: (event, handler) => { events.set(event, handler); return () => events.delete(event) },
-      context: { calculate: async () => {} },
+      context: { calculate: async () => ({ done: true }), getLast: async () => null },
     } },
   })
   try {
@@ -204,7 +204,7 @@ test('draft tokens only change the idle next-request estimate', () => {
     setTimeout: fn => { fn(); return 1 },
     window: { syntee: {
       on: (event, handler) => { events.set(event, handler); return () => events.delete(event) },
-      context: { calculate: async () => {} },
+      context: { calculate: async () => ({ done: true }), getLast: async () => null },
     } },
   })
   useContextCounter({ chatId: 'a', currentInput: 'draft '.repeat(100), modelId: 'm' })
@@ -217,4 +217,41 @@ test('draft tokens only change the idle next-request estimate', () => {
   assert.equal(value.total, 800)
   events.get('usage')({ ...event, source: 'estimate', scope: 'next_request' })
   assert.equal(value.total, 800 + contextUsage.estimateDraftTokens('draft '.repeat(100)))
+})
+
+test('returning to a chat mid-run hydrates the last measurement instead of a dash', async () => {
+  const events = new Map()
+  let value
+  const react = {
+    useState: () => [null, next => { value = next }],
+    useRef: current => ({ current }),
+    useEffect: effect => effect(),
+  }
+  const cached = {
+    chatId: 'a', source: 'real', scope: 'request', estimated: 250_000, limit: 1_000_000,
+    breakdown: { history: 250_000, system: 0, tools: 0, current: 0 }, pricing: null,
+  }
+  let calculates = 0
+  const { useContextCounter } = load('src/renderer/src/hooks/useContextCounter.ts', {
+    react, '@shared/constants': { IPC_EVENTS: { CONTEXT_USAGE: 'usage' } },
+    '@shared/contextUsage': contextUsage,
+  }, {
+    setTimeout: fn => { fn(); return 1 },
+    clearTimeout: () => {},
+    window: { syntee: {
+      on: (event, handler) => { events.set(event, handler); return () => events.delete(event) },
+      // Во время активного рана main расчёт не выполняет (done:false) —
+      // раньше кольцо в этом случае висело с «…» (info === null).
+      context: {
+        calculate: async () => { calculates++; return { done: false } },
+        getLast: async chatId => chatId === 'a' ? cached : null,
+      },
+    } },
+  })
+  useContextCounter({ chatId: 'a', currentInput: '', modelId: 'm', isRunning: true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calculates, 1, 'свежий расчёт всё равно запрашивается')
+  assert.equal(value.total, 250_000, 'гидратация отдаёт последний замер этого чата')
+  assert.equal(value.source, 'real', 'точность замера сохраняется, а не подменяется оценкой')
+  assert.equal(Math.round(value.percent), 25)
 })

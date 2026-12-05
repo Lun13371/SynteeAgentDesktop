@@ -645,6 +645,29 @@ async function runIndexing(
     return removed.relPath
   }
 
+  /**
+   * Убрать запись и всё, что лежит ПОД этим путём.
+   *
+   * Windows при удалении или переименовании каталога присылает событие только
+   * на сам каталог, а записи инвентаря — это вложенные файлы (`deep/a.ts`).
+   * Точное совпадение пути не находило ничего, и целое поддерево оставалось в
+   * «авторитетном» снимке навсегда: карта проекта продолжала держать узлы и
+   * связи файлов, которых на диске уже нет.
+   */
+  const dropSubtree = (fullPath: string): { relPaths: string[]; subtree: boolean } => {
+    const prefix = fullPath.endsWith(sep) ? fullPath : fullPath + sep
+    const relPaths: string[] = []
+    let subtree = false
+    for (let i = entry.files.length - 1; i >= 0; i--) {
+      const f = entry.files[i]
+      if (f.path !== fullPath && !f.path.startsWith(prefix)) continue
+      entry.files.splice(i, 1)
+      relPaths.push(f.relPath)
+      if (f.path !== fullPath) subtree = true
+    }
+    return { relPaths, subtree }
+  }
+
   const flushPending = async (): Promise<void> => {
     debounceTimer = null
     const paths = Array.from(pendingPaths)
@@ -665,7 +688,10 @@ async function runIndexing(
       // его из авторитетного снимка.
       const ignored = entry.gitFiles?.has(relPath) ? false : isIgnored(relPath, name, entry.gitignore)
       if (ignored) {
-        dropIndexed(fullPath)
+        // Событие по игнорируемому пути: файла (или целого каталога) в
+        // инвентаре быть не должно. Эмитить нечего — потребители такие пути
+        // всё равно отфильтровывают, — но снимок обязан остаться без них.
+        dropSubtree(fullPath)
         continue
       }
       let st
@@ -679,9 +705,19 @@ async function runIndexing(
         // запись нельзя: watcher о ней больше не сообщит, и авторитетный
         // снимок навсегда потеряет файл. Просим сверку.
         if (code === 'ENOENT' || code === 'ENOTDIR') {
-          // файл удалён — событие всё равно нужно (потребитель уберёт его из графа)
-          changedRel.push(relPath)
-          dropIndexed(fullPath)
+          // Удаление подтверждено. Путь мог быть КАТАЛОГОМ (удалён целиком или
+          // переименован) — тогда снимаем и всё поддерево, иначе вложенные
+          // файлы остаются в снимке навсегда.
+          const gone = dropSubtree(fullPath)
+          // Потребителю (карта проекта) событие нужно и на сам путь: узел файла
+          // в графе убирается по нему.
+          changedRel.push(...(gone.relPaths.length > 0 ? gone.relPaths : [relPath]))
+          if (gone.subtree) {
+            // Переименование каталога могло унести файлы в другое место, а
+            // часть событий — склеиться или потеряться. Сверка списка (не
+            // пересборка графа) дешевле вечно висящих узлов.
+            requestRescan(`directory gone: ${relPath}`)
+          }
         } else {
           requestRescan(`stat ${code ?? 'failed'}: ${relPath}`)
         }
@@ -692,6 +728,9 @@ async function runIndexing(
         // В инвентаре файлов ему не место — иначе папка всплывает в @mention
         // и в графе карты как «файл». Но если запись была, потребителю нужно
         // событие: файл на этом пути исчез, узел из графа надо убрать.
+        // Вложенные записи НЕ трогаем: каталог существует, а события на его
+        // содержимое Windows присылает отдельно (иначе создание файла в папке
+        // стирало бы из снимка соседей).
         if (dropIndexed(fullPath)) changedRel.push(relPath)
         continue
       }

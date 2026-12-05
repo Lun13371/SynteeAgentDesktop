@@ -420,24 +420,44 @@ export function getFileSymbols(projectId: string, path: string, limit: number): 
  * Файлы, зависящие от `filePath`: входящие imports/calls/references на ЛЮБОЙ
  * узел файла (файловый узел = сам путь, плюс все символы файла).
  *
- * Возвращает distinct пути импортёров без самого файла. Индексы подобраны под
- * запрос: idx_cmn_project_file закрывает подзапрос узлов файла,
- * idx_cme_project_to — обе ветки `to_node` (равенство + IN), поэтому нет
- * join'а edges×nodes и full scan'а.
+ * Возвращает distinct пути импортёров без самого файла.
+ *
+ * ЗАПРОС НАПИСАН ПОД КОНКРЕТНЫЙ ПЛАН, а не «как читается». Три вещи здесь
+ * неочевидны и все три стоят замера на реальной базе (62k рёбер, 1322 файла):
+ *
+ *  1. `INDEXED BY idx_cme_project_to`. Без подсказки SQLite на `to_node = ?`
+ *     идёт по idx_cme_project_file (project_id) и перебирает ВСЕ рёбра
+ *     проекта — 320 мс на один файл, 405 с на полный проход, и это синхронный
+ *     main-поток. С подсказкой — 1.6 мс на файл (2 с на проход).
+ *  2. Никакого `DISTINCT`. Именно он заставлял планировщик взять
+ *     idx_cme_project_file вместо to-индекса; дедуп делается в JS, строк на
+ *     файл единицы.
+ *  3. Узлы файла передаются явным `IN (...)`, а не подзапросом: подзапрос
+ *     снова уводил план на type-индекс, явный список — нет.
+ *
+ * Число узлов на файл ограничено структурой кода (наблюдаемый максимум — 291),
+ * лимита параметров SQLite это не достигает.
  */
 export function getDependentFilePaths(projectId: string, filePath: string): string[] {
-  const rows = getDB().prepare(
-    `SELECT DISTINCT e.file_path AS path
-     FROM code_map_edges e
+  const db = getDB()
+  const nodeIds: string[] = [fileNodeId(filePath)]
+  const nodeRows = db.prepare(
+    `SELECT id FROM code_map_nodes WHERE project_id = ? AND file_path = ?`
+  ).all(projectId, filePath) as { id: string }[]
+  for (const r of nodeRows) if (r.id !== nodeIds[0]) nodeIds.push(r.id)
+  const placeholders = nodeIds.map(() => '?').join(',')
+  const rows = db.prepare(
+    `SELECT e.file_path AS path
+     FROM code_map_edges e INDEXED BY idx_cme_project_to
      WHERE e.project_id = ?
+       AND e.to_node IN (${placeholders})
        AND e.type IN ('imports','calls','references')
        AND e.file_path != ?
-       AND e.file_path != ''
-       AND (e.to_node = ? OR e.to_node IN (
-         SELECT n.id FROM code_map_nodes n WHERE n.project_id = ? AND n.file_path = ?
-       ))`
-  ).all(projectId, filePath, fileNodeId(filePath), projectId, filePath) as { path: string }[]
-  return rows.map(r => r.path)
+       AND e.file_path != ''`
+  ).all(projectId, ...nodeIds, filePath) as { path: string }[]
+  const out = new Set<string>()
+  for (const r of rows) out.add(r.path)
+  return [...out]
 }
 
 /** Обновить mtime/size файла без переразбора (случай «touch»: hash тот же). */

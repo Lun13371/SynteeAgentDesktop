@@ -30,6 +30,7 @@ import HelpModal from '../../components/ui/HelpModal/HelpModal'
 import { ProjectSettingsModal } from '../../components/ui/ProjectSettingsModal/ProjectSettingsModal'
 import Logo from '../../components/ui/Logo/Logo'
 import SplitChatPane from '../../components/ui/SplitChatPane/SplitChatPane'
+import RightPanelHost from '../../components/ui/RightPanel/RightPanelHost'
 import ChatMinimap from '../../components/ui/ChatMinimap/ChatMinimap'
 import { useSettingsStore } from '../../store/settings.store'
 import { useChatStore, EMPTY_LIVE, selectIsLargeChat } from '../../store/chat.store'
@@ -2953,6 +2954,7 @@ const chatId = compactingCurrentChatIdRef.current
           onSelectProject={setActiveProject}
           onExtensionInstalled={handleExtensionInstalled}
         />
+        <div className="chat-workspace">
         <main className="chat-main">
           {chatGoal && chatGoal.chatId === currentChatId && !isIncognito && <div className="chat-goal-top">
             <GoalCard key={chatGoal.id} goal={chatGoal} running={liveIsAgentRunning || liveIsTyping || runStatus?.status === 'running'}
@@ -3425,6 +3427,8 @@ const chatId = compactingCurrentChatIdRef.current
             onClose={() => setSplitChat(null)}
           />
         )}
+          {embedded && <RightPanelHost />}
+        </div>
       </div>
       {!embedded && (
         <ToastContainer />

@@ -76,11 +76,18 @@ const MAX_SYMBOL_CACHE = 1_500
  */
 const MAX_FILE_BYTES = 1_000_000
 /**
- * Сколько фоновый проект ждёт занятый чат. Раньше здесь было 60 с и это шло
- * ПОВЕРХ паузы между файлами: одна итерация могла стоять минуту. Теперь пауза
- * ограничена и проверяет отмену/приоритет активного проекта.
+ * Уступка фореграунду — ДОЛЕЙ времени, а не простоем на секунды.
+ *
+ * Раньше каждый файл фонового проекта, пока в чате шёл ответ, ждал занятость
+ * до 5 с (`FOREGROUND_WAIT_MS`), причём лимит начинался заново на КАЖДОМ
+ * файле: 100 файлов = 8+ минут ожидания при свободном CPU и диске. Теперь фон
+ * копит отработанное время и после `BUSY_WORK_QUANTUM_MS` работы спит примерно
+ * столько же (duty cycle ≈ 50%): чат получает sidecar и диск, а карта едет.
+ * Когда чат свободен — накопленное сбрасывается и работает пауза скорости.
  */
-const FOREGROUND_WAIT_MS = 5_000
+const BUSY_WORK_QUANTUM_MS = 150
+/** Потолок одной уступки: даже после очень тяжёлого файла не спим дольше. */
+const BUSY_SLEEP_MAX_MS = 400
 /**
  * Границы точечного восстановления неразрешённых ссылок: кандидаты берутся
  * обратным lookup'ом по durable-следу (не сканом проекта), число импортёров и
@@ -90,6 +97,14 @@ const FOREGROUND_WAIT_MS = 5_000
 const RECOVERY_MAX_CANDIDATES = 200
 const RECOVERY_MAX_IMPORTERS = 40
 const RECOVERY_MAX_PARSES = 8
+/**
+ * Перерезолв импортёров изменённого файла — вторая по стоимости часть прохода
+ * после самого разбора: запись рёбер на файл, а промах кэша символов — ещё и
+ * чтение с разбором. Границы на проход обязательны: иначе одна пачка
+ * (`git checkout`, автоформат) превращалась в перечитывание половины проекта.
+ */
+const DEPENDENT_MAX_REFRESH = 400
+const DEPENDENT_MAX_PARSES = 25
 
 /**
  * `partial` — карта построена по неполному инвентарю (скан не завершён,
@@ -215,6 +230,13 @@ class ProjectMapManager {
   private loopActive = false
   private startupTimer: ReturnType<typeof setTimeout> | null = null
   private progressCb: ((p: CodeMapProgress) => void) | null = null
+  /**
+   * Последнее прогресс-событие по проекту. Нужно, чтобы «живые» цифры прохода
+   * были доступны вне потока событий (listStats в настройках): в БД числитель
+   * обновляется только в конце прохода, и панель показывала прошлую сборку.
+   * Семантические события сюда не пишутся — у них счётчики в документах.
+   */
+  private liveProgress = new Map<string, CodeMapProgress>()
   private foregroundBusy: () => boolean = () => false
   private watchers = new Map<string, () => void>()
   private watchedBuilds = new Map<string, { workdir: string; inventoryStartedAt: number }>()
@@ -233,6 +255,18 @@ class ProjectMapManager {
   private reconcileUnsubs = new Map<string, () => void>()
   /** Когда по workdir впервые накопились изменения (потолок debounce). */
   private pendingFirstSeen = new Map<string, number>()
+  /**
+   * Накопленное «время работы» с прошлой уступки чату. Уступка должна быть
+   * ДОЛЕЙ времени (≈50%), а не паузой на каждый файл: дешёвые файлы не
+   * получают сон вовсе, дорогие — пропорциональный отдых.
+   */
+  private busyWorkMs = 0
+  /**
+   * Замеры текущего прохода: уступки чату, разбор и резолв — отдельно. Без
+   * этого «индексация идёт медленно» не отличить от «стоим в ожидании
+   * фореграунда»: цифры уходят в лог и в прогресс (панель настроек).
+   */
+  private passStats = { startedAt: 0, parseMs: 0, resolveMs: 0, waitMs: 0, files: 0 }
 
   /** Источник конфига (settings store). Вызывается при reloadConfig. */
   setConfigReader(fn: () => { enabled: boolean; speed: ProjectMapSpeedSettings }): void {
@@ -278,6 +312,9 @@ class ProjectMapManager {
   }
 
   private emit(p: CodeMapProgress): void {
+    // Живой снимок прохода — ДО троттлинга: панель настроек читает его через
+    // listStats и должна видеть свежие цифры, даже если событие не ушло в IPC.
+    if (!p.semantic) this.liveProgress.set(p.projectId, p)
     // Busy-фазы шлём не чаще ~8/сек: иначе на каждый файл летит IPC + рендер
     // renderer'а (сотни/сек) и UI подвисает. ready/error всегда проходят.
     const busy = p.phase !== 'ready' && p.phase !== 'error'
@@ -288,6 +325,15 @@ class ProjectMapManager {
       this.lastEmit.set(p.projectId, now)
     }
     try { this.progressCb?.(p) } catch { /* ignore */ }
+  }
+
+  /**
+   * Живые цифры текущего прохода (или null, если прохода не было). Панель
+   * настроек подмешивает их поверх БД-снимка: иначе колонка «Файлы» показывала
+   * число файлов прошлой сборки, пока полоска снизу считала новый проход.
+   */
+  getLiveProgress(projectId: string): CodeMapProgress | null {
+    return this.liveProgress.get(projectId) ?? null
   }
 
   /** Активный проект (открытый чат) получает приоритет в очереди. */
@@ -384,13 +430,20 @@ class ProjectMapManager {
     if (projectId === this.building || this.queue.includes(projectId)) return
     const project = getProjectById(projectId)
     if (!project) return
-    // Reuse a complete map only when this manager built it against the same
-    // live inventory. A persisted map still gets a check on startup; a stale,
+    // Reuse a map only when this manager built it against the same live
+    // inventory. A persisted map still gets a check on startup; a stale,
     // replaced or incomplete inventory can trigger a new reconciliation.
+    //
+    // `authoritative` здесь НЕ требуется. Проект, упирающийся в лимиты скана
+    // (глубина/число файлов), никогда не станет авторитетным, и требование
+    // авторитетности означало полную пересборку на каждое открытие проекта —
+    // на 11 783 файлах это повторные многодесятисекундные блокировки main.
+    // Достаточно, что снимок жив (ready, не stale) и это ТОТ ЖЕ снимок:
+    // дальнейшие правки везёт инкрементал.
     const watched = this.watchedBuilds.get(projectId)
     if (watched?.workdir === project.workdir) {
       const inventory = getInventoryStatus(project.workdir)
-      if (inventory?.authoritative && inventory.startedAt === watched.inventoryStartedAt) return
+      if (inventory?.ready && !inventory.stale && inventory.startedAt === watched.inventoryStartedAt) return
     }
     this.enqueue(projectId)
   }
@@ -415,28 +468,71 @@ class ProjectMapManager {
   }
 
   /**
-   * Активный проект важнее фоновой сборки: его живые правки и его карта не
-   * должны ждать, пока менеджер домучает чужой проект. Фоновая сборка в этом
-   * случае сворачивается и возвращается в очередь (hash-гейт делает повтор
-   * дешёвым).
+   * Отдать открытый проект, НЕ сворачивая текущий проход.
+   *
+   * Раньше фон сворачивался, как только у активного проекта появлялись живые
+   * правки или он попадал в очередь: `abandonBuild` + повторная полная сборка.
+   * На проекте в 11k файлов это давало цикл «начинаем заново» — в debug.log
+   * видны повторные `schema none → 5`, потому что schemaVersion пишется только
+   * по завершённому проходу. Теперь живые правки активного проекта дренируются
+   * прямо отсюда (цикл менеджера занят этим проходом), а сворачиваемся только
+   * если активному проекту нужна ПОЛНАЯ сборка — два писателя в один граф
+   * недопустимы.
+   *
+   * Возвращает false — проход надо свернуть и вернуть проект в очередь.
    */
-  private shouldDeferToActive(projectId: string): boolean {
+  private async serveActiveProject(projectId: string): Promise<boolean> {
     const active = this.activeProjectId
-    if (!active || active === projectId) return false
-    if (this.queue.includes(active)) return true
+    if (!active || active === projectId) return true
     const activeProject = getProjectById(active)
-    return !!activeProject && this.pendingChanges.has(activeProject.workdir)
+    if (!activeProject) return true
+    const workdir = activeProject.workdir
+    if (this.pendingChanges.has(workdir) && !this.incrementalBusy.has(active)) {
+      await this.flushChanges(workdir)
+    }
+    return !this.queue.includes(active)
+  }
+
+  /** Снимок замеров прохода для прогресс-события (панель настроек). */
+  private statsSnapshot(): { parseMs: number; resolveMs: number; waitMs: number } {
+    return { parseMs: this.passStats.parseMs, resolveMs: this.passStats.resolveMs, waitMs: this.passStats.waitMs }
+  }
+
+  /**
+   * Почему проход надо свернуть — для лога. Без явной причины свёрнутая
+   * сборка выглядит как «карта просто перестала строиться».
+   */
+  private abortReason(projectId: string): string {
+    if (this.stopRequested) return 'stop'
+    if (this.cancelBuild.has(projectId)) return 'rebuild'
+    const active = this.activeProjectId
+    if (active && active !== projectId && this.queue.includes(active)) return 'active-project-queued'
+    return 'cancelled'
   }
 
   /**
    * Свернуть текущий проход: статус не должен остаться «building» (баннер
    * висел бы вечно), а тёплый индекс — опережать store (мы уже успели положить
    * в него узлы, которые не записали).
+   *
+   * `reason` попадает в лог: без него свёрнутый проход выглядел как «карта
+   * просто перестала строиться», и причину приходилось искать по коду.
    */
-  private abandonBuild(projectId: string): void {
+  private abandonBuild(projectId: string, reason = 'cancelled'): void {
+    if (reason !== 'cancelled') {
+      log(
+        '[mapBuilder] %s: проход свёрнут (%s) после %d файлов — разбор %dмс, резолв %dмс, уступки чату %dмс',
+        getProjectById(projectId)?.name ?? projectId, reason, this.passStats.files,
+        this.passStats.parseMs, this.passStats.resolveMs, this.passStats.waitMs,
+      )
+    }
     this.indexCache.delete(projectId)
     const hadFiles = store.listFiles(projectId).length > 0
     store.setStatus(projectId, { state: hadFiles ? 'ready' : 'idle' })
+    // Пересчитываем счётчики: иначе после прерванного прохода в панели
+    // оставалась дробь вида «163/740» при статусе «готова» — числитель из
+    // графа, знаменатель из инвентаря прерванной сборки.
+    store.refreshCounts(projectId)
   }
 
   /** Вернуть проект в очередь, сохранив запрос на полную пересборку. */
@@ -509,31 +605,51 @@ class ProjectMapManager {
   private cancelBuild = new Set<string>()
 
   /**
-   * Пауза между файлами с проверкой приоритета.
+   * Уступить фореграунду между шагами прохода.
    *
-   * Раньше здесь был waitWhileBusy() до 60 с, а ПОСЛЕ него — ещё и пауза
-   * backgroundDelay(): активный проект не ждал чат, но фоновая сборка стояла
-   * двойной бюджет на каждом файле. Теперь ожидание ограничено и прерывается
-   * отменой/приоритетом активного проекта.
+   *  - активный проект не уступает чату вовсе — только отдаёт event loop;
+   *  - чат занят → работаем ДОЛЕЙ времени (≈50%), а не стоим до 5 с на файл:
+   *    копим стоимость шагов и после `BUSY_WORK_QUANTUM_MS` работы спим
+   *    столько же;
+   *  - чат свободен → пауза из настроек скорости (`backgroundDelay`);
+   *  - живые правки открытого проекта дренируются ЗДЕСЬ (serveActiveProject),
+   *    а не ценой сворачивания прохода и повторного полного скана.
+   *
+   * `costMs` — стоимость шага, который только что выполнили; `applySpeedPause`
+   * = false для резолвинга: там пауза скорости на каждый файл бессмысленна
+   * (11k файлов × 10 мс = 2 минуты простоя на пустом чате).
    *
    * Возвращает false — проход надо свернуть.
    */
-  private async yieldForForeground(projectId: string, isActive: boolean): Promise<boolean> {
+  private async yieldForForeground(
+    projectId: string, isActive: boolean, costMs = 0, applySpeedPause = true,
+  ): Promise<boolean> {
     if (this.shouldStopBuild(projectId)) return false
     if (isActive) {
-      // Активный проект не ждёт занятый чат — только отдаёт event loop.
+      this.busyWorkMs = 0
       await yieldNow()
       return !this.shouldStopBuild(projectId)
     }
-    if (this.shouldDeferToActive(projectId)) return false
-    const deadline = Date.now() + FOREGROUND_WAIT_MS
-    while (this.foregroundBusy() && Date.now() < deadline) {
-      if (this.shouldStopBuild(projectId) || this.shouldDeferToActive(projectId)) return false
-      await sleep(100)
+    if (this.foregroundBusy()) {
+      this.busyWorkMs += Math.max(0, costMs)
+      if (this.busyWorkMs < BUSY_WORK_QUANTUM_MS) {
+        await yieldNow()
+      } else {
+        const slice = Math.min(BUSY_SLEEP_MAX_MS, this.busyWorkMs)
+        this.busyWorkMs = 0
+        const started = Date.now()
+        await sleep(slice)
+        this.passStats.waitMs += Date.now() - started
+      }
+    } else {
+      // Чат свободен: накопленное не переносим на следующий занятый период.
+      this.busyWorkMs = 0
+      const delay = applySpeedPause ? this.backgroundDelay() : 0
+      if (delay > 0) await sleep(delay)
+      else await yieldNow()
     }
-    // Чат всё ещё занят — одна пауза между файлами (не wait + sleep дважды).
-    await sleep(this.backgroundDelay())
-    return !this.shouldStopBuild(projectId) && !this.shouldDeferToActive(projectId)
+    if (this.shouldStopBuild(projectId)) return false
+    return await this.serveActiveProject(projectId)
   }
 
   private ensureWatcher(projectId: string, workdir: string): void {
@@ -864,6 +980,37 @@ class ProjectMapManager {
     this.writeEdgesOnly(index, outcome.raw)
   }
 
+  /**
+   * Точечное восстановление ранее неразрешённых ссылок: прибывший файл мог
+   * закрыть чужой «висящий» импорт или вызов. Такой импортёр не находится по
+   * входящим рёбрам (ребра нет — ссылка не разрешилась), поэтому кандидаты
+   * ищутся обратным lookup'ом по durable-следу и пересчитываются ТОЛЬКО их
+   * рёбра. Общая точка для живого инкрементала и полного прохода: после правок
+   * при закрытом приложении связи иначе остались бы разорванными до
+   * следующего касания файла.
+   */
+  private async recoverUnresolved(
+    projectId: string, index: ProjectIndex, workdir: string,
+    arrived: string[], skip: Set<string>,
+  ): Promise<number> {
+    if (arrived.length === 0) return 0
+    const candidates = this.recoveryCandidates(projectId, index, arrived, skip)
+    if (candidates.length === 0) return 0
+    const budget = { parses: RECOVERY_MAX_PARSES }
+    let refreshed = 0
+    for (const relPath of candidates.slice(0, RECOVERY_MAX_IMPORTERS)) {
+      if (this.stopRequested) break
+      // Строка файла могла исчезнуть (удалён, prune ещё не прошёл) — тогда
+      // следу верить нельзя: перерезолв писал бы рёбра в никуда.
+      const prev = store.getFile(projectId, relPath)
+      if (!prev) continue
+      await this.refreshFileEdges(projectId, index, workdir, relPath, prev, budget)
+      refreshed++
+      await yieldNow()
+    }
+    return refreshed
+  }
+
   /** Запись markdown-файла: contains от файла к секциям + references на символы. */
   private resolveAndWriteDoc(index: ProjectIndex, raw: RawFile): void {
     const { meta, nodes } = raw
@@ -959,8 +1106,12 @@ class ProjectMapManager {
       log('[mapBuilder] %s: schema %s → %s, полная пересборка (граф сохраняется до успеха)', projectName, storedVersion ?? 'none', MAP_SCHEMA_VERSION)
     }
 
+    // Замеры прохода: разбор, резолв и уступки чату считаются отдельно, иначе
+    // «медленно» не отличить от «стоим в ожидании фореграунда».
+    this.passStats = { startedAt: Date.now(), parseMs: 0, resolveMs: 0, waitMs: 0, files: 0 }
+    this.busyWorkMs = 0
     store.setStatus(projectId, { state: 'building', startedAt: Date.now(), error: null })
-    this.emit({ projectId, phase: 'scanning', percent: 0, indexedFiles: 0, totalFiles: 0, projectName, pendingProjects: this.queue.length })
+    this.emit({ projectId, phase: 'scanning', percent: 0, indexedFiles: 0, totalFiles: 0, projectName, pendingProjects: this.queue.length, stats: this.statsSnapshot() })
 
     // startIndexing теперь резолвится только после полного первичного скана:
     // ждать его в очереди менеджера нельзя (встанут все проекты и активный
@@ -1001,7 +1152,9 @@ class ProjectMapManager {
 
     const existing = new Map(store.listFiles(projectId).map(f => [f.path, f]))
 
-    const isActive = projectId === this.activeProjectId
+    // Приоритет считается НА КАЖДОМ шаге, а не один раз на проход: проект мог
+    // стать активным (пользователь переключил чат) уже посреди сборки, и фон
+    // продолжал бы уступать чату, которого для него больше нет.
     const toResolve: RawFile[] = []
     const toResolveDocs: RawFile[] = []
     const excludedPaths: string[] = []
@@ -1022,9 +1175,13 @@ class ProjectMapManager {
         if (this.shouldStopBuild(projectId)) return false
         const prev = existing.get(f.relPath)
         // Подсказка инвентаря: неизменённый файл не читается и не статится.
+        const stepStarted = Date.now()
         const outcome = await this.processFile(projectId, f.relPath, f.absPath, prev, {
           force, statHint: { mtime: f.mtime, size: f.size },
         })
+        const stepMs = Date.now() - stepStarted
+        this.passStats.parseMs += stepMs
+        this.passStats.files++
         done++
         let settled = false
         switch (outcome.kind) {
@@ -1057,20 +1214,49 @@ class ProjectMapManager {
             settled = true
             break
         }
-        this.emit({ projectId, phase: 'parsing', percent: progressBase + Math.round((done / Math.max(1, total)) * progressSpan), indexedFiles: done, totalFiles: total, projectName, pendingProjects: this.queue.length })
+        this.emit({ projectId, phase: 'parsing', percent: progressBase + Math.round((done / Math.max(1, total)) * progressSpan), indexedFiles: done, processedFiles: done, totalFiles: total, projectName, pendingProjects: this.queue.length, stats: this.statsSnapshot() })
         // Неизменённые/сбойные файлы не стоят паузы: иначе тёплый проход по
         // 10k файлам «отдыхал» бы между ними часами.
         if (settled) continue
-        if (!(await this.yieldForForeground(projectId, isActive))) return false
+        if (!(await this.yieldForForeground(projectId, projectId === this.activeProjectId, stepMs))) return false
       }
       return true
     }
 
     if (!(await scan(files, toResolve, 0, 90))) {
-      this.abandonBuild(projectId)
+      this.abandonBuild(projectId, this.abortReason(projectId))
       this.deferBuild(projectId, force)
       return
     }
+
+    // ── Импортёры правок — ДО мутации графа ──
+    // После removeFile/replaceFile входящие рёбра уже не находятся, поэтому
+    // список собирается заранее. Пересчёт их рёбер — то, чего полному проходу
+    // не хватало: правки, сделанные при закрытом приложении, давали актуальный
+    // состав файлов, но устаревшие связи у неизменённых импортёров (живой
+    // инкрементал это делал всегда, стартовая сверка — нет).
+    const touched = new Set<string>([
+      ...toResolve.map(r => r.meta.path),
+      ...gonePaths,
+      ...excludedPaths,
+    ])
+    const dependents = new Set<string>()
+    // yield каждые N файлов: даже 2 с суммарного SQL не должны быть одним
+    // непрерывным блоком main-потока (окно приложения не перерисовывается).
+    const collectDependents = async (paths: Iterable<string>): Promise<void> => {
+      let seen = 0
+      for (const p of paths) {
+        for (const dep of this.dependentPaths(projectId, p)) {
+          if (dep === p || touched.has(dep) || dependents.has(dep)) continue
+          dependents.add(dep)
+        }
+        if (++seen % 50 === 0) await yieldNow()
+      }
+    }
+    // Все файлы переразобраны (force/смена схемы) — неизменённых импортёров
+    // нет, пересчитывать рёбра некому: N запросов по зависимостям впустую.
+    const everythingTouched = touched.size > 0 && touched.size >= index.files.size
+    if (!everythingTouched) await collectDependents(touched)
 
     // ── Удаления подтверждённых отсутствующих/исключённых — ДО резолвинга ──
     // Иначе импорт на удалённый файл «разрешился» бы в его же осиротевшие узлы,
@@ -1094,26 +1280,35 @@ class ProjectMapManager {
     let resolved = 0
     for (const raw of toResolve) {
       if (this.shouldStopBuild(projectId)) {
-        this.abandonBuild(projectId)
+        this.abandonBuild(projectId, this.abortReason(projectId))
         this.deferBuild(projectId, force)
         return
       }
+      const resolveStarted = Date.now()
       this.resolveAndWrite(index, raw)
+      const resolveMs = Date.now() - resolveStarted
+      this.passStats.resolveMs += resolveMs
       resolved++
-      this.emit({ projectId, phase: 'resolving', percent: 90 + Math.round((resolved / Math.max(1, toResolve.length)) * 5), indexedFiles: done, totalFiles: total, projectName, pendingProjects: this.queue.length })
-      await yieldNow()
+      this.emit({ projectId, phase: 'resolving', percent: 90 + Math.round((resolved / Math.max(1, toResolve.length)) * 5), indexedFiles: done, processedFiles: done, totalFiles: total, projectName, pendingProjects: this.queue.length, stats: this.statsSnapshot() })
+      // Пауза скорости здесь НЕ применяется: 11k файлов × 10 мс — это две
+      // минуты простоя на пустом чате. Занятому чату уступаем долей времени.
+      if (!(await this.yieldForForeground(projectId, projectId === this.activeProjectId, resolveMs, false))) {
+        this.abandonBuild(projectId, this.abortReason(projectId))
+        this.deferBuild(projectId, force)
+        return
+      }
     }
 
     // ── Документы (markdown/ADR) ──
     // ПОСЛЕ кода: references секций ищутся по полному индексу символов проекта.
     if (!(await scan(docFiles, toResolveDocs, 90, 5))) {
-      this.abandonBuild(projectId)
+      this.abandonBuild(projectId, this.abortReason(projectId))
       this.deferBuild(projectId, force)
       return
     }
     for (const raw of toResolveDocs) {
       if (this.shouldStopBuild(projectId)) {
-        this.abandonBuild(projectId)
+        this.abandonBuild(projectId, this.abortReason(projectId))
         this.deferBuild(projectId, force)
         return
       }
@@ -1151,6 +1346,8 @@ class ProjectMapManager {
             }
           }
           if (st) continue
+          // Импортёры исчезнувшего файла — до удаления его рёбер.
+          await collectDependents([p])
           store.removeFile(projectId, p)
           removeFileDocs(projectId, p)
           index.removeFile(p)
@@ -1158,6 +1355,42 @@ class ProjectMapManager {
         }
       } else {
         log('[mapBuilder] %s: инвентарь перестал быть авторитетным во время сборки — удаление отменено', projectName)
+      }
+    }
+
+    // ── Импортёры изменённых файлов: пересчёт ТОЛЬКО рёбер ──
+    // Узлы и документы семантики импортёров не менялись, поэтому полный
+    // replaceFile здесь не нужен: importDetails/callSites из кэша символов,
+    // при промахе — ограниченное число разборов (DEPENDENT_MAX_PARSES).
+    if (dependents.size > 0) {
+      const depBudget = { parses: DEPENDENT_MAX_PARSES }
+      let refreshed = 0
+      for (const relPath of dependents) {
+        if (refreshed >= DEPENDENT_MAX_REFRESH || this.shouldStopBuild(projectId)) break
+        const prev = store.getFile(projectId, relPath)
+        if (!prev) continue
+        await this.refreshFileEdges(projectId, index, workdir, relPath, prev, depBudget)
+        refreshed++
+        if (refreshed % 25 === 0) await yieldNow()
+      }
+      log(
+        '[mapBuilder] %s: рёбра импортёров пересчитаны (%d из %d, неизрасходованных разборов %d)',
+        projectName, refreshed, dependents.size, depBudget.parses,
+      )
+    }
+
+    // ── Восстановление «висящих» ссылок ──
+    // Файл, появившийся пока приложение было закрыто, мог закрыть чужой
+    // неразрешённый импорт/вызов. При force переразобрано всё — следы свежие,
+    // восстанавливать нечего.
+    if (!force) {
+      const recovered = await this.recoverUnresolved(
+        projectId, index, workdir,
+        toResolve.map(r => r.meta.path),
+        new Set<string>([...touched, ...dependents]),
+      )
+      if (recovered > 0) {
+        log('[mapBuilder] %s: восстановление неразрешённых ссылок — %d импортёр(ов) перерезолвлено', projectName, recovered)
       }
     }
 
@@ -1184,8 +1417,10 @@ class ProjectMapManager {
       }
     }
 
-    // prune — полный скан рёбер (sync): только когда реально что-то удалили.
-    if (removed > 0) store.pruneDanglingEdges(projectId)
+    // prune — скан рёбер (sync): нужен, когда состав графа реально менялся.
+    // Одного `removed` мало: файл мог остаться на месте, но потерять символы, и
+    // рёбра импортёров на них стали висячими.
+    if (removed > 0 || toResolve.length > 0) store.pruneDanglingEdges(projectId)
     // Финальная авторитетность — по ЖИВОМУ инвентарю: скан мог упасть/умереть,
     // пока мы парсили, и тогда «ready» был бы ложью.
     const finalInv = getInventoryStatus(workdir)
@@ -1197,28 +1432,58 @@ class ProjectMapManager {
     // если граф полон: на частичной карте pruneProjectDocs удалил бы документы
     // живых файлов вместе с их векторами.
     if (complete) pruneProjectDocs(projectId)
-    // Схема «застолблена» только успешным полным проходом.
-    if (complete && schemaOutdated) store.setMeta(projectId, 'schemaVersion', MAP_SCHEMA_VERSION)
+    /**
+     * Проход исчерпал инвентарь: разобрано ВСЁ, что скан вообще способен
+     * отдать. Отличие от `complete` принципиальное.
+     *
+     * `complete` требует авторитетного инвентаря, а он недостижим, если проект
+     * упирается в лимиты скана (глубина/число файлов) — тогда `truncated=true`
+     * навсегда. Если завязывать на `complete` фиксацию схемы и запоминание
+     * сборки, получается вечный цикл: schemaVersion не пишется → каждый проход
+     * `force=true` → полный перепарс всех файлов, и каждый `setActiveProject`
+     * ставит проект в новую полную пересборку. На проекте в 11 783 файла это
+     * давало повторные блокировки main на десятки секунд.
+     */
+    const exhausted = transient === 0 && !this.shouldStopBuild(projectId)
+      && (finalAuthoritative || inv?.truncated === true || capped)
+    // Схема «застолблена» успешным проходом по всему доступному инвентарю:
+    // все разобранные файлы посчитаны текущими правилами. Файлы за пределами
+    // лимитов скана в граф не попадают вовсе, поэтому «старых» строк они не
+    // оставляют. Частичность состава по-прежнему видна в state='partial'.
+    if (exhausted && schemaOutdated) store.setMeta(projectId, 'schemaVersion', MAP_SCHEMA_VERSION)
     store.refreshCounts(projectId)
     const status = store.getStatus(projectId)
     const finalState: CodeMapState = complete ? 'ready' : STATE_PARTIAL
     // «Файлы» — фактическое содержимое графа, а не число найденных на диске
     // файлов (часть пропускается как minified/огромные).
     store.setStatus(projectId, { state: finalState, indexedFiles: status.indexedFiles, totalFiles: status.indexedFiles })
-    if (complete && !this.shouldStopBuild(projectId) && finalInv) {
+    // Запоминаем сборку и при усечённом инвентаре: карта построена против
+    // этого же живого снимка, дальше её ведёт инкрементал. Иначе каждое
+    // открытие проекта запускало полную пересборку заново.
+    if (exhausted && finalInv) {
       this.watchedBuilds.set(projectId, { workdir, inventoryStartedAt: finalInv.startedAt })
     }
     invalidateAnalytics(projectId)
+    // Итог прохода одной строкой: сколько времени ушло на разбор, на запись в
+    // SQLite (резолв) и на уступки чату. Это и есть ответ на «почему медленно,
+    // если ПК свободен» — без гаданий по логам sidecar.
+    log(
+      '[mapBuilder] %s: проход %dмс — разбор %dмс, резолв %dмс, уступки чату %dмс, файлов %d, состояние %s',
+      projectName, Date.now() - this.passStats.startedAt, this.passStats.parseMs,
+      this.passStats.resolveMs, this.passStats.waitMs, this.passStats.files, finalState,
+    )
     const summary = `${status.totalNodes} узлов, ${status.totalEdges} связей`
     this.emit({
       projectId,
       phase: complete ? 'ready' : PHASE_PARTIAL,
       percent: 100,
       indexedFiles: status.indexedFiles,
+      processedFiles: total,
       totalFiles: status.indexedFiles,
       message: complete ? summary : `частичная карта (инвентарь неполон или были сбои: ${transient}): ${summary}`,
       projectName,
       pendingProjects: this.queue.length,
+      stats: this.statsSnapshot(),
     })
   }
 
@@ -1294,15 +1559,17 @@ class ProjectMapManager {
       return
     }
     this.incrementalBusy.add(projectId)
+    const flushStarted = Date.now()
+    let waitMs = 0
     try {
-      // Правки активного проекта не ждут чат: уступаем только фоновые, и
-      // ожидание ограничено (иначе одна правка стояла бы минуту).
+      // Правки активного проекта не ждут чат вовсе. Фоновые — ОДНА короткая
+      // уступка, а не ожидание до 5 с на каждую пачку: пока чат генерирует
+      // длинный ответ, пачка правок не должна стоять минутами.
       const isActive = projectId === this.activeProjectId
-      if (!isActive) {
-        const deadline = Date.now() + FOREGROUND_WAIT_MS
-        while (this.foregroundBusy() && Date.now() < deadline && !this.stopRequested) {
-          await sleep(100)
-        }
+      if (!isActive && this.foregroundBusy()) {
+        const started = Date.now()
+        await sleep(BUSY_WORK_QUANTUM_MS)
+        waitMs = Date.now() - started
       }
       const index = await this.getIndex(projectId, workdir)
       const changed = [...pending]
@@ -1412,52 +1679,50 @@ class ProjectMapManager {
       // ── Зависимые файлы: пересчитываем ТОЛЬКО рёбра ──
       // Узлы и документы семантики не менялись → не перечитываем и не
       // переэмбеддим: importDetails/callSites из кэша (или один разбор при
-      // промахе), replaceFileEdges вместо полного replaceFile.
-      const dependentBudget = { parses: Number.MAX_SAFE_INTEGER }
+      // промахе), replaceFileEdges вместо полного replaceFile. Потолок
+      // импортёров и разборов — на пачку, а не «сколько найдётся».
+      const dependentBudget = { parses: DEPENDENT_MAX_PARSES }
+      let depRefreshed = 0
       for (const relPath of dependents) {
         if (this.stopRequested) return
+        if (depRefreshed >= DEPENDENT_MAX_REFRESH) {
+          log('[mapBuilder] %s: импортёров больше потолка (%d) — перерезолв ограничен', project.name, dependents.size)
+          break
+        }
         const prev = store.getFile(projectId, relPath)
         if (!prev) continue
         await this.refreshFileEdges(projectId, index, workdir, relPath, prev, dependentBudget)
+        depRefreshed++
         await yieldNow()
       }
 
       // ── Точечное восстановление ранее неразрешённых ссылок ──
       // Новый/изменённый файл мог закрыть чужой «висящий» импорт или вызов.
       // Такой импортёр не находится по входящим рёбрам (ребра нет — ссылка не
-      // разрешилась), поэтому ищем кандидатов обратным lookup'ом по
-      // durable-следу неразрешённых ссылок и пересчитываем ТОЛЬКО их рёбра.
+      // разрешилась), поэтому recoverUnresolved ищет кандидатов обратным
+      // lookup'ом по durable-следу — та же точка работает в полном проходе.
       const arrived = [
         ...toResolve.map(r => r.meta.path),
         ...edgeOnly.map(r => r.meta.path),
       ]
-      if (arrived.length > 0) {
-        const skip = new Set<string>([...touched, ...dependents])
-        const candidates = this.recoveryCandidates(projectId, index, arrived, skip)
-        if (candidates.length > 0) {
-          const budget = { parses: RECOVERY_MAX_PARSES }
-          let refreshed = 0
-          for (const relPath of candidates.slice(0, RECOVERY_MAX_IMPORTERS)) {
-            if (this.stopRequested) break
-            // Строка файла могла исчезнуть (удалён, prune ещё не прошёл) —
-            // тогда следу верить нельзя: перерезолв писал бы рёбра в никуда.
-            const prev = store.getFile(projectId, relPath)
-            if (!prev) continue
-            await this.refreshFileEdges(projectId, index, workdir, relPath, prev, budget)
-            refreshed++
-            await yieldNow()
-          }
-          log('[mapBuilder] %s: восстановление неразрешённых ссылок — %d импортёр(ов) перерезолвлено', project.name, refreshed)
-        }
+      const recovered = await this.recoverUnresolved(
+        projectId, index, workdir, arrived, new Set<string>([...touched, ...dependents]),
+      )
+      if (recovered > 0) {
+        log('[mapBuilder] %s: восстановление неразрешённых ссылок — %d импортёр(ов) перерезолвлено', project.name, recovered)
       }
 
-      if (gonePaths.length > 0 || excludedPaths.length > 0) store.pruneDanglingEdges(projectId)
+      if (gonePaths.length > 0 || excludedPaths.length > 0 || toResolve.length > 0) store.pruneDanglingEdges(projectId)
       store.refreshCounts(projectId)
       invalidateAnalytics(projectId)
       const status = store.getStatus(projectId)
       // Правки, пришедшие пока шёл этот проход, вернулись в pendingChanges —
       // сброс взводим здесь же, чтобы они не ждали нового события watcher'а.
       if (this.pendingChanges.has(workdir)) this.armDebounce(workdir, CHANGE_DEBOUNCE_MS)
+      if (Date.now() - flushStarted > 500) {
+        log('[mapBuilder] %s: инкрементал %d файл(ов) за %dмс (уступка чату %dмс)',
+          project.name, changed.length, Date.now() - flushStarted, waitMs)
+      }
       this.emit({ projectId, phase: 'ready', percent: 100, indexedFiles: status.indexedFiles, totalFiles: status.totalFiles, message: 'Карта обновлена', projectName: project.name, pendingProjects: this.queue.length, incremental: true, changedFiles: changed.length })
     } catch (e) {
       this.watchedBuilds.delete(projectId)

@@ -543,7 +543,18 @@ const BUILD_PAUSE_MS = 400
 const IDLE_PAUSE_MS = 120
 const BATCH_BUILD = 64
 const BATCH_IDLE = 128
-const FOREGROUND_WAIT_CAP_MS = 60_000
+/** Пачка, пока в чате идёт ответ: меньше, чтобы не держать sidecar и диск. */
+const BATCH_BUSY = 24
+/**
+ * Пауза перед пачкой, пока чат занят. Раньше здесь было ожидание до 60 с:
+ * прогрев семантики вставал целиком на минуту на каждый проект, хотя чат
+ * большую часть времени просто ждёт API. Теперь короткая пауза + уменьшенная
+ * пачка: прогрев продолжается, но не отбирает sidecar у парсинга карты и
+ * токенов.
+ */
+const FOREGROUND_PAUSE_MS = 2_000
+/** Пауза между пачками во время чата: дольше обычной, короче полного стопа. */
+const BUSY_PAUSE_MS = 600
 
 class SemanticWorker {
   private timer: NodeJS.Timeout | null = null
@@ -612,12 +623,21 @@ class SemanticWorker {
     }, NUDGE_DELAY_MS)
   }
 
-  private async waitWhileForeground(): Promise<void> {
+  /**
+   * Пауза перед пачкой, пока в чате идёт ответ.
+   *
+   * Возвращает true, если чат всё ещё занят: тогда пачка уменьшается
+   * (`BATCH_BUSY`) и пауза между пачками больше. Полного стопа нет — иначе
+   * прогрев на проекте в 4k документов не двигался бы, пока пользователь
+   * просто держит открытым чат с ответом.
+   */
+  private async pauseForForeground(): Promise<boolean> {
     let waited = 0
-    while (this.foregroundBusy() && waited < FOREGROUND_WAIT_CAP_MS && !this.stopped) {
-      await sleep(1000)
-      waited += 1000
+    while (this.foregroundBusy() && waited < FOREGROUND_PAUSE_MS && !this.stopped) {
+      await sleep(250)
+      waited += 250
     }
+    return this.foregroundBusy()
   }
 
   /**
@@ -729,10 +749,12 @@ class SemanticWorker {
 
       for (const pid of ordered) {
         if (this.stopped) return
-        await this.waitWhileForeground()
+        const busy = await this.pauseForForeground()
         if (this.stopped) return
         if (!this.hasRequested(pid)) continue
-        const batch = this.mapBuilding() ? BATCH_BUILD : BATCH_IDLE
+        // Пока чат занят — пачка меньше: sidecar serial, и парсинг карты не
+        // должен стоять за непрерывным прогревом.
+        const batch = busy ? BATCH_BUSY : this.mapBuilding() ? BATCH_BUILD : BATCH_IDLE
         const docs = store.listPendingDocs(pid, batch, MODEL_TAG)
         if (docs.length === 0) continue
         this.stateByProject.set(pid, 'warming')
@@ -745,6 +767,10 @@ class SemanticWorker {
         } catch (e) {
           log('[mapSemantic] embed batch failed: %s', e instanceof Error ? e.message : String(e))
         }
+        // embed и запись в SQLite меряются отдельно: «медленно» — это либо
+        // sidecar (модель/GPU), либо busy-соединение к syntee.db, и лечится
+        // это по-разному.
+        const embedMs = Date.now() - batchStarted
         if (!vectors || vectors.length !== docs.length) {
           this.park('sidecar embed failed — will retry', EMBED_RETRY_MS)
           return
@@ -759,6 +785,7 @@ class SemanticWorker {
           embeddedAt: now,
         }))
         let saved = 0
+        const saveStarted = Date.now()
         try {
           saved = store.saveDocEmbeddings(pid, items)
         } catch (e) {
@@ -769,6 +796,7 @@ class SemanticWorker {
           await sleep(IDLE_POLL_MS)
           continue
         }
+        const saveMs = Date.now() - saveStarted
         if (saved < docs.length) {
           log('[mapSemantic] batch saved %d/%d (hash-gate rejects stale texts)', saved, docs.length)
         }
@@ -777,11 +805,11 @@ class SemanticWorker {
         bumpVectorRev(pid)
         if (saved > 0) worked = true
         this.emitSemanticProgress(pid)
-        log('[mapSemantic] batch %s: %d docs in %dms (saved %d, tier up to %d)',
-          pid.slice(0, 8), docs.length, Date.now() - batchStarted, saved, docs[docs.length - 1].tier)
-        // Пачка ушла в sidecar — короткая пауза; при сборке карты подольше,
-        // чтобы embed-запросы не толкались с парсингом в serial-sidecar.
-        await sleep(this.mapBuilding() ? BUILD_PAUSE_MS : IDLE_PAUSE_MS)
+        log('[mapSemantic] batch %s: %d docs in %dms (embed %dms, save %dms, busy=%s, saved %d, tier up to %d)',
+          pid.slice(0, 8), docs.length, Date.now() - batchStarted, embedMs, saveMs, String(busy), saved, docs[docs.length - 1].tier)
+        // Пачка ушла в sidecar — пауза: при сборке карты подольше, во время
+        // чата ещё дольше, чтобы embed не толкался с парсингом в serial-sidecar.
+        await sleep(busy ? BUSY_PAUSE_MS : this.mapBuilding() ? BUILD_PAUSE_MS : IDLE_PAUSE_MS)
       }
       if (!worked) await sleep(IDLE_POLL_MS) // всё ждёт foreground — не крутиться
     }

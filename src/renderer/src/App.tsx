@@ -94,7 +94,6 @@ import PluginPageHost from './components/ui/PluginPageHost/PluginPageHost'
 import PluginBottomHost from './components/ui/PluginBottomHost/PluginBottomHost'
 import PluginStatusBar from './components/ui/PluginStatusBar/PluginStatusBar'
 import AnimatedBackground, { invalidateAccentCache } from './components/ui/AnimatedBackground/AnimatedBackground'
-import RightPanelHost from './components/ui/RightPanel/RightPanelHost'
 import AgentConfirmDialog from './components/ui/AgentConfirmDialog/AgentConfirmDialog'
 import QuestionPanel from './components/ui/QuestionPanel/QuestionPanel'
 import BottomDock from './components/ui/BottomDock/BottomDock'
@@ -1800,7 +1799,6 @@ export default function App() {
                     поверх keep-alive ChatPage внутри зоны контента. */}
                 <PluginPageHost />
               </div>
-              <RightPanelHost />
             </div>
             <PluginBottomHost />
             <BottomDock />

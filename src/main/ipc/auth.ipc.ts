@@ -24,6 +24,8 @@ import {
   deleteApiKey,
   getGatewayWebUrl,
   checkUsername,
+  getCachedMe,
+  clearCachedMe,
   type GatewayUser,
   type GatewayApiKey,
   type GatewayApiKeyCreated,
@@ -154,19 +156,25 @@ export function registerAuthIPC(getMainWindow: () => BrowserWindow | null): void
     try {
       return { user: await getMe(), status: 'authenticated' }
     } catch (err) {
-      // Только однозначный 401/403 refresh-токена означает logout.
-      if (err instanceof GatewayAuthError) {
+      // Только однозначный отказ refresh-токена означает logout
+      // (sessionInvalid ставится в gatewayClient там, где сервер отверг
+      // именно refresh). 401/403 на самом /auth/me — не доказательство
+      // конца сессии: профиль мог быть закрыт правами, а токен жив.
+      if (err instanceof GatewayAuthError && err.sessionInvalid) {
         clearTokens()
+        clearCachedMe()
         return { user: null, status: 'unauthenticated' }
       }
-      // Сеть, timeout и 5xx — это временная недоступность. Токены оставляем
-      // в хранилище, чтобы короткий обрыв интернета не превращался в logout.
-      return { user: null, status: 'unavailable' }
+      // Сеть, timeout, 5xx, 401/403 на /auth/me — временная недоступность.
+      // Токены оставляем, профиль отдаём из кэша: null в renderer'е выглядит
+      // как выход из аккаунта, а сессия на самом деле жива.
+      return { user: getCachedMe(), status: 'unavailable' }
     }
   })
 
   ipcMain.handle('auth:logout', async () => {
     clearTokens()
+    clearCachedMe()
     getMainWindow()?.webContents.send('auth:logged-out')
     return { ok: true }
   })

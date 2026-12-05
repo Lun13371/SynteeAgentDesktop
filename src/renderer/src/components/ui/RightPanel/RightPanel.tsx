@@ -376,17 +376,12 @@ export default function RightPanel({ open, onClose, focusAgentId, focusRequestId
     return Math.min(Math.floor(w * 0.6), 1600)
   }, [])
 
-  // Анимация open/close/expand — плавный tween (не spring, чтобы не лагало).
-  // Drag-resize пишет в widthMV напрямую (мгновенно), анимация останавливается.
+  // widthMV is only for the docked width; CSS sizes the overlay to the workspace.
   useEffect(() => {
-    // Останавливаем предыдущую анимацию
     animCtrlRef.current?.stop()
+    if (expanded) return
     if (!open) {
-      // Закрытие — всегда схлопываем в 0 (даже если были expanded)
       animCtrlRef.current = animate(widthMV, 0, { duration: 0.18, ease: [0.4, 0, 1, 1] })
-    } else if (expanded) {
-      // Разворот на весь экран — анимируем ширину, чат плавно сжимается
-      animCtrlRef.current = animate(widthMV, window.innerWidth, { duration: 0.22, ease: [0.4, 0, 0.2, 1] })
     } else {
       const w = useUIStore.getState().agentPanelWidth
       const maxW = getMaxWidth()
@@ -405,12 +400,7 @@ export default function RightPanel({ open, onClose, focusAgentId, focusRequestId
       if (isDraggingRef.current) return
       if (timer) clearTimeout(timer)
       timer = setTimeout(() => {
-        if (!open) return
-        // В expanded-режиме панель всегда ровно на всю ширину окна
-        if (expanded) {
-          widthMV.set(window.innerWidth)
-          return
-        }
+        if (!open || expanded) return
         const current = widthMV.get()
         const maxW = getMaxWidth()
         if (current > maxW) {
@@ -543,11 +533,15 @@ export default function RightPanel({ open, onClose, focusAgentId, focusRequestId
   // ── Drag-and-drop: единый Reorder.Group (как в ChatTabs) ──
   // Порядок держим в локальном state во время drag, коммитим в store на end.
   const dragKeys = orderedItems.map(i => i.key)
+  const panelStyle = {
+    '--right-panel-docked-width': widthMV,
+    display: pageVisible ? undefined : 'none',
+  }
 
   return (
     <motion.div
       className={`right-panel-wrapper ${open ? 'right-panel-wrapper--open' : ''} ${expanded ? 'right-panel-wrapper--expanded' : ''}`}
-      style={{ width: widthMV }}
+      style={panelStyle}
     >
       <div className="right-panel-inner">
         {!expanded && <ResizeHandle side="right" onResize={handleResize} onResizeEnd={handleResizeEnd} />}
@@ -653,7 +647,8 @@ export default function RightPanel({ open, onClose, focusAgentId, focusRequestId
               <button
                 className="rp-action-btn"
                 onClick={handleExpand}
-                title={expanded ? 'Свернуть панель' : 'Развернуть на весь экран'}
+                title={expanded ? 'Свернуть панель' : 'Развернуть на всю область чата'}
+                aria-expanded={expanded}
               >
                 <AppIcon name={(expanded ? 'minimize' : 'maximize') as 'maximize'} size="xs" />
               </button>

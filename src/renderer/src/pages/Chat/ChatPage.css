@@ -64,6 +64,20 @@
   z-index: 1;
 }
 
+/* The overlay is anchored to the workspace, not the sidebar or window. */
+.chat-workspace {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.chat-workspace:has(.right-panel-wrapper--expanded.right-panel-wrapper--open) > .chat-main {
+  interactivity: inert;
+}
+
 .chat-main {
   flex: 1;
   min-width: 0;

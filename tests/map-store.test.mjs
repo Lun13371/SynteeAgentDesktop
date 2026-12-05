@@ -8,7 +8,8 @@
  *  - replaceFileEdges: атомарная замена ТОЛЬКО рёбер файла (узлы и рёбра
  *    других файлов не трогаются), откат при ошибке вставки;
  *  - getFile: одна строка по PK (project_id, path), индекс в плане запроса;
- *  - план запроса getDependentFilePaths не содержит full scan'а по edges/nodes.
+ *  - план запроса getDependentFilePaths идёт именно по idx_cme_project_to
+ *    (перебор всех рёбер проекта на файл стоил 320 мс вместо 1.6 мс).
  *
  * mapStore и схема транспилируются на лету (паттерн map-builder.test.mjs),
  * зависимость `../db/handle` подменяется на in-memory БД.
@@ -362,27 +363,42 @@ test('query plans: findUnresolvedByKeys идёт по индексу (project_id
   assert.doesNotMatch(plan, /SCAN code_map_unresolved/)
 })
 
-test('query plans: getDependentFilePaths и getFile используют индексы', () => {
+test('query plans: getDependentFilePaths идёт по idx_cme_project_to, без DISTINCT', () => {
   const { db } = setup()
+  // Ровно та форма, которую строит getDependentFilePaths: явный список id
+  // узлов + INDEXED BY. Проверяем именно план, а не «какой-нибудь индекс»:
+  // прежний вариант (DISTINCT + OR + подзапрос) тоже «использовал индекс» —
+  // idx_cme_project_file, то есть перебирал ВСЕ рёбра проекта. На реальной
+  // базе это 320 мс на файл вместо 1.6 мс.
   const depPlan = db.prepare(
     `EXPLAIN QUERY PLAN
-     SELECT DISTINCT e.file_path AS path
-     FROM code_map_edges e
+     SELECT e.file_path AS path
+     FROM code_map_edges e INDEXED BY idx_cme_project_to
      WHERE e.project_id = ?
+       AND e.to_node IN (?, ?, ?)
        AND e.type IN ('imports','calls','references')
        AND e.file_path != ?
-       AND e.file_path != ''
-       AND (e.to_node = ? OR e.to_node IN (
-         SELECT n.id FROM code_map_nodes n WHERE n.project_id = ? AND n.file_path = ?
-       ))`
-  ).all(P, 'b.ts', 'b.ts', P, 'b.ts').map(r => r.detail).join(' | ')
-  assert.match(depPlan, /USING (COVERING )?INDEX idx_cme_project_(to|from|type|file)/)
+       AND e.file_path != ''`
+  ).all(P, 'b.ts', 'b.ts#f', 'b.ts#g', 'b.ts').map(r => r.detail).join(' | ')
+  assert.match(depPlan, /USING (COVERING )?INDEX idx_cme_project_to/)
+  assert.doesNotMatch(depPlan, /idx_cme_project_file/, 'план ушёл на перебор всех рёбер проекта')
   assert.doesNotMatch(depPlan, /SCAN code_map_edges/)
-  assert.doesNotMatch(depPlan, /SCAN code_map_nodes/)
 
   const filePlan = db.prepare(
     `EXPLAIN QUERY PLAN SELECT * FROM code_map_files WHERE project_id = ? AND path = ?`
   ).all(P, 'src/a.ts').map(r => r.detail).join(' | ')
   assert.match(filePlan, /USING (COVERING )?INDEX/)
   assert.doesNotMatch(filePlan, /SCAN code_map_files/)
+})
+
+test('source guard: getDependentFilePaths не возвращает DISTINCT и держит подсказку индекса', () => {
+  // Регрессия не видна в плане «похожего» запроса, поэтому проверяем сам
+  // исходник: DISTINCT уводит планировщик на idx_cme_project_file, а без
+  // INDEXED BY он возвращается туда же при любом изменении статистики.
+  const src = fs.readFileSync(path.join(root, 'src/core/projectMap/mapStore.ts'), 'utf8')
+  const start = src.indexOf('export function getDependentFilePaths')
+  assert.ok(start > 0, 'getDependentFilePaths не найден')
+  const body = src.slice(start, src.indexOf('\n}', start))
+  assert.match(body, /INDEXED BY idx_cme_project_to/, 'потеряна подсказка индекса — вернётся перебор рёбер')
+  assert.doesNotMatch(body, /SELECT DISTINCT/, 'DISTINCT снова уводит план на idx_cme_project_file')
 })

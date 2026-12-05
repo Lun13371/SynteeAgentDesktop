@@ -180,3 +180,27 @@ test('per-provider context limits do not mix same-model IDs across assignments o
   assert.equal(getModelContextWindow(store), 1_048_576)
   assert.equal(getModelContextWindow(store, 'main', { modelId: 'routed', providerId: 'custom' }), 32_000)
 })
+
+test('last context measurement is remembered per chat so the ring never falls back to a dash', () => {
+  const cache = load('src/main/ipc/contextUsageCache.ts')
+  const payload = chatId => ({
+    chatId, pct: 10, estimated: 100, limit: 1000, status: 'ok', source: 'real',
+    breakdown: { history: 100, system: 0, tools: 0, current: 0 },
+  })
+  // Никогда не считали — честный null (кольцо покажет «…», а не 0%).
+  assert.equal(cache.getLastContextUsage('fresh'), null)
+  cache.rememberContextUsage(payload('a'))
+  assert.equal(cache.getLastContextUsage('a').source, 'real', 'hydration keeps the exact provider measurement')
+  assert.equal(cache.getLastContextUsage('b'), null, 'chats never share a measurement')
+  // Контекст изменился (пины/скрытие/сжатие/настройки) — прошлый замер неактуален.
+  cache.forgetContextUsage('a')
+  assert.equal(cache.getLastContextUsage('a'), null)
+  // Эмиттер без chatId не должен засорять кэш: фильтр в renderer по нему же.
+  cache.rememberContextUsage({ estimated: 1 })
+  cache.rememberContextUsage(null)
+  assert.equal(cache.getLastContextUsage(undefined), null)
+  // Кэш ограничен по числу чатов (LRU): старые вытесняются.
+  for (let i = 0; i < 70; i++) cache.rememberContextUsage(payload(`chat-${i}`))
+  assert.equal(cache.getLastContextUsage('chat-0'), null)
+  assert.equal(cache.getLastContextUsage('chat-69').chatId, 'chat-69')
+})

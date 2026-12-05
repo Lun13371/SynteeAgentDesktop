@@ -30,7 +30,7 @@ export function sanitizeToolInstructions(prompt: string, settings: ToolSettings)
     const tokens = new Set(text.split(/[^a-zA-Z0-9_]+/))
     return disabled.some(name => tokens.has(name))
   }
-  const guidanceSections = /^(Tools|Code mode|Long-term memory|Memory \(long-term\)|Working memory|Sub-agents|Large and ambiguous tasks|Browser control|Image generation)/
+  const guidanceSections = /^(Tools|Code mode|Project map|Long-term memory|Memory \(long-term\)|Working memory|Sub-agents|Large and ambiguous tasks|Browser control|Image generation)/
   const sections = prompt.split(/(?=^## )/m)
   const cleaned = sections.map(section => {
     const heading = section.match(/^## (.+)/)?.[1] ?? ''
