@@ -29,7 +29,8 @@ import * as store from './mapStore'
 import {
   ProjectIndex, definitionsToNodes, markExported, containsEdges, resolveFileImports,
   resolveFileCalls, ensurePackages, loadTsconfigAliases, markdownNodes, docReferenceEdges,
-  fileLookupKeys,
+  fileLookupKeys, extractIpcChannels, ipcChannelNodes, ipcChannelEdges,
+  type IpcChannels,
 } from './mapResolver'
 import {
   syncFileDocs, removeFileDocs, pruneProjectDocs, semanticWorker,
@@ -127,13 +128,24 @@ const PHASE_PARTIAL: CodeMapProgress['phase'] = 'partial'
  *  5 — durable-след неразрешённых ссылок (code_map_unresolved) заполняется при
  *      резолвинге файла. Без пересборки у старой карты следа нет, и точечное
  *      восстановление «висящих» импортов/вызовов не сработало бы для них.
+ *  6 — IPC-каналы: хендлеры `ipcMain.handle` становятся узлами `ipc:<channel>`,
+ *      вызывающая сторона получает к ним ребро `calls`; вызовы с неразрешённым
+ *      receiver больше не резолвятся в глобального однофамильца. Старая карта
+ *      хранит ложные рёбра и не знает каналов — нужна пересборка.
+ *  7 — капы парсера подняты (MAX_NODES 20k → 400k, MAX_DEFINITIONS 300 → 2000).
+ *      Старая карта помечала крупные файлы `truncated` и теряла в них символы:
+ *      `file`/`affected` по ним выглядели полными, хотя половины методов не
+ *      было. Хеш содержимого не менялся, поэтому инкремент их не перепарсит —
+ *      нужна пересборка.
  */
-const MAP_SCHEMA_VERSION = '5'
+const MAP_SCHEMA_VERSION = '7'
 
 interface RawFile {
   meta: CodeMapFile
   symbols: SidecarSymbolsResult
   nodes: CodeMapNode[]
+  /** Каналы IPC, извлечённые из текста при разборе (см. mapResolver). */
+  ipc: IpcChannels
 }
 
 /**
@@ -155,6 +167,8 @@ interface CachedSymbols {
   language: string | null
   importDetails: SidecarSymbolsResult['importDetails']
   callSites: SidecarSymbolsResult['callSites']
+  /** Каналы IPC: без них перерезолв из кэша терял бы межпроцессные рёбра. */
+  ipc: IpcChannels
 }
 
 /**
@@ -708,6 +722,7 @@ class ProjectMapManager {
         truncated: false,
       },
       nodes,
+      ipc: { handled: [], invoked: [] },
     }
   }
 
@@ -779,6 +794,10 @@ class ProjectMapManager {
     const nodes = definitionsToNodes(projectId, relPath, symbols.definitions)
     // `exported` считается по исходнику: sidecar отдаёт signature без модификатора.
     markExported(nodes, content, symbols.language)
+    // IPC-каналы: строка канала — единственный контракт между процессами.
+    // Хендлер становится узлом `ipc:<channel>`, вызывающая сторона получит ребро.
+    const ipc = extractIpcChannels(content)
+    const channelNodes = ipcChannelNodes(projectId, relPath, ipc)
     const fileNode: CodeMapNode = {
       id: store.fileNodeId(relPath),
       projectId,
@@ -807,8 +826,9 @@ class ProjectMapManager {
       language: symbols.language,
       importDetails: symbols.importDetails,
       callSites: symbols.callSites,
+      ipc,
     })
-    return { kind: 'ok', raw: { meta, symbols, nodes: [fileNode, ...nodes] } }
+    return { kind: 'ok', raw: { meta, symbols, nodes: [fileNode, ...nodes, ...channelNodes], ipc } }
   }
 
   private symbolKey(projectId: string, relPath: string): string {
@@ -883,7 +903,8 @@ class ProjectMapManager {
     if (!nodes || nodes.length === 0) return false
     const cached = this.cachedSymbols(projectId, relPath, prev.hash)
     if (!cached) return false
-    this.writeFileEdges(index, relPath, nodes, cached.importDetails, cached.callSites, cached.language)
+    this.writeFileEdges(index, relPath, nodes, cached.importDetails, cached.callSites, cached.language,
+      cached.ipc ?? { handled: [], invoked: [] })
     return true
   }
 
@@ -899,13 +920,15 @@ class ProjectMapManager {
     importDetails: CachedSymbols['importDetails'],
     callSites: CachedSymbols['callSites'],
     language: string | null,
+    ipc: IpcChannels,
   ): void {
     const projectId = index.projectId
     const importRes = resolveFileImports(index, relPath, importDetails, language)
     ensurePackages(projectId, importRes.packages)
     const callRes = resolveFileCalls(index, relPath, callSites, importDetails, language)
     const contains = containsEdges(projectId, relPath, nodes)
-    store.replaceFileEdges(projectId, relPath, [...importRes.edges, ...callRes.edges, ...contains])
+    const ipcEdges = ipcChannelEdges(projectId, relPath, ipc, nodes)
+    store.replaceFileEdges(projectId, relPath, [...importRes.edges, ...callRes.edges, ...contains, ...ipcEdges])
     store.replaceUnresolved(projectId, relPath, [...importRes.unresolved, ...callRes.unresolved])
   }
 
@@ -1066,12 +1089,13 @@ class ProjectMapManager {
   }
 
   private resolveAndWrite(index: ProjectIndex, raw: RawFile): void {
-    const { meta, symbols, nodes } = raw
+    const { meta, symbols, nodes, ipc } = raw
     const importRes = resolveFileImports(index, meta.path, symbols.importDetails, meta.language)
     ensurePackages(index.projectId, importRes.packages)
     const callRes = resolveFileCalls(index, meta.path, symbols.callSites, symbols.importDetails, meta.language)
     const contains = containsEdges(index.projectId, meta.path, nodes)
-    const edges: CodeMapEdge[] = [...importRes.edges, ...callRes.edges, ...contains]
+    const ipcEdges = ipcChannelEdges(index.projectId, meta.path, ipc, nodes)
+    const edges: CodeMapEdge[] = [...importRes.edges, ...callRes.edges, ...contains, ...ipcEdges]
     store.replaceFile(index.projectId, meta, nodes, edges)
     // След неразрешённых ссылок пишем В ТОЙ ЖЕ точке, что и рёбра: позже по
     // нему точечно восстановим ребро, когда цель появится в проекте.
@@ -1532,8 +1556,8 @@ class ProjectMapManager {
    * (watcher), но узлы писать заново не нужно.
    */
   private writeEdgesOnly(index: ProjectIndex, raw: RawFile): void {
-    const { meta, symbols, nodes } = raw
-    this.writeFileEdges(index, meta.path, nodes, symbols.importDetails, symbols.callSites, meta.language)
+    const { meta, symbols, nodes, ipc } = raw
+    this.writeFileEdges(index, meta.path, nodes, symbols.importDetails, symbols.callSites, meta.language, ipc)
   }
 
   private async flushChanges(workdir: string): Promise<void> {

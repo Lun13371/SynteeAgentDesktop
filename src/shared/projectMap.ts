@@ -211,6 +211,12 @@ export interface CodeMapSemanticResult {
   totalDocs: number
   indexedDocs: number
   hits: CodeMapSemanticHit[]
+  /**
+   * Почему ответ пришёл из lexical-канала, когда векторы есть. Без этого поля
+   * любой откат выглядел как «модель ещё не готова» — даже намеренный пропуск
+   * вектора для запроса, который целиком является именем символа.
+   */
+  lexicalReason?: 'exact-name' | 'no-vectors' | 'model-not-ready' | 'embed-deadline' | 'embed-failed'
 }
 
 /** Настройка скорости фоновой индексации. */

@@ -81,6 +81,10 @@ pub(crate) fn hash_starts_comment(language: &str) -> bool {
 }
 
 pub fn extract_symbols(source: &str, language: &str, skip_references: bool) -> FileSymbols {
+    // Matches the AST extractor's cap: a file that the tree-sitter walk can now
+    // read fully must not be truncated again just because it fell back to the
+    // lexical path.
+    const MAX_DEFINITIONS: usize = 2_000;
     let mut definitions = Vec::new();
     let mut imports = Vec::new();
     let mut reference_lines = Vec::new();
@@ -141,7 +145,7 @@ pub fn extract_symbols(source: &str, language: &str, skip_references: bool) -> F
         while stack.last().is_some_and(|item| brace_depth <= item.2) {
             stack.pop();
         }
-        if definitions.len() >= 300 {
+        if definitions.len() >= MAX_DEFINITIONS {
             truncated = true;
             break;
         }
@@ -486,10 +490,24 @@ mod tests {
 
     #[test]
     fn truncated_flag_marks_a_capped_scan() {
+        // Кап поднят до 2000 (крупные файлы больше не теряют символы): тест
+        // обязан генерировать больше капа, иначе он «проходит» на непроверенном
+        // пути и перестаёт ловить регрессию.
         let source =
-            (0..400).map(|index| format!("function fn{index}() {{}}\n")).collect::<String>();
+            (0..2_100).map(|index| format!("function fn{index}() {{}}\n")).collect::<String>();
         let symbols = extract_symbols(&source, "javascript", true);
         assert!(symbols.truncated);
-        assert_eq!(symbols.definitions.len(), 300);
+        assert_eq!(symbols.definitions.len(), 2_000);
+    }
+
+    #[test]
+    fn a_large_but_realistic_file_is_not_truncated() {
+        // 1500 функций — меньше капа: флаг обязан остаться false, иначе
+        // «усечённый разбор» станет ложной тревогой в выдаче карты.
+        let source =
+            (0..1_500).map(|index| format!("function fn{index}() {{}}\n")).collect::<String>();
+        let symbols = extract_symbols(&source, "javascript", true);
+        assert!(!symbols.truncated);
+        assert_eq!(symbols.definitions.len(), 1_500);
     }
 }

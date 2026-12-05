@@ -89,7 +89,10 @@ function makeStore() {
         .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name))
         .slice(0, limit)
     },
-    listFiles: () => [FILE_A, FILE_B, FILE_IDX_1, FILE_IDX_2, FILE_ZETA].map(n => ({ projectId: P, path: n.filePath })),
+    listFiles: () => [FILE_A, FILE_B, FILE_IDX_1, FILE_IDX_2, FILE_ZETA].map(n => ({ projectId: P, path: n.filePath, truncated: false })),
+    // Честность покрытия читает строку code_map_files: без неё ветки file/
+    // explain/affected падают в catch и возвращают success:false.
+    getFile: (_pid, p) => ({ projectId: P, path: p, language: 'typescript', hash: 'h', mtime: 1, size: 1, parser: 'tree-sitter', truncated: false, indexedAt: 1 }),
     getCallers: (_pid, id, limit) => EDGES.filter(e => e.toNode === id && (e.type === 'calls' || e.type === 'references')).slice(0, limit),
     getCallees: (_pid, id, limit) => EDGES.filter(e => e.fromNode === id && (e.type === 'calls' || e.type === 'references')).slice(0, limit),
     countNodeEdges: (pid, id, direction) => (direction === 'in' ? store.getCallers(pid, id) : store.getCallees(pid, id)).length,

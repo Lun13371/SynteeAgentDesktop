@@ -56,6 +56,18 @@ function transpile(relPath, requireShim) {
 
 const sleep = (ms) => new Promise(r => globalThis.setTimeout(r, ms))
 
+/**
+ * Версия правил карты — из исходника, а не литералом в тесте: иначе каждый
+ * осмысленный бамп схемы (новые узлы/рёбра) ломал бы тесты, которые проверяют
+ * не номер, а поведение «версия зафиксирована после успешного прохода».
+ */
+const SCHEMA_VERSION = (() => {
+  const src = fs.readFileSync(path.join(root, 'src/core/projectMap/mapBuilder.ts'), 'utf8')
+  const m = src.match(/const MAP_SCHEMA_VERSION = '(\d+)'/)
+  assert.ok(m, 'MAP_SCHEMA_VERSION найден в mapBuilder.ts')
+  return m[1]
+})()
+
 async function waitFor(fn, timeoutMs = 4000, stepMs = 10) {
   const started = Date.now()
   for (;;) {
@@ -365,6 +377,11 @@ const resolverShim = {
     }]
   },
   docReferenceEdges() { return [] },
+  // IPC-каналы: шим не моделирует их (это проверяет map-resolver.test.mjs) —
+  // нужны только как функции, чтобы builder вызывал их без падения.
+  extractIpcChannels() { return { handled: [], invoked: [] } },
+  ipcChannelNodes() { return [] },
+  ipcChannelEdges() { return [] },
 }
 
 function createSemantic() {
@@ -494,7 +511,7 @@ test('replay: завершение скана запускает финальн�
   assert.ok(ok, 'сверка довела карту до ready')
   assert.ok(!store.files.has('gone.ts'), 'исчезнувший файл удалён только после авторитетного прохода')
   assert.ok(store.files.has('b.ts'), 'досканированный файл добавлен')
-  assert.equal(store.getMeta(projectId, 'schemaVersion'), '5', 'schemaVersion фиксируется успешным авторитетным проходом')
+  assert.equal(store.getMeta(projectId, 'schemaVersion'), SCHEMA_VERSION, 'schemaVersion фиксируется успешным авторитетным проходом')
   assert.equal(semantic.calls.pruneProjectDocs, 1, 'документы чистит prune (не clear) после успеха')
 })
 
@@ -517,7 +534,7 @@ test('force: старый граф и векторы сохраняются, sch
   assert.ok(ok, 'force-сборка завершилась')
   assert.equal(store.calls.clearProject, 0, 'старый граф не очищался и во время сборки')
   assert.equal(semantic.calls.clearProjectDocs, 0, 'документы не чистились')
-  assert.equal(store.getMeta(projectId, 'schemaVersion'), '5', 'schemaVersion записан успешным проходом')
+  assert.equal(store.getMeta(projectId, 'schemaVersion'), SCHEMA_VERSION, 'schemaVersion записан успешным проходом')
 })
 
 test('same-batch linkage: импорт на файл, разобранный позже, разрешается', async () => {
@@ -875,7 +892,7 @@ test('truncated: усечённый лимитами инвентарь не з�
   await manager.buildProject(projectId, false)
   assert.equal(store.getStatus(projectId).state, 'partial', 'карта честно помечена partial')
   assert.equal(
-    store.getMeta(projectId, 'schemaVersion'), '5',
+    store.getMeta(projectId, 'schemaVersion'), SCHEMA_VERSION,
     'схема не зафиксирована — следующий проход снова пойдёт с force',
   )
 

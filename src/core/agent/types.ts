@@ -230,7 +230,7 @@ export interface AgentCallbacks {
    */
   onProjectMap?: (args: {
     action: 'search' | 'semantic' | 'callers' | 'callees' | 'file' | 'overview'
-      | 'god' | 'communities' | 'path' | 'explain' | 'affected'
+      | 'god' | 'communities' | 'path' | 'explain' | 'affected' | 'subsystem'
     query?: string
     /** Второй узел для action=path. */
     to?: string

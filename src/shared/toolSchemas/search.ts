@@ -77,12 +77,12 @@ export const SEARCH_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'project_map',
-      description: 'Query the indexed project graph. Use search for symbol names, semantic for concepts, file for symbols and imports, callers/callees for direct edges, path for chains, and affected for impact. Explain shows details, overview summarizes, god finds hubs, communities groups subsystems. Use nodeId for exact targets. Edges: ~ heuristic, ? ambiguous. Verify missing or uncertain results against source.',
+      description: 'Query the indexed project graph. Use search for symbol names, semantic for concepts, subsystem for what a directory is responsible for, file for symbols and imports, callers/callees for direct edges, path for chains, and affected for impact. Explain shows details, overview summarizes (entry points + hubs), god finds hubs, communities groups subsystems. Use nodeId for exact targets. Edges: ~ heuristic, ? ambiguous. Verify missing or uncertain results against source.',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['overview', 'search', 'semantic', 'callers', 'callees', 'file', 'god', 'communities', 'path', 'explain', 'affected'], description: 'What to query.' },
-          query: { type: 'string', description: 'For search: symbol name. For semantic: natural-language description of what to find. For callers/callees/explain/affected: symbol name or nodeId. For path: the FROM node.' },
+          action: { type: 'string', enum: ['overview', 'search', 'semantic', 'callers', 'callees', 'file', 'subsystem', 'god', 'communities', 'path', 'explain', 'affected'], description: 'What to query.' },
+          query: { type: 'string', description: 'For search: symbol name. For semantic: natural-language description of what to find. For subsystem: directory or path prefix (e.g. "src/core/agent"). For callers/callees/explain/affected: symbol name or nodeId. For path: the FROM node.' },
           to: { type: 'string', description: 'For action=path: the TO node (name, nodeId or file path).' },
           nodeId: { type: 'string', description: 'Exact node id (from a previous project_map result), alternative to query.' },
           path: { type: 'string', description: 'Relative file path (for action=file, or action=affected to impact-check a whole file).' },

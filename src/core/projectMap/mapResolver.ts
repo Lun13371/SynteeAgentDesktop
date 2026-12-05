@@ -520,25 +520,47 @@ function sameLanguageFamily(a: string, b: string): boolean {
   return fa === fb
 }
 
-function resolveCall(ctx: CallContext, call: SidecarCallSite): { toId: string; precision: CodeEdgePrecision } | null {
+function resolveCall(
+  ctx: CallContext,
+  call: SidecarCallSite,
+  parentName?: string,
+): { toId: string; precision: CodeEdgePrecision } | null {
   const { index, fromFile, fileDefs, importedBindings } = ctx
   const name = call.name
   if (BUILTIN_CALLS.has(name)) return null
 
   // 1) Вызов с receiver: ищем метод в файле, откуда receiver импортирован.
   if (call.receiver) {
-    const receiverFile = importedBindings.get(call.receiver)
+    // `this.store.get()` и `store.get()` — один и тот же объект.
+    const receiver = call.receiver.replace(/^this\./, '')
+    // `this.foo()` — метод СВОЕГО класса: ищем по охватывающему определению.
+    if (receiver === 'this') {
+      const own = parentName ? fileDefs.find(d => d.name === name && d.parentName === parentName) : undefined
+      return own ? { toId: own.id, precision: 'resolved' } : null
+    }
+    const receiverFile = importedBindings.get(receiver)
     if (receiverFile) {
       const def = findDefInFile(index, receiverFile, name)
       if (def) return { toId: def.id, precision: 'resolved' }
     }
     // receiver — класс в проекте (статический вызов Store.load())
-    const receiverDefs = index.defsByName.get(call.receiver) ?? []
+    const receiverDefs = index.defsByName.get(receiver) ?? []
     const cls = receiverDefs.find(d => d.kind === 'class' || d.kind === 'struct')
     if (cls) {
       const method = (index.defsByFile.get(cls.filePath) ?? []).find(d => d.name === name && d.parentName === cls.name)
       if (method) return { toId: method.id, precision: 'heuristic' }
     }
+    // Receiver не разрешён (локальный массив, инжектированный стор, проп,
+    // `x.y.z`): `reasons.push(...)` — это Array.prototype.push, а не
+    // одноимённая функция из другого файла. Глобальный fallback по имени здесь
+    // давал ложные рёбра (push → NotificationManager.push) с точностью
+    // ambiguous/heuristic, и `affected` строил на них выводы. Пробуем только
+    // метод ЭТОГО класса в этом же файле, иначе ребра нет.
+    const receiverTail = receiver.split('.').pop() ?? receiver
+    const localMethod = fileDefs.find(d => d.name === name && d.parentName &&
+      (d.parentName === receiver || d.parentName === receiverTail))
+    if (localMethod) return { toId: localMethod.id, precision: 'resolved' }
+    return null
   }
 
   // 2) Локальное определение в том же файле.
@@ -583,7 +605,7 @@ export function resolveFileCalls(
   const seen = new Set<string>()
 
   for (const call of calls) {
-    const resolved = resolveCall(ctx, call)
+    const resolved = resolveCall(ctx, call, call.parentName)
     if (!resolved) {
       // Вызов не нашёл определения: если такой символ появится в проекте
       // позже, ребро восстановится точечно (по ключу-имени).
@@ -749,6 +771,127 @@ export function containsEdges(projectId: string, filePath: string, nodes: CodeMa
       precision: 'resolved',
       filePath,
       line: n.lineStart,
+    })
+  }
+  return edges
+}
+
+// ─── IPC-каналы: ipcRenderer.invoke ↔ ipcMain.handle ─────────────────────────
+//
+// Раньше межпроцессные связи в карте отсутствовали: `ipcMain.handle`-колбэки не
+// становились узлами, `ipcRenderer.invoke('x')` не резолвился ни во что, и
+// `affected` на файле IPC-хендлера возвращал ложный ноль («правка ничего не
+// ломает»). Строка канала — единственный контракт между процессами, поэтому она
+// и становится узлом `ipc:<channel>`: хендлер его создаёт, вызывающая сторона
+// (preload/renderer) получает ребро `calls` к нему. Направление ребра —
+// «вызывающий → хендлер», так что `affected` идёт от правки хендлера к тем, кто
+// его дёргает.
+
+export interface IpcChannelSite { channel: string; line: number }
+export interface IpcChannels {
+  /** Каналы, которые этот файл ОБСЛУЖИВАЕТ (ipcMain.handle/on). */
+  handled: IpcChannelSite[]
+  /** Каналы, которые этот файл ВЫЗЫВАЕТ (ipcRenderer.invoke/send/on). */
+  invoked: IpcChannelSite[]
+}
+
+const IPC_HANDLE_RE = /\bipcMain\.(?:handle|handleOnce|on)\(\s*(['"`])([^'"`\n]+)\1/g
+const IPC_INVOKE_RE = /\bipcRenderer\.(?:invoke|send|sendSync|postMessage|on|once)\(\s*(['"`])([^'"`\n]+)\1/g
+
+/** Строка канала → узел. Глобальный id на проект: канал один на приложение. */
+export function ipcChannelNodeId(channel: string): string {
+  return `ipc:${channel}`
+}
+
+function lineIndex(content: string): number[] {
+  const starts = [0]
+  for (let i = 0; i < content.length; i++) if (content.charCodeAt(i) === 10) starts.push(i + 1)
+  return starts
+}
+
+function lineAt(starts: number[], offset: number): number {
+  let lo = 0
+  let hi = starts.length - 1
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1
+    if (starts[mid] <= offset) lo = mid
+    else hi = mid - 1
+  }
+  return lo + 1
+}
+
+function collect(re: RegExp, content: string, starts: number[]): IpcChannelSite[] {
+  const out: IpcChannelSite[] = []
+  const seen = new Set<string>()
+  re.lastIndex = 0
+  for (let m = re.exec(content); m; m = re.exec(content)) {
+    const channel = m[2]
+    if (!channel || seen.has(channel)) continue
+    seen.add(channel)
+    out.push({ channel, line: lineAt(starts, m.index) })
+  }
+  return out
+}
+
+/** Каналы файла. Дешевле чтения файла: один проход по уже прочитанному тексту. */
+export function extractIpcChannels(content: string): IpcChannels {
+  if (!content.includes('ipcMain.') && !content.includes('ipcRenderer.')) return { handled: [], invoked: [] }
+  const starts = lineIndex(content)
+  return {
+    handled: collect(IPC_HANDLE_RE, content, starts),
+    invoked: collect(IPC_INVOKE_RE, content, starts),
+  }
+}
+
+/** Узлы-каналы, которые обслуживает файл: `ipc:<channel>` на строке хендлера. */
+export function ipcChannelNodes(projectId: string, filePath: string, ipc: IpcChannels): CodeMapNode[] {
+  return ipc.handled.map(site => ({
+    id: ipcChannelNodeId(site.channel),
+    projectId,
+    filePath,
+    name: ipcChannelNodeId(site.channel),
+    kind: 'variable' as const,
+    parentName: null,
+    lineStart: site.line,
+    lineEnd: site.line,
+    signature: `ipcMain.handle('${site.channel}')`,
+    exported: false,
+    doc: `IPC channel ${site.channel} — handled in ${filePath}`,
+  }))
+}
+
+/** Ребро «вызывающий → канал». Источник — ближайшее охватывающее определение. */
+export function ipcChannelEdges(
+  projectId: string,
+  filePath: string,
+  ipc: IpcChannels,
+  nodes: CodeMapNode[],
+): CodeMapEdge[] {
+  if (ipc.invoked.length === 0) return []
+  const defs = nodes.filter(n => n.kind !== 'file' && n.kind !== 'package')
+  const edges: CodeMapEdge[] = []
+  const seen = new Set<string>()
+  for (const site of ipc.invoked) {
+    let owner: CodeMapNode | null = null
+    for (const d of defs) {
+      if (site.line < d.lineStart || site.line > d.lineEnd) continue
+      // Самое узкое объявление — то, в чьём теле стоит вызов.
+      if (!owner || (d.lineEnd - d.lineStart) <= (owner.lineEnd - owner.lineStart)) owner = d
+    }
+    const fromId = owner ? owner.id : fileNodeId(filePath)
+    const toId = ipcChannelNodeId(site.channel)
+    const key = `${fromId}|${toId}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    edges.push({
+      id: edgeId(fromId, 'calls', toId, site.line),
+      projectId,
+      fromNode: fromId,
+      toNode: toId,
+      type: 'calls',
+      precision: 'resolved',
+      filePath,
+      line: site.line,
     })
   }
   return edges
