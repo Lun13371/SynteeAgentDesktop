@@ -46,12 +46,16 @@ export interface AgentStep {
 
 export interface ContextCountedInfo {
   promptTokens: number
+  calibrationBaseTokens?: number
+  modelId?: string
+  providerId?: string
   breakdown: {
     history: number
     system: number
     tools: number
     current: number
     toolResults?: number
+    protocol?: number
   }
 }
 
@@ -107,7 +111,7 @@ export interface AgentCallbacks {
   /** Начало раунда: tiktoken-оценка того, что уйдёт в запрос (system+history
    *  с tool_calls+current user+tools schemas). breakdown консистентен. */
   onContextCounted?: (info: ContextCountedInfo) => void
-  onTodoUpdate?: (items: Array<{ text: string; status: 'pending' | 'in_progress' | 'done' | 'skipped' }>) => void
+  onTodoUpdate?: (items: Array<{ text: string; status: 'pending' | 'in_progress' | 'done' | 'skipped'; verifyCommand?: string }>) => void
   onThinkingToken?: (token: string) => void
   onThinkingDone?: (ms: number) => void
   // Side-chat-only: запросить сообщения основного чата из БД (в worker
@@ -144,7 +148,7 @@ export interface AgentCallbacks {
    * Round-trip в main-процесс, где есть доступ к McpManager и SkillManager.
    * Возвращает текстовый отчёт для агента.
    */
-  onListExtensions?: () => Promise<string>
+  onListExtensions?: (options?: { scope?: string; query?: string; offset?: number }) => Promise<string>
   /**
    * Получить инструкции скила по имени. Round-trip в main-процесс.
    * Возвращает текст инструкций.
@@ -226,7 +230,7 @@ export interface AgentCallbacks {
    */
   onProjectMap?: (args: {
     action: 'search' | 'semantic' | 'callers' | 'callees' | 'file' | 'overview'
-      | 'god' | 'communities' | 'path' | 'explain' | 'affected'
+      | 'god' | 'communities' | 'path' | 'explain' | 'affected' | 'subsystem'
     query?: string
     /** Второй узел для action=path. */
     to?: string
@@ -318,6 +322,8 @@ export type AgentMessage = {
   tool_calls?: unknown[]
   tool_call_id?: string
   name?: string
+  /** Internal compaction metadata; never part of a provider message. */
+  janitorProtected?: boolean
   // Anthropic extended thinking blocks. When the model returns thinking
   // followed by tool_use, the thinking blocks MUST be echoed back in the
   // next round alongside the assistant's tool_use — otherwise Anthropic
@@ -351,6 +357,8 @@ export type NormalizedToolCall = {
 }
 
 export type AgentRuntimeOptions = {
+  /** false keeps eager native MCP schemas for compatibility/debugging. */
+  deferredMcpTools?: boolean
   autoMemoryInterval?: number
   readFileCache?: boolean
   maxRepeatedToolCalls?: number
@@ -391,7 +399,7 @@ export type ToolRound = {
 /**
  * Контекст, который Agent передаёт в ToolDispatcher — всё состояние, к
  * которому обращается executeTool. Dispatcher владеет собственными mutable
- * кэшами (readFileCache, fileCache, readFileMaxLine, filesReadInSession,
+ * кэшами и диапазонами чтения (fileCache, readProgress, filesReadInSession,
  * fileMap, lastShellCwd, commandsRun) и мутирует их при выполнении тулов.
  */
 export interface ToolDispatcherContext {

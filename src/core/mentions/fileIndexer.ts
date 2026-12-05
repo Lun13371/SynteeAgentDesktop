@@ -174,7 +174,15 @@ interface GitignorePatterns {
   dirs: Set<string>
   /** Паттерны директорий с путём: `Assets/polyperfect/` → 'Assets/polyperfect'. */
   dirPaths: Set<string>
+  /**
+   * Директории, привязанные к КОРНЮ (`/plugins/`). Отдельно от `dirs`, потому
+   * что `dirs` матчится по ЛЮБОМУ сегменту пути: `/plugins/` исключал
+   * `src/core/plugins/**` — целая подсистема выпадала из карты проекта.
+   */
+  rootDirs: Set<string>
   files: Set<string>
+  /** Файлы, привязанные к корню (`/secret.txt`) — точное совпадение relPath. */
+  rootFiles: Set<string>
   /** Паттерны файлов с путём: `docs/generated.md` → матчим по суффиксу пути. */
   filePaths: Set<string>
   exts: Set<string>
@@ -189,9 +197,10 @@ interface GitignorePatterns {
  * .gitignore-паттерн → RegExp по posix-relPath.
  * `src/**\/*.d.ts` → `^src/(?:.*\/)?[^/]*\.d\.ts$`, `**\/x` → `(?:^|.*\/)x`.
  * Паттерн без слэша матчится на любом уровне (`*.tmp`), со слэшем — от корня.
+ * `anchoredRoot` — паттерн начинался с `/` в .gitignore: только от корня.
  */
-export function gitignoreGlobToRegex(pat: string): RegExp {
-  const anchored = pat.includes('/')
+export function gitignoreGlobToRegex(pat: string, anchoredRoot = false): RegExp {
+  const anchored = anchoredRoot || pat.includes('/')
   let re = ''
   for (let i = 0; i < pat.length; i++) {
     const ch = pat[i]
@@ -242,7 +251,11 @@ export function expandCharClasses(pat: string): string[] {
 
 /** Экспортирован для тестов: работа с реальным .gitignore проекта. */
 export function parseGitignore(workdir: string): GitignorePatterns {
-  const result: GitignorePatterns = { dirs: new Set(), dirPaths: new Set(), files: new Set(), filePaths: new Set(), exts: new Set(), globs: [] }
+  const result: GitignorePatterns = {
+    dirs: new Set(), dirPaths: new Set(), rootDirs: new Set(),
+    files: new Set(), rootFiles: new Set(), filePaths: new Set(),
+    exts: new Set(), globs: [],
+  }
   const giPath = workdir + sep + '.gitignore'
   if (!existsSync(giPath)) return result
   try {
@@ -251,28 +264,38 @@ export function parseGitignore(workdir: string): GitignorePatterns {
       const line = rawLine.trim()
       if (!line || line.startsWith('#')) continue
       const negate = line.startsWith('!')
-      // Убираем ведущий / (anchor to root) для упрощения
-      const pat = (negate ? line.slice(1) : line).replace(/^\//, '')
+      // `/plugins/` привязан к КОРНЮ. Раньше ведущий `/` просто срезался, и
+      // паттерн начинал матчиться по любому сегменту пути — так `/plugins/`
+      // выкидывал из инвентаря `src/core/plugins/**`.
+      const raw = negate ? line.slice(1) : line
+      const anchored = raw.startsWith('/')
+      const pat = raw.replace(/^\//, '')
       if (!pat) continue
       for (const variant of expandCharClasses(pat)) {
         // Простое расширение (*.log, *.pdb) — быстрый путь без regex.
-        if (/^\*\.[^*?/]+$/.test(variant)) {
+        // `/*.log` — только корень, поэтому уходит в glob с якорем.
+        if (!anchored && /^\*\.[^*?/]+$/.test(variant)) {
           result.exts.add(variant.slice(1))
           continue
         }
         // Glob-паттерны и отрицания — в отдельный список с regex (порядок важен).
         if (negate || /[*?]/.test(variant)) {
-          if (!variant.endsWith('/')) result.globs.push({ re: gitignoreGlobToRegex(variant), negate })
+          if (!variant.endsWith('/')) result.globs.push({ re: gitignoreGlobToRegex(variant, anchored), negate })
           continue
         }
         // Директория (заканчивается на /)
         if (variant.endsWith('/')) {
           const name = variant.slice(0, -1)
-          if (name.includes('/')) result.dirPaths.add(name)
+          if (anchored) result.rootDirs.add(name)
+          else if (name.includes('/')) result.dirPaths.add(name)
           else result.dirs.add(name)
           continue
         }
         // Паттерн с путём — файл в конкретной папке (docs/generated.md)
+        if (anchored) {
+          result.rootFiles.add(variant)
+          continue
+        }
         if (variant.includes('/')) {
           result.filePaths.add(variant)
           continue
@@ -338,6 +361,11 @@ export function isIgnored(
   for (const dirPath of gitignore.dirPaths) {
     if (relPath === dirPath || relPath.startsWith(dirPath + '/')) return true
   }
+  // Привязанные к корню (`/plugins/`): только ровно этот путь от корня.
+  for (const dirPath of gitignore.rootDirs) {
+    if (relPath === dirPath || relPath.startsWith(dirPath + '/')) return true
+  }
+  if (gitignore.rootFiles.has(relPath)) return true
   if (gitignore.files.has(name)) return true
   for (const filePath of gitignore.filePaths) {
     if (relPath === filePath || relPath.endsWith('/' + filePath)) return true
@@ -435,6 +463,8 @@ async function scanDir(
       const relPath = relative(workdir, fullPath).split(sep).join('/')
       if (d.isDirectory()) {
         if (IGNORED_DIRS.has(d.name.toLowerCase()) || gitignore.dirs.has(d.name)) continue
+        // Привязанные к корню директории (`/plugins/`) режем только в корне.
+        if (gitignore.rootDirs.has(relPath)) continue
         if (d.name.startsWith('.') && d.name !== '.env') continue
         // Git-список знает точно: если в поддереве нет ни одного файла из git —
         // не спускаемся (node_modules, .cache и прочие локальные артефакты).
@@ -645,6 +675,29 @@ async function runIndexing(
     return removed.relPath
   }
 
+  /**
+   * Убрать запись и всё, что лежит ПОД этим путём.
+   *
+   * Windows при удалении или переименовании каталога присылает событие только
+   * на сам каталог, а записи инвентаря — это вложенные файлы (`deep/a.ts`).
+   * Точное совпадение пути не находило ничего, и целое поддерево оставалось в
+   * «авторитетном» снимке навсегда: карта проекта продолжала держать узлы и
+   * связи файлов, которых на диске уже нет.
+   */
+  const dropSubtree = (fullPath: string): { relPaths: string[]; subtree: boolean } => {
+    const prefix = fullPath.endsWith(sep) ? fullPath : fullPath + sep
+    const relPaths: string[] = []
+    let subtree = false
+    for (let i = entry.files.length - 1; i >= 0; i--) {
+      const f = entry.files[i]
+      if (f.path !== fullPath && !f.path.startsWith(prefix)) continue
+      entry.files.splice(i, 1)
+      relPaths.push(f.relPath)
+      if (f.path !== fullPath) subtree = true
+    }
+    return { relPaths, subtree }
+  }
+
   const flushPending = async (): Promise<void> => {
     debounceTimer = null
     const paths = Array.from(pendingPaths)
@@ -665,7 +718,10 @@ async function runIndexing(
       // его из авторитетного снимка.
       const ignored = entry.gitFiles?.has(relPath) ? false : isIgnored(relPath, name, entry.gitignore)
       if (ignored) {
-        dropIndexed(fullPath)
+        // Событие по игнорируемому пути: файла (или целого каталога) в
+        // инвентаре быть не должно. Эмитить нечего — потребители такие пути
+        // всё равно отфильтровывают, — но снимок обязан остаться без них.
+        dropSubtree(fullPath)
         continue
       }
       let st
@@ -679,9 +735,19 @@ async function runIndexing(
         // запись нельзя: watcher о ней больше не сообщит, и авторитетный
         // снимок навсегда потеряет файл. Просим сверку.
         if (code === 'ENOENT' || code === 'ENOTDIR') {
-          // файл удалён — событие всё равно нужно (потребитель уберёт его из графа)
-          changedRel.push(relPath)
-          dropIndexed(fullPath)
+          // Удаление подтверждено. Путь мог быть КАТАЛОГОМ (удалён целиком или
+          // переименован) — тогда снимаем и всё поддерево, иначе вложенные
+          // файлы остаются в снимке навсегда.
+          const gone = dropSubtree(fullPath)
+          // Потребителю (карта проекта) событие нужно и на сам путь: узел файла
+          // в графе убирается по нему.
+          changedRel.push(...(gone.relPaths.length > 0 ? gone.relPaths : [relPath]))
+          if (gone.subtree) {
+            // Переименование каталога могло унести файлы в другое место, а
+            // часть событий — склеиться или потеряться. Сверка списка (не
+            // пересборка графа) дешевле вечно висящих узлов.
+            requestRescan(`directory gone: ${relPath}`)
+          }
         } else {
           requestRescan(`stat ${code ?? 'failed'}: ${relPath}`)
         }
@@ -692,6 +758,9 @@ async function runIndexing(
         // В инвентаре файлов ему не место — иначе папка всплывает в @mention
         // и в графе карты как «файл». Но если запись была, потребителю нужно
         // событие: файл на этом пути исчез, узел из графа надо убрать.
+        // Вложенные записи НЕ трогаем: каталог существует, а события на его
+        // содержимое Windows присылает отдельно (иначе создание файла в папке
+        // стирало бы из снимка соседей).
         if (dropIndexed(fullPath)) changedRel.push(relPath)
         continue
       }

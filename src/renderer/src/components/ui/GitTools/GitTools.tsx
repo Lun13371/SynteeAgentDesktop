@@ -25,7 +25,7 @@
  * Обновление refs/remotes при этом продолжается (main: `fetch --all --prune`
  * через git:refreshBranches) — от него зависят ahead/behind и чипы графа.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
   Check,
@@ -49,8 +49,11 @@ import { useUIStore } from '../../../store/ui.store'
 import { useGitBranches } from '../../../hooks/useGitBranches'
 import { useToast } from '../Toast/Toast'
 import GitGraph from '../GitGraph/GitGraph'
+import FileIcon from '../FileIcon/FileIcon'
+import { openFilePath } from '../../../utils/openFilePath'
 import { useSubagentOverview } from '../../../hooks/useSubagentOverview'
 import SubagentOverview from './SubagentOverview'
+import ExtensionsOverview from './ExtensionsOverview'
 import './GitTools.css'
 
 type View = 'panel' | 'branches' | 'commit'
@@ -79,6 +82,7 @@ interface LiveTodoItem {
 interface GitToolsProps {
   workdir?: string
   chatId?: string
+  projectId?: string
   lang: 'ru' | 'en'
   /** План задачи (в т.ч. завершённый) — приходит из ChatPage, чтобы панель
    *  показывала прогресс и после окончания рана, а не только в live. */
@@ -94,6 +98,10 @@ interface GitToolsProps {
  * актуальный custom, поэтому «назад» едет вправо, а «вперёд» — влево. С
  * обычными объектами exit взял бы direction из предыдущего рендера и обе
  * стороны ехали бы в одну сторону.
+ *
+ * ВАЖНО: причиной дублей «Саб-агентов» был НЕ motion, а одинаковые key у
+ * соседних элементов (см. комментарий у SubagentOverview ниже). Анимации
+ * оставлены как были — иначе переходы в панели выглядят резкими.
  */
 const VIEW_VARIANTS = {
   enter: (dir: number) => ({ opacity: 0, x: dir * 22 }),
@@ -101,8 +109,7 @@ const VIEW_VARIANTS = {
   exit: (dir: number) => ({ opacity: 0, x: dir * -18 }),
 }
 
-
-export default function GitTools({ workdir, chatId, lang, todo: todoProp, lastTurnChanges }: GitToolsProps) {
+export default function GitTools({ workdir, chatId, projectId, lang, todo: todoProp, lastTurnChanges }: GitToolsProps) {
   const t = (ru: string, en: string): string => (lang === 'en' ? en : ru)
   const subagents = useSubagentOverview(chatId)
 
@@ -191,6 +198,29 @@ export default function GitTools({ workdir, chatId, lang, todo: todoProp, lastTu
     return progress.items.slice(-PLAN_TAIL)
   }, [progress, planExpanded])
   const planHidden = progress ? progress.items.length - planItems.length : 0
+
+  // ── Файлы последнего запроса ──
+  // Строка «Изменения запроса» раскрывается в список путей с переходом в
+  // редактор (общий openFilePath: файл в workdir → правая панель + reveal,
+  // вне workdir → системный вьюер, нет на диске → тост).
+  // Раскрытие привязано к конкретному ответу: пришёл новый запрос — список
+  // снова свёрнут, иначе состояние «утекало» бы на следующий turn (как у плана).
+  const filesBodyId = useId()
+  const filesKey = lastTurnChanges?.assistantMessageId ?? ''
+  const [expandedFilesKey, setExpandedFilesKey] = useState<string | null>(null)
+  const filesExpanded = filesKey !== '' && expandedFilesKey === filesKey
+  const requestFileRows = useMemo(
+    () => [...(lastTurnChanges?.files ?? [])].sort((a, b) =>
+      a.path.localeCompare(b.path, undefined, { numeric: true, sensitivity: 'base' })),
+    [lastTurnChanges],
+  )
+  /** Путь для показа: срезаем префикс workdir, разделители — прямые слэши. */
+  const relPath = useCallback((p: string): string => {
+    const norm = p.replace(/\\/g, '/')
+    if (!workdir) return norm
+    const wd = workdir.replace(/\\/g, '/').replace(/\/+$/, '')
+    return norm.toLowerCase().startsWith(`${wd.toLowerCase()}/`) ? norm.slice(wd.length + 1) : norm
+  }, [workdir])
 
   const refresh = useCallback(async (): Promise<void> => {
     // Чата без проекта: workdir нет, спрашивать git не о чем. Явно сбрасываем
@@ -620,20 +650,74 @@ export default function GitTools({ workdir, chatId, lang, todo: todoProp, lastTu
                         Не смешиваем с состоянием репозитория выше. Показываем и
                         без git — агент правит файлы и в чате без проекта. */}
                     {lastTurnChanges && requestFiles > 0 && (
-                      <div
-                        className="git-tools-row git-tools-row--static"
-                        title={t('Изменения последнего запроса', 'Changes of the last request')}
-                      >
-                        <CornerUpLeft size={14} className="git-tools-row-icon git-tools-row-icon--dim" />
-                        <span className="git-tools-row-label">{t('Изменения запроса', 'Request changes')}</span>
-                        <span className="git-tools-row-value">
-                          <span className="git-tools-add">+{requestAdded}</span>
-                          <span className="git-tools-del">−{requestDeleted}</span>
-                          <span className="git-tools-muted">
-                            {requestFiles} {t('файл(ов)', 'files')}
+                      <>
+                        <button
+                          type="button"
+                          className="git-tools-row"
+                          onClick={() => setExpandedFilesKey(filesExpanded ? null : filesKey)}
+                          aria-expanded={filesExpanded}
+                          aria-controls={filesExpanded ? filesBodyId : undefined}
+                          title={t('Изменения последнего запроса', 'Changes of the last request')}
+                        >
+                          <CornerUpLeft size={14} className="git-tools-row-icon git-tools-row-icon--dim" />
+                          <span className="git-tools-row-label">{t('Изменения запроса', 'Request changes')}</span>
+                          <span className="git-tools-row-value">
+                            <span className="git-tools-add">+{requestAdded}</span>
+                            <span className="git-tools-del">−{requestDeleted}</span>
+                            <span className="git-tools-muted">
+                              {requestFiles} {t('файл(ов)', 'files')}
+                            </span>
+                            <ChevronDown
+                              size={12}
+                              className={`git-tools-files-chevron${filesExpanded ? ' is-open' : ''}`}
+                              aria-hidden="true"
+                            />
                           </span>
-                        </span>
-                      </div>
+                        </button>
+                        <AnimatePresence initial={false}>
+                          {filesExpanded && (
+                            <motion.div
+                              id={filesBodyId}
+                              className="git-tools-files-collapse"
+                              initial={{ height: 0, opacity: 0 }}
+                              animate={{ height: 'auto', opacity: 1 }}
+                              exit={{ height: 0, opacity: 0 }}
+                              transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+                            >
+                              <ul className="git-tools-files">
+                                {requestFileRows.map(file => (
+                                  <li key={file.path}>
+                                    <button
+                                      type="button"
+                                      className="git-tools-file"
+                                      disabled={file.removed === true}
+                                      title={file.removed
+                                        ? t('Файл удалён в этом запросе', 'File removed in this request')
+                                        : file.path}
+                                      onClick={() => { void openFilePath(file.path, workdir) }}
+                                    >
+                                      <FileIcon name={file.path.split(/[\\/]/).pop() ?? file.path} size={13} />
+                                      <span className="git-tools-file-path">{relPath(file.path)}</span>
+                                      {file.created === true && (
+                                        <span className="git-tools-file-tag">{t('новый', 'new')}</span>
+                                      )}
+                                      {file.removed === true && (
+                                        <span className="git-tools-file-tag git-tools-file-tag--del">
+                                          {t('удалён', 'deleted')}
+                                        </span>
+                                      )}
+                                      <span className="git-tools-file-stat">
+                                        <span className="git-tools-add">+{file.added}</span>
+                                        <span className="git-tools-del">−{file.deleted}</span>
+                                      </span>
+                                    </button>
+                                  </li>
+                                ))}
+                              </ul>
+                            </motion.div>
+                          )}
+                        </AnimatePresence>
+                      </>
                     )}
 
                     {showGit && (
@@ -661,7 +745,13 @@ export default function GitTools({ workdir, chatId, lang, todo: todoProp, lastTu
                     )}
                   </div>
 
-                  <SubagentOverview key={chatId} items={subagents} lang={lang} />
+                  {/* Ключи ОБЯЗАНЫ быть уникальными: раньше оба соседа имели
+                      key={chatId}. React строит карту по ключам, второй элемент
+                      затирал первый, и старый SubagentOverview не удалялся —
+                      только монтировался заново (секции копились в DOM стопкой,
+                      React не вызывал removeChild ни разу; проверено CDP). */}
+                  <SubagentOverview key={`subagents:${chatId ?? ''}`} items={subagents} lang={lang} />
+                  <ExtensionsOverview key={`extensions:${chatId ?? ''}`} projectId={projectId} workdir={workdir} lang={lang} />
 
                   {/* ── План задачи — внизу панели, компактно ── */}
                   {progress && (

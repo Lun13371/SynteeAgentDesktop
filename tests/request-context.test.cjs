@@ -43,6 +43,7 @@ test('billing panel shows incomplete totals even when every accepted request lac
     'framer-motion': { motion: { div: ({ children, id, className, style }) => React.createElement('div', { id, className, style }, children) }, AnimatePresence: ({ children }) => children },
     '../AppIcon/AppIcon': { default: () => null, __esModule: true },
     '../ContextManager/ContextManager': { default: () => null, __esModule: true },
+    '../../../store/auth.store': { useAuthStore: selector => selector({ user: null }) },
     '../../../utils/popupAnchor': {},
     './ContextRing.css': {},
   }, { document: { body: {} } })
@@ -107,8 +108,36 @@ test('reasoning_content is echoed but not billed, thinking_blocks are billed, bo
   const withBlocks = usage.estimateMessagesTokensFull([message])
   assert.ok(withBlocks > before)
   usage.setRemoteTokenCounter({ countBatch: async texts => texts.map(usage.estimateTokens) })
+  usage.clearTokenCountCache()
   try { assert.equal(await usage.estimateMessagesTokensAsync([message]), withBlocks) }
   finally { usage.setRemoteTokenCounter(null) }
+})
+
+test('incremental token count sends only unseen inputs to the sidecar and ignores unbilled bytes', async () => {
+  const batches = []
+  const text = { role: 'user', content: 'a large repeated result' }
+  const photo = { role: 'user', content: [{ type: 'image_url', get image_url() { throw new Error('image bytes must not be read') } }] }
+  const echo = { ...text, get reasoning_content() { throw new Error('reasoning echo must not be read') } }
+  usage.clearTokenCountCache()
+  usage.setRemoteTokenCounter({ countBatch: async texts => {
+    batches.push([...texts])
+    return texts.map(usage.estimateTokens)
+  } })
+  try {
+    const before = await usage.estimateMessagesTokensAsync([echo, text, photo])
+    assert.equal(before, usage.estimateMessagesTokensFull([echo, text, photo]))
+    assert.equal(batches.length, 1)
+    assert.deepEqual(batches[0], [text.content, ''])
+    const next = { role: 'assistant', content: 'next result' }
+    const after = await usage.estimateMessagesTokensAsync([echo, text, photo, next])
+    assert.equal(after - before, usage.estimateMessagesTokensFull([next]))
+    assert.deepEqual(batches[1], [next.content])
+    assert.equal(await usage.estimateMessagesTokensAsync([echo, text, photo, next]), after)
+    assert.equal(batches.length, 2)
+  } finally {
+    usage.setRemoteTokenCounter(null)
+    usage.clearTokenCountCache()
+  }
 })
 
 test('the latest measurement wins and a foreign chat never leaks in', () => {
@@ -127,7 +156,7 @@ test('the latest measurement wins and a foreign chat never leaks in', () => {
   }, {
     window: { syntee: {
       on: (event, handler) => { events.set(event, handler); return () => events.delete(event) },
-      context: { calculate: async () => {} },
+      context: { calculate: async () => ({ done: true }), getLast: async () => null },
     } },
   })
   try {
@@ -158,4 +187,71 @@ test('the latest measurement wins and a foreign chat never leaks in', () => {
   } finally {
     for (const dispose of cleanup) dispose()
   }
+})
+
+test('draft tokens only change the idle next-request estimate', () => {
+  const events = new Map()
+  let value
+  const react = {
+    useState: () => [null, next => { value = next }],
+    useRef: current => ({ current }),
+    useEffect: effect => effect(),
+  }
+  const { useContextCounter } = load('src/renderer/src/hooks/useContextCounter.ts', {
+    react, '@shared/constants': { IPC_EVENTS: { CONTEXT_USAGE: 'usage' } },
+    '@shared/contextUsage': contextUsage,
+  }, {
+    setTimeout: fn => { fn(); return 1 },
+    window: { syntee: {
+      on: (event, handler) => { events.set(event, handler); return () => events.delete(event) },
+      context: { calculate: async () => ({ done: true }), getLast: async () => null },
+    } },
+  })
+  useContextCounter({ chatId: 'a', currentInput: 'draft '.repeat(100), modelId: 'm' })
+  const event = { chatId: 'a', estimated: 800, limit: 1000, breakdown: { history: 800, system: 0, tools: 0, current: 0 } }
+  events.get('usage')({ ...event, source: 'real', scope: 'request', modelId: 'phase-model' })
+  assert.equal(value.total, 800)
+  assert.equal(value.currentInput, 0)
+  assert.equal(value.modelId, 'phase-model')
+  events.get('usage')({ ...event, source: 'estimate', scope: 'request' })
+  assert.equal(value.total, 800)
+  events.get('usage')({ ...event, source: 'estimate', scope: 'next_request' })
+  assert.equal(value.total, 800 + contextUsage.estimateDraftTokens('draft '.repeat(100)))
+})
+
+test('returning to a chat mid-run hydrates the last measurement instead of a dash', async () => {
+  const events = new Map()
+  let value
+  const react = {
+    useState: () => [null, next => { value = next }],
+    useRef: current => ({ current }),
+    useEffect: effect => effect(),
+  }
+  const cached = {
+    chatId: 'a', source: 'real', scope: 'request', estimated: 250_000, limit: 1_000_000,
+    breakdown: { history: 250_000, system: 0, tools: 0, current: 0 }, pricing: null,
+  }
+  let calculates = 0
+  const { useContextCounter } = load('src/renderer/src/hooks/useContextCounter.ts', {
+    react, '@shared/constants': { IPC_EVENTS: { CONTEXT_USAGE: 'usage' } },
+    '@shared/contextUsage': contextUsage,
+  }, {
+    setTimeout: fn => { fn(); return 1 },
+    clearTimeout: () => {},
+    window: { syntee: {
+      on: (event, handler) => { events.set(event, handler); return () => events.delete(event) },
+      // Во время активного рана main расчёт не выполняет (done:false) —
+      // раньше кольцо в этом случае висело с «…» (info === null).
+      context: {
+        calculate: async () => { calculates++; return { done: false } },
+        getLast: async chatId => chatId === 'a' ? cached : null,
+      },
+    } },
+  })
+  useContextCounter({ chatId: 'a', currentInput: '', modelId: 'm', isRunning: true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calculates, 1, 'свежий расчёт всё равно запрашивается')
+  assert.equal(value.total, 250_000, 'гидратация отдаёт последний замер этого чата')
+  assert.equal(value.source, 'real', 'точность замера сохраняется, а не подменяется оценкой')
+  assert.equal(Math.round(value.percent), 25)
 })

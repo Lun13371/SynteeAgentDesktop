@@ -10,7 +10,7 @@ import { getDB } from '../db/handle'
 import type {
   CodeMapNode, CodeMapEdge, CodeMapFile, CodeMapStatus, CodeMapGraph,
   CodeNodeKind, CodeEdgeType, CodeEdgePrecision, GetGraphOptions,
-  CodeMapDocInfo,
+  CodeMapDocInfo, CodeMapNeighbors,
 } from '../../shared/projectMap'
 
 // ─── Детерминированные id ────────────────────────────────────────────────────
@@ -329,19 +329,60 @@ export function getNode(projectId: string, nodeId: string): CodeMapNode | null {
 }
 
 /** Кто вызывает узел (входящие calls/references). */
-export function getCallers(projectId: string, nodeId: string): CodeMapEdge[] {
-  const rows = getDB().prepare(
-    `SELECT * FROM code_map_edges WHERE project_id = ? AND to_node = ? AND type IN ('calls','references')`
-  ).all(projectId, nodeId) as Record<string, unknown>[]
-  return rows.map(rowToEdge)
+export function getCallers(projectId: string, nodeId: string, limit = -1): CodeMapEdge[] {
+  return listNodeEdges(projectId, nodeId, 'in', limit)
 }
 
 /** Кого вызывает узел (исходящие calls/references). */
-export function getCallees(projectId: string, nodeId: string): CodeMapEdge[] {
+export function getCallees(projectId: string, nodeId: string, limit = -1): CodeMapEdge[] {
+  return listNodeEdges(projectId, nodeId, 'out', limit)
+}
+
+function listNodeEdges(projectId: string, nodeId: string, direction: 'in' | 'out', limit: number): CodeMapEdge[] {
+  const column = direction === 'in' ? 'to_node' : 'from_node'
   const rows = getDB().prepare(
-    `SELECT * FROM code_map_edges WHERE project_id = ? AND from_node = ? AND type IN ('calls','references')`
-  ).all(projectId, nodeId) as Record<string, unknown>[]
+    `SELECT * FROM code_map_edges WHERE project_id = ? AND ${column} = ? AND type IN ('calls','references') LIMIT ?`
+  ).all(projectId, nodeId, limit) as Record<string, unknown>[]
   return rows.map(rowToEdge)
+}
+
+export function countNodeEdges(projectId: string, nodeId: string, direction: 'in' | 'out'): number {
+  const column = direction === 'in' ? 'to_node' : 'from_node'
+  return (getDB().prepare(
+    `SELECT COUNT(*) AS total FROM code_map_edges WHERE project_id = ? AND ${column} = ? AND type IN ('calls','references')`
+  ).get(projectId, nodeId) as { total: number }).total
+}
+
+/** One bounded inspector response. Counts represent unique, existing neighbors. */
+export function getNeighbors(projectId: string, nodeId: string): CodeMapNeighbors {
+  const node = getNode(projectId, nodeId)
+  if (!node) return { node, callers: [], callees: [], callerCount: 0, calleeCount: 0 }
+  const db = getDB()
+  const read = (from: 'from_node' | 'to_node', to: 'from_node' | 'to_node') => {
+    const neighbors = `SELECT DISTINCT ${to} AS id FROM code_map_edges
+      WHERE project_id = ? AND ${from} = ? AND type IN ('calls','references')`
+    const join = `FROM (${neighbors}) AS neighbor
+      JOIN code_map_nodes n ON n.project_id = ? AND n.id = neighbor.id`
+    const { total } = db.prepare(`SELECT COUNT(*) AS total ${join}`)
+      .get(projectId, nodeId, projectId) as { total: number }
+    const rows = total ? db.prepare(`SELECT n.* ${join} LIMIT 20`)
+      .all(projectId, nodeId, projectId) as Record<string, unknown>[] : []
+    return { total, nodes: rows.map(rowToNode) }
+  }
+  const callers = read('to_node', 'from_node')
+  const callees = read('from_node', 'to_node')
+  return { node, callers: callers.nodes, callees: callees.nodes, callerCount: callers.total, calleeCount: callees.total }
+}
+
+export function getImportHubs(projectId: string): Array<{ label: string; count: number }> {
+  return getDB().prepare(`
+    SELECT CASE WHEN n.kind = 'package' THEN n.name || ' (external package)' ELSE n.file_path END AS label,
+      COUNT(*) AS count
+    FROM code_map_edges e
+    JOIN code_map_nodes n ON n.project_id = e.project_id AND n.id = e.to_node
+    WHERE e.project_id = ? AND e.type = 'imports'
+    GROUP BY e.to_node ORDER BY count DESC, e.to_node LIMIT 10
+  `).all(projectId) as Array<{ label: string; count: number }>
 }
 
 /**
@@ -358,37 +399,65 @@ export function listAnalysisEdges(projectId: string, limit: number, types: CodeE
   return rows.map(rowToEdge)
 }
 
-export function getFileEdges(projectId: string, path: string, direction: 'out' | 'in'): CodeMapEdge[] {
+export function getFileEdges(projectId: string, path: string, direction: 'out' | 'in', limit = -1): CodeMapEdge[] {
   const fid = fileNodeId(path)
   const col = direction === 'out' ? 'from_node' : 'to_node'
   const rows = getDB().prepare(
-    `SELECT * FROM code_map_edges WHERE project_id = ? AND ${col} = ? AND type = 'imports'`
-  ).all(projectId, fid) as Record<string, unknown>[]
+    `SELECT * FROM code_map_edges WHERE project_id = ? AND ${col} = ? AND type = 'imports' LIMIT ?`
+  ).all(projectId, fid, limit) as Record<string, unknown>[]
   return rows.map(rowToEdge)
+}
+
+export function getFileSymbols(projectId: string, path: string, limit: number): { total: number; nodes: CodeMapNode[] } {
+  const db = getDB()
+  const where = "FROM code_map_nodes WHERE project_id = ? AND file_path = ? AND kind NOT IN ('file','package')"
+  const { total } = db.prepare(`SELECT COUNT(*) AS total ${where}`).get(projectId, path) as { total: number }
+  const rows = total ? db.prepare(`SELECT * ${where} LIMIT ?`).all(projectId, path, limit) as Record<string, unknown>[] : []
+  return { total, nodes: rows.map(rowToNode) }
 }
 
 /**
  * Файлы, зависящие от `filePath`: входящие imports/calls/references на ЛЮБОЙ
  * узел файла (файловый узел = сам путь, плюс все символы файла).
  *
- * Возвращает distinct пути импортёров без самого файла. Индексы подобраны под
- * запрос: idx_cmn_project_file закрывает подзапрос узлов файла,
- * idx_cme_project_to — обе ветки `to_node` (равенство + IN), поэтому нет
- * join'а edges×nodes и full scan'а.
+ * Возвращает distinct пути импортёров без самого файла.
+ *
+ * ЗАПРОС НАПИСАН ПОД КОНКРЕТНЫЙ ПЛАН, а не «как читается». Три вещи здесь
+ * неочевидны и все три стоят замера на реальной базе (62k рёбер, 1322 файла):
+ *
+ *  1. `INDEXED BY idx_cme_project_to`. Без подсказки SQLite на `to_node = ?`
+ *     идёт по idx_cme_project_file (project_id) и перебирает ВСЕ рёбра
+ *     проекта — 320 мс на один файл, 405 с на полный проход, и это синхронный
+ *     main-поток. С подсказкой — 1.6 мс на файл (2 с на проход).
+ *  2. Никакого `DISTINCT`. Именно он заставлял планировщик взять
+ *     idx_cme_project_file вместо to-индекса; дедуп делается в JS, строк на
+ *     файл единицы.
+ *  3. Узлы файла передаются явным `IN (...)`, а не подзапросом: подзапрос
+ *     снова уводил план на type-индекс, явный список — нет.
+ *
+ * Число узлов на файл ограничено структурой кода (наблюдаемый максимум — 291),
+ * лимита параметров SQLite это не достигает.
  */
 export function getDependentFilePaths(projectId: string, filePath: string): string[] {
-  const rows = getDB().prepare(
-    `SELECT DISTINCT e.file_path AS path
-     FROM code_map_edges e
+  const db = getDB()
+  const nodeIds: string[] = [fileNodeId(filePath)]
+  const nodeRows = db.prepare(
+    `SELECT id FROM code_map_nodes WHERE project_id = ? AND file_path = ?`
+  ).all(projectId, filePath) as { id: string }[]
+  for (const r of nodeRows) if (r.id !== nodeIds[0]) nodeIds.push(r.id)
+  const placeholders = nodeIds.map(() => '?').join(',')
+  const rows = db.prepare(
+    `SELECT e.file_path AS path
+     FROM code_map_edges e INDEXED BY idx_cme_project_to
      WHERE e.project_id = ?
+       AND e.to_node IN (${placeholders})
        AND e.type IN ('imports','calls','references')
        AND e.file_path != ?
-       AND e.file_path != ''
-       AND (e.to_node = ? OR e.to_node IN (
-         SELECT n.id FROM code_map_nodes n WHERE n.project_id = ? AND n.file_path = ?
-       ))`
-  ).all(projectId, filePath, fileNodeId(filePath), projectId, filePath) as { path: string }[]
-  return rows.map(r => r.path)
+       AND e.file_path != ''`
+  ).all(projectId, ...nodeIds, filePath) as { path: string }[]
+  const out = new Set<string>()
+  for (const r of rows) out.add(r.path)
+  return [...out]
 }
 
 /** Обновить mtime/size файла без переразбора (случай «touch»: hash тот же). */

@@ -18,7 +18,6 @@ import MessageBubble from '../../components/ui/MessageBubble/MessageBubble'
 import { ChatRemeasureContext } from '../../components/ui/MessageBubble/remeasure'
 import ChatInput from '../../components/ui/ChatInput/ChatInput'
 import { useChatEditor } from '../../hooks/useChatEditor'
-import LiveTodoBar from '../../components/ui/LiveTodoBar/LiveTodoBar'
 import GitTools from '../../components/ui/GitTools/GitTools'
 import GoalCard from '../../components/ui/GoalCard/GoalCard'
 import ChatFilesPopover from '../../components/ui/ChatFilesPopover/ChatFilesPopover'
@@ -30,6 +29,7 @@ import HelpModal from '../../components/ui/HelpModal/HelpModal'
 import { ProjectSettingsModal } from '../../components/ui/ProjectSettingsModal/ProjectSettingsModal'
 import Logo from '../../components/ui/Logo/Logo'
 import SplitChatPane from '../../components/ui/SplitChatPane/SplitChatPane'
+import RightPanelHost from '../../components/ui/RightPanel/RightPanelHost'
 import ChatMinimap from '../../components/ui/ChatMinimap/ChatMinimap'
 import { useSettingsStore } from '../../store/settings.store'
 import { useChatStore, EMPTY_LIVE, selectIsLargeChat } from '../../store/chat.store'
@@ -553,7 +553,7 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   // ── Модалка настроек проекта (открывается из hover-поповера на workdir-бейдже) ──
   const [settingsModalProject, setSettingsModalProject] = useState<Project | null>(null)
 
-  // Хендлеры ниже обёрнуты в useCallback — ChatInput/Sidebar/LiveTodoBar
+  // Хендлеры ниже обёрнуты в useCallback — ChatInput/Sidebar
   // мемоизированы (React.memo), нестабильные ссылки на функции пробивали
   // бы memo при каждом ре-рендере ChatPage (стриминг 20×/сек, скролл).
   const handleReasoningChange = useCallback((value: string) => {
@@ -2714,37 +2714,8 @@ const chatId = compactingCurrentChatIdRef.current
     return projects.find(p => p.id === chat.projectId)
   }, [chats, currentChatId, projects])
 
-  // ── Оверлей-план (LiveTodoBar): показываем последний актуальный todo.
-  // Приоритет:
-  //  1) live.todo — текущий стримящийся план (или только что завершённый,
-  //     пока clearLiveState не сбросил состояние).
-  //  2) Самый свежий todo из истории сообщений (message.todo), сканируем
-  //     с конца. Берём ПЕРВЫЙ найденный todo — более свежий перекрывает
-  //     старые (решение "Заменить на новый" при конфликте). Если этот
-  //     todo незавершённый — показываем. Если завершён (все done/skipped)
-  //     — оверлей скрываем, даже если более старые todo висят незавершёнными.
-  //     Это исправляет баг: AI закрыл todo в новом сообщении, но оверлей
-  //     продолжал показывать старый незавершённый.
-  const overlayTodo = useMemo(() => {
-    type TodoItem = { text: string; status: 'pending' | 'in_progress' | 'done' | 'skipped' }
-    if (liveTodo.length > 0) return liveTodo as TodoItem[]
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i]
-      if (m.role !== 'assistant' || !m.todo?.length) continue
-      // Нашли самый свежий todo. Если незавершён — показываем.
-      // Если завершён — оверлей не нужен (возвращаем пустой массив,
-      // более старые todo перекрыты этим).
-      const unfinished = m.todo.some(it => it.status === 'pending' || it.status === 'in_progress')
-      return unfinished ? m.todo : []
-    }
-    return []
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveTodo, messages])
-
-  const overlayActive = isTyping || overlayTodo.length > 0
-
-  // План для панели «Обзор»: в отличие от оверлея над инпутом показываем и
-  // завершённый план — в панели полезно видеть прогресс N/N и что было сделано.
+  // План для панели «Обзор»: показываем и завершённый план — в панели
+  // полезно видеть прогресс N/N и что было сделано.
   const planTodo = useMemo(() => {
     type TodoItem = { text: string; status: 'pending' | 'in_progress' | 'done' | 'skipped' }
     if (liveTodo.length > 0) return liveTodo as TodoItem[]
@@ -2953,6 +2924,7 @@ const chatId = compactingCurrentChatIdRef.current
           onSelectProject={setActiveProject}
           onExtensionInstalled={handleExtensionInstalled}
         />
+        <div className="chat-workspace">
         <main className="chat-main">
           {chatGoal && chatGoal.chatId === currentChatId && !isIncognito && <div className="chat-goal-top">
             <GoalCard key={chatGoal.id} goal={chatGoal} running={liveIsAgentRunning || liveIsTyping || runStatus?.status === 'running'}
@@ -2974,7 +2946,6 @@ const chatId = compactingCurrentChatIdRef.current
                 } finally { goalActionRef.current = false }
               }} />
           </div>}
-          {isIncognito || !currentChatId || liveTodo.length === 0 ? <LiveTodoBar items={overlayTodo} active={overlayActive} /> : null}
 
           {/* ── Кластер в правом верхнем углу: изменения/git + файлы + редактор ── */}
           <div className="chat-topright-actions">
@@ -2982,6 +2953,7 @@ const chatId = compactingCurrentChatIdRef.current
               <GitTools
                 workdir={currentWorkdir}
                 chatId={currentChatId}
+                projectId={currentProject?.id}
                 lang={lang}
                 todo={planTodo}
                 lastTurnChanges={lastTurnChanges}
@@ -3424,6 +3396,8 @@ const chatId = compactingCurrentChatIdRef.current
             onClose={() => setSplitChat(null)}
           />
         )}
+          {embedded && <RightPanelHost />}
+        </div>
       </div>
       {!embedded && (
         <ToastContainer />

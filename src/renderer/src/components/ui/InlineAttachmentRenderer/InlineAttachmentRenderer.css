@@ -55,7 +55,9 @@
 .inline-attach--skill,
 .inline-attach--command,
 .inline-attach--chat,
-.inline-attach--project {
+.inline-attach--project,
+.inline-attach--mcp,
+.inline-attach--plugin {
   background: color-mix(in srgb, var(--accent) 10%, transparent);
   border-color: color-mix(in srgb, var(--accent) 30%, transparent);
 }
@@ -66,7 +68,9 @@
 .inline-attach--skill:hover,
 .inline-attach--command:hover,
 .inline-attach--chat:hover,
-.inline-attach--project:hover {
+.inline-attach--project:hover,
+.inline-attach--mcp:hover,
+.inline-attach--plugin:hover {
   background: color-mix(in srgb, var(--accent) 18%, transparent);
   border-color: color-mix(in srgb, var(--accent) 48%, transparent);
 }
@@ -77,7 +81,9 @@
 .inline-attach--skill .inline-attach-icon,
 .inline-attach--command .inline-attach-icon,
 .inline-attach--chat .inline-attach-icon,
-.inline-attach--project .inline-attach-icon {
+.inline-attach--project .inline-attach-icon,
+.inline-attach--mcp .inline-attach-icon,
+.inline-attach--plugin .inline-attach-icon {
   background: color-mix(in srgb, var(--accent) 22%, transparent);
   color: var(--accent);
 }

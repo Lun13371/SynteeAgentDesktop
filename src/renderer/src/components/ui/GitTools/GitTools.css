@@ -388,13 +388,99 @@
   background: color-mix(in srgb, var(--text-primary) 6%, transparent);
 }
 
-/* Строка «Изменения запроса» — только чтение, не кнопка. */
-.git-tools-row--static {
-  cursor: default;
+/* ── Файлы последнего запроса (раскрытие строки «Изменения запроса») ──── */
+
+.git-tools-files-chevron {
+  flex: none;
+  opacity: 0.55;
+  transition: transform 0.2s ease;
 }
 
-.git-tools-row--static:hover {
+.git-tools-files-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+/* Обёртка анимации: height 0 ↔ auto, поэтому содержимое обрезается. */
+.git-tools-files-collapse {
+  overflow: hidden;
+}
+
+/* Скроллбар не переопределяем: в globals.css общий стиль (4px, без стрелок),
+   как у остальных списков панели. overflow-x: hidden обязателен — иначе
+   длинная строка добавит горизонтальный скролл. */
+.git-tools-files {
+  margin: 0;
+  padding: 0 0 2px;
+  list-style: none;
+  max-height: min(180px, 32vh);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+}
+
+.git-tools-file {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 3px 12px 3px 31px;
+  border: 0;
+  border-radius: 6px;
   background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s;
+}
+
+.git-tools-file:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+  color: var(--text-primary);
+}
+
+/* Удалённый в запросе файл открывать некуда — строка остаётся читаемой. */
+.git-tools-file:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.git-tools-file-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  /* rtl обрезает длинный путь СЛЕВА — видно имя файла, а не начало пути. */
+  direction: rtl;
+  text-align: left;
+}
+
+.git-tools-file-stat {
+  display: inline-flex;
+  gap: 5px;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.git-tools-file-tag {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: color-mix(in srgb, var(--accent) 90%, white);
+  font-size: 9.5px;
+  line-height: 14px;
+}
+
+.git-tools-file-tag--del {
+  background: color-mix(in srgb, #f87171 16%, transparent);
+  color: #fca5a5;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .git-tools-files-chevron { transition: none; }
 }
 
 .git-tools-row-icon {

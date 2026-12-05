@@ -42,6 +42,23 @@ export default function ContextSettingsTab() {
         Контекст
       </SectionTitle>
 
+      {/* ── MCP discovery ── */}
+      <Group
+        id="ctx-mcp-discovery"
+        icon="puzzle"
+        title="MCP по запросу"
+        right={
+          <>
+            <Toggle value={s.deferredMcpTools} onChange={v => upd({ deferredMcpTools: v })} />
+            <ResetButton current={s.deferredMcpTools} defaultValue={DEFAULT_CONTEXT_SETTINGS.deferredMcpTools} onReset={() => upd({ deferredMcpTools: DEFAULT_CONTEXT_SETTINGS.deferredMcpTools })} />
+          </>
+        }
+      >
+        <p className="settings-card-intro">
+          Для больших каталогов агент загружает только нужные схемы. Выключи, если модель должна видеть все MCP-инструменты сразу.
+        </p>
+      </Group>
+
       {/* ── Tool truncation ── */}
       <Group
         id="ctx-truncation"

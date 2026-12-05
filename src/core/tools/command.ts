@@ -1,5 +1,6 @@
 ﻿import { homedir } from 'os'
-import { execAsync, smartTrimOutput, type ToolResult } from './_shared'
+import { exec, spawn, type ExecOptions } from 'child_process'
+import { smartTrimOutput, type ToolResult } from './_shared'
 
 /**
  * Claude Code approach: persistent cwd через pwd marker.
@@ -23,13 +24,251 @@ import { execAsync, smartTrimOutput, type ToolResult } from './_shared'
 /** Маркер для извлечения cwd из вывода команды. */
 const CWD_MARKER = '__SYNTEE_CWD__'
 
+/**
+ * Дефолтный таймаут команды: 900 секунд (15 минут).
+ *
+ * Раньше было 60 с — сборки, установки зависимостей и тестовые прогоны
+ * (npm install, gradle, dotnet build) не укладывались и обрывались на
+ * середине. Потолок для самого тула поднят отдельно (MAX_RUN_COMMAND_TIMEOUT_MS
+ * в core/ai/shared.ts), иначе общий guard агента (180 с) срезал бы команду
+ * раньше её собственного таймаута.
+ */
+export const DEFAULT_COMMAND_TIMEOUT_SEC = 900
+
+export interface RunCommandOptions {
+  /** Отмена конкретного вызова (кнопка «Остановить» в карточке тула).
+   *  По сигналу убивается всё дерево процессов команды, а не только shell —
+   *  иначе дочерние node/gradle-процессы остаются висеть после остановки. */
+  signal?: AbortSignal
+}
+
+/** Убивает процесс вместе с дочерними. Windows — taskkill /T, POSIX — группа. */
+function killProcessTree(pid: number | undefined): void {
+  if (!pid) return
+  try {
+    if (process.platform === 'win32') {
+      spawn('taskkill', ['/pid', String(pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' })
+        .on('error', () => { /* процесс уже умер */ })
+    } else {
+      try {
+        // detached-ребёнок — лидер своей группы: минус pid гасит всё дерево.
+        process.kill(-pid, 'SIGKILL')
+      } catch {
+        process.kill(pid, 'SIGKILL')
+      }
+    }
+  } catch { /* процесс уже завершился */ }
+}
+
+interface ExecOutcome {
+  stdout: string
+  stderr: string
+  error?: (Error & { code?: unknown; killed?: boolean; signal?: string; stdout?: string; stderr?: string }) | undefined
+  cancelled: boolean
+}
+
+type ExecError = Error & {
+  code?: unknown
+  killed?: boolean
+  signal?: string
+  stdout?: string
+  stderr?: string
+}
+
+/** Ошибка в той же форме, что отдаёт exec, — вызывающий код читает её поля. */
+function makeExecError(cmd: string, fields: Partial<ExecError> & { message?: string }): ExecError {
+  const error = new Error(fields.message ?? `Command failed: ${cmd}`) as ExecError
+  return Object.assign(error, fields)
+}
+
+/**
+ * POSIX-путь: собственный spawn, а не exec.
+ *
+ * exec собирает строку `shell -c cmd` и жёстко обнуляет `detached`, поэтому
+ * дочерний процесс остаётся в группе родителя: `kill(-pid)` даёт ESRCH, гасится
+ * только сам bash, а внуки (node, gradle, npm) переживают остановку и держат
+ * пайпы открытыми — колбэк exec ждёт их выхода. Здесь ребёнок становится
+ * лидером своей группы, и SIGKILL по -pid снимает всё дерево сразу.
+ *
+ * Буферизация повторяет поведение exec: maxBuffer, timeout с killed/signal,
+ * числовой код выхода и прикреплённые stdout/stderr.
+ */
+function spawnTracked(cmd: string, opts: ExecOptions, signal?: AbortSignal): Promise<ExecOutcome> {
+  return new Promise<ExecOutcome>(resolve => {
+    const shellPath = typeof opts.shell === 'string' ? opts.shell : '/bin/sh'
+    const maxBuffer = typeof opts.maxBuffer === 'number' ? opts.maxBuffer : 1024 * 1024
+    const timeoutMs = typeof opts.timeout === 'number' ? opts.timeout : 0
+    let stdout = ''
+    let stderr = ''
+    let size = 0
+    let cancelled = false
+    let timedOut = false
+    let overflow = false
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let child: ReturnType<typeof spawn> | undefined
+
+    const finish = (outcome: ExecOutcome): void => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      resolve(outcome)
+    }
+    const stop = (): void => killProcessTree(child?.pid)
+    const onAbort = (): void => {
+      if (settled) return
+      cancelled = true
+      stop()
+    }
+
+    // Уже отменённый сигнал: команду не запускаем вовсе.
+    if (signal?.aborted) {
+      finish({ stdout: '', stderr: '', cancelled: true })
+      return
+    }
+
+    try {
+      child = spawn(shellPath, ['-c', cmd], {
+        cwd: typeof opts.cwd === 'string' ? opts.cwd : undefined,
+        env: (opts.env ?? undefined) as NodeJS.ProcessEnv | undefined,
+        // Своя группа процессов: kill(-pid) гасит всё дерево, а не только shell.
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    } catch (e) {
+      finish({ stdout: '', stderr: '', error: e as ExecError, cancelled: false })
+      return
+    }
+
+    child.stdout?.setEncoding('utf8')
+    child.stderr?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk: string) => {
+      size += Buffer.byteLength(chunk)
+      stdout += chunk
+      if (size > maxBuffer && !overflow) {
+        overflow = true
+        stop()
+      }
+    })
+    child.stderr?.on('data', (chunk: string) => {
+      size += Buffer.byteLength(chunk)
+      stderr += chunk
+      if (size > maxBuffer && !overflow) {
+        overflow = true
+        stop()
+      }
+    })
+
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true
+        stop()
+      }, timeoutMs)
+    }
+
+    child.on('error', (e: ExecError) => {
+      finish({ stdout, stderr, error: e, cancelled })
+    })
+
+    child.on('close', (code, sig) => {
+      if (overflow) {
+        finish({
+          stdout,
+          stderr,
+          error: makeExecError(cmd, {
+            code: 'ERR_CHILD_PROCESS_STDOUT_MAXBUFFER',
+            stdout,
+            stderr,
+            message: `Command failed: ${cmd}\nstdout maxBuffer length exceeded`,
+          }),
+          cancelled,
+        })
+        return
+      }
+      if (code === 0) {
+        finish({ stdout, stderr, cancelled })
+        return
+      }
+      finish({
+        stdout,
+        stderr,
+        error: makeExecError(cmd, {
+          code: typeof code === 'number' ? code : 1,
+          killed: timedOut,
+          signal: sig ?? undefined,
+          stdout,
+          stderr,
+          message: `Command failed: ${cmd}\n${stderr}`,
+        }),
+        cancelled,
+      })
+    })
+
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/**
+ * exec с ручкой отмены. promisify(exec) не отдаёт ChildProcess, поэтому
+ * остановить команду извне было невозможно. Здесь держим ссылку на процесс и
+ * по сигналу гасим всё дерево.
+ *
+ * Windows остаётся на exec: там дерево снимает `taskkill /T`, а ручная сборка
+ * аргументов ComSpec (`/d /s /c "…"`) повторяла бы внутренности Node.
+ */
+function execTracked(cmd: string, opts: ExecOptions, signal?: AbortSignal): Promise<ExecOutcome> {
+  if (process.platform !== 'win32') return spawnTracked(cmd, opts, signal)
+  return new Promise<ExecOutcome>(resolve => {
+    let cancelled = false
+    let settled = false
+    const onAbort = (): void => {
+      if (settled) return
+      cancelled = true
+      killProcessTree(child?.pid)
+    }
+    let child: ReturnType<typeof exec> | undefined
+    const finish = (outcome: ExecOutcome): void => {
+      if (settled) return
+      settled = true
+      signal?.removeEventListener('abort', onAbort)
+      resolve(outcome)
+    }
+    try {
+      child = exec(cmd, opts, (error, stdout, stderr) => {
+        // Node 24: у ошибки из колбэка нет .stdout/.stderr (их добавляет
+        // только promisify-обёртка exec). Прикрепляем сами — вызывающий код
+        // (и cwd-маркер в catch) читает именно эти поля.
+        if (error) {
+          const enriched = error as Error & { stdout?: string; stderr?: string }
+          if (enriched.stdout === undefined) enriched.stdout = String(stdout ?? '')
+          if (enriched.stderr === undefined) enriched.stderr = String(stderr ?? '')
+        }
+        finish({
+          stdout: String(stdout ?? ''),
+          stderr: String(stderr ?? ''),
+          error: error ?? undefined,
+          cancelled,
+        })
+      })
+    } catch (e) {
+      finish({ stdout: '', stderr: '', error: e as Error, cancelled: false })
+      return
+    }
+    if (signal) {
+      if (signal.aborted) onAbort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+    }
+  })
+}
+
 /** Строит суффикс-команду для маркера cwd в зависимости от шелла. */
 function buildCwdMarkerSuffix(shell: string | undefined, isWin: boolean): string {
   if (isWin && shell === 'cmd') {
-    return `& echo ${CWD_MARKER}:%CD%`
+    // CALL expands the escaped variables after the user command runs.
+    return ` & call set __syntee_status=%^errorlevel%& for %I in (.) do @echo ${CWD_MARKER}:%~fI& call exit /b %^__syntee_status%`
   } else if (isWin) {
-    // PowerShell — $PWD.Path возвращает абсолютный путь текущей директории
-    return `; Write-Output "${CWD_MARKER}:$($PWD.Path)"`
+    return `; $__syntee_ok = $?; $__syntee_status = $LASTEXITCODE; Write-Output "${CWD_MARKER}:$($PWD.Path)"; if (!$__syntee_ok) { if ($__syntee_status) { exit $__syntee_status }; exit 1 }; exit 0`
   } else {
     // bash/zsh — pwd -P возвращает физический путь (без symlink'ов)
     return `\n__syntee_status=$?; echo "${CWD_MARKER}:$(pwd -P)"; exit "$__syntee_status"`
@@ -49,8 +288,14 @@ function extractCwdMarker(stdout: string): { stdout: string; cwd?: string } {
   return { stdout: cleaned, cwd }
 }
 
-export async function runCommand(cmd: string, cwd?: string, shell?: string, timeout?: number): Promise<ToolResult> {
-  let effectiveTimeout = timeout ?? 60
+export async function runCommand(
+  cmd: string,
+  cwd?: string,
+  shell?: string,
+  timeout?: number,
+  options?: RunCommandOptions,
+): Promise<ToolResult> {
+  let effectiveTimeout = timeout ?? DEFAULT_COMMAND_TIMEOUT_SEC
   try {
     const isWin = process.platform === 'win32'
 
@@ -82,12 +327,12 @@ export async function runCommand(cmd: string, cwd?: string, shell?: string, time
     // Маркер парсится из stdout после выполнения — cwd переживает между вызовами.
     processedCmd += buildCwdMarkerSuffix(shell, isWin)
 
-    if (isTsc && timeout === undefined) effectiveTimeout = 120
+    if (isTsc && timeout === undefined && effectiveTimeout < 120) effectiveTimeout = 120
     const timeoutMs = effectiveTimeout * 1000
     const maxBuffer = 10 * 1024 * 1024  // 10MB — иначе Node падает с ERR_CHILD_PROCESS_STDOUT_MAXBUFFER до smartTrimOutput
 
     let execCmd: string
-    let execOpts: Parameters<typeof execAsync>[1]
+    let execOpts: ExecOptions
 
     if (isWin) {
       // Windows: PowerShell по умолчанию — понимает ls/cat/rm/mkdir/grep и т.д.
@@ -149,17 +394,30 @@ export async function runCommand(cmd: string, cwd?: string, shell?: string, time
       }
     }
 
-    const { stdout, stderr } = await execAsync(execCmd, execOpts)
+    const outcome = await execTracked(execCmd, execOpts, options?.signal)
+    const { stdout, stderr } = outcome
 
     // ── Извлекаем cwd-маркер из stdout ──
-    const { stdout: stdoutNoMarker, cwd: detectedCwd } = extractCwdMarker((stdout as string) || '')
+    const { stdout: stdoutNoMarker, cwd: detectedCwd } = extractCwdMarker(stdout || '')
 
     // #4: Фильтр git LF/CRLF warnings — забивают вывод и вызывают таймауты
     const gitWarnRe = /^warning:.*LF will be replaced by CRLF.*$/gm
-    const stdoutClean = stdoutNoMarker.replace(gitWarnRe, '').replace(/\n{3}/g, '\n\n').trim() || ''
-    const stderrClean = ((stderr as string) || '').replace(gitWarnRe, '').replace(/\n{3}/g, '\n\n').trim() || ''
+    const stdoutClean = stdoutNoMarker.replace(gitWarnRe, '').replace(/\n{3,}/g, '\n\n').trim() || ''
+    const stderrClean = (stderr || '').replace(gitWarnRe, '').replace(/\n{3,}/g, '\n\n').trim() || ''
     let out = smartTrimOutput(stdoutClean) || '(no output)'
     if (stderrClean) out += `\n[stderr]:\n${smartTrimOutput(stderrClean)}`
+
+    // Остановка пользователем: команда убита, но частичный вывод сохраняем —
+    // иначе карточка в чате остаётся пустой и непонятно, что успело выполниться.
+    if (outcome.cancelled) {
+      return {
+        success: false,
+        output: `[stopped by user]\n${out}`,
+        error: 'Command was stopped by the user.',
+        ...(detectedCwd ? { cwd: detectedCwd } : {}),
+      }
+    }
+    if (outcome.error) throw outcome.error
     return {
       success: true,
       output: `${ampersandNote}[exit: 0]\n${out}`,
@@ -187,7 +445,7 @@ export async function runCommand(cmd: string, cwd?: string, shell?: string, time
       return {
         success: false,
         output: out,
-        error: `Command exceeded the timeout (${effectiveTimeout}s). Pass a larger timeout (e.g. 120 or 300), run the command in the background, or break it into shorter steps.`,
+        error: `Command exceeded the timeout (${effectiveTimeout}s). Pass a larger timeout (up to ${DEFAULT_COMMAND_TIMEOUT_SEC}), run the command in the background, or break it into shorter steps.`,
         ...(detectedCwd ? { cwd: detectedCwd } : {}),
       }
     }

@@ -7,10 +7,12 @@ import FileIcon from '../FileIcon/FileIcon'
 import SafeDiffEditor from '../SafeDiffEditor/SafeDiffEditor'
 import CodePreview from '../CodePreview/CodePreview'
 import { getLanguage } from '../CodePreview/CodePreview'
+import Popover from '../Popover/Popover'
 import { useFileTabsStore } from '../../../store/fileTabs.store'
 import { useUIStore } from '../../../store/ui.store'
 import { useToast } from '../Toast/Toast'
 import { useGitBranches } from '../../../hooks/useGitBranches'
+import { copyToClipboard } from '../../../utils/clipboard'
 import './GitPanel.css'
 
 // ── Опции Monaco DiffEditor (модульная константа) ───────────────────────
@@ -35,6 +37,17 @@ const DIFF_EDITOR_OPTIONS = {
     horizontalScrollbarSize: 10,
   },
 } as monaco.editor.IDiffEditorConstructionOptions
+
+// Узкая панель (< 700px): side-by-side в ~400px даёт две колонки по 200px —
+// нечитаемо. Инлайн-режим (одна колонка) — дефолт для review в узкой панели.
+// Отдельная константа, а не спред на каждый рендер: options применяются один раз.
+const DIFF_EDITOR_OPTIONS_INLINE = {
+  ...DIFF_EDITOR_OPTIONS,
+  renderSideBySide: false,
+} as monaco.editor.IDiffEditorConstructionOptions
+
+/** Ширина панели, ниже которой список и правки не помещаются рядом. */
+const NARROW_PANEL_BREAKPOINT = 700
 
 interface GitFileStatus {
   path: string
@@ -258,16 +271,142 @@ const rowStyle: React.CSSProperties = {
   width: '100%',
 }
 
+// ── Per-row overflow menu (⋯) — общий для дерева и статус-списка ────────
+// Раньше меню рисовалось absolute внутри строки и обрезалось
+// скролл-контейнером списка: у нижних (в т.ч. виртуализированных) строк
+// его просто не было видно. Теперь содержимое уходит в портал (Popover) и
+// позиционируется fixed по якорю кнопки ⋯ — overflow/transform предков
+// больше не влияют. Escape закрывает меню (в capture-фазе, чтобы не
+// сработал Esc «назад к списку» панели), фокус уходит на первый пункт и
+// возвращается на триггер при закрытии.
+interface GitFileRowMenuProps {
+  path: string
+  isUntracked: boolean
+  actionLoading: string | null
+  onCopyPath: (path: string) => void
+  onOpenInEditor: (path: string) => void
+  onDiscard: (path: string, untracked: boolean) => void | Promise<void>
+}
+
+function GitFileRowMenu({
+  path, isUntracked, actionLoading, onCopyPath, onOpenInEditor, onDiscard,
+}: GitFileRowMenuProps) {
+  const [menuOpen, setMenuOpen] = useState(false)
+  const anchorRef = useRef<HTMLDivElement>(null)
+  const menuBodyRef = useRef<HTMLDivElement>(null)
+
+  // Закрытие с возвратом фокуса на ⋯ — только для «своих» закрытий
+  // (Escape / выбор пункта). Клик мимо фокуса не трогает: Popover закрывает
+  // меню на pointerdown, до того как браузер перенесёт фокус на цель клика.
+  const close = useCallback(() => setMenuOpen(false), [])
+  const closeAndRestoreFocus = useCallback(() => {
+    setMenuOpen(false)
+    anchorRef.current?.querySelector('button')?.focus()
+  }, [])
+
+  // Esc — приоритетнее глобального Esc панели: слушаем в capture-фазе и
+  // гасим событие, пока меню открыто.
+  useEffect(() => {
+    if (!menuOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      e.stopPropagation()
+      closeAndRestoreFocus()
+    }
+    document.addEventListener('keydown', onKey, true)
+    return () => document.removeEventListener('keydown', onKey, true)
+  }, [menuOpen, closeAndRestoreFocus])
+
+  // ↑/↓/Home/End внутри меню — обычная клавиатурная навигация по пунктам.
+  const onMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return
+    const items = Array.from(
+      menuBodyRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [],
+    )
+    if (!items.length) return
+    e.preventDefault()
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement)
+    const next = e.key === 'Home'
+      ? 0
+      : e.key === 'End'
+        ? items.length - 1
+        : e.key === 'ArrowDown'
+          ? (idx < 0 ? 0 : (idx + 1) % items.length)
+          : (idx < 0 ? items.length - 1 : (idx - 1 + items.length) % items.length)
+    items[next]?.focus()
+  }
+
+  // Фокус на первом пункте — на следующем кадре: попап рендерится с
+  // visibility: hidden до расчёта координат (нефокусируемый).
+  useEffect(() => {
+    if (!menuOpen) return
+    const id = requestAnimationFrame(() => {
+      menuBodyRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus()
+    })
+    return () => cancelAnimationFrame(id)
+  }, [menuOpen])
+
+  return (
+    <div
+      className={`git-file-item__menu-wrap ${menuOpen ? 'git-file-item__menu-wrap--open' : ''}`}
+      ref={anchorRef}
+    >
+      <button
+        className="git-file-action"
+        title="Ещё действия"
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        onClick={(e) => { e.stopPropagation(); setMenuOpen(prev => !prev) }}
+      >
+        <AppIcon name="moreHorizontal" size="xs" />
+      </button>
+      <Popover open={menuOpen} onClose={close} anchorRef={anchorRef} align="end" className="git-file-item__menu">
+        <div ref={menuBodyRef} role="menu" onKeyDown={onMenuKeyDown}>
+          <button
+            role="menuitem"
+            onClick={() => { closeAndRestoreFocus(); onCopyPath(path) }}
+          >
+            <AppIcon name="copy" size="xs" /> Скопировать путь
+          </button>
+          <button
+            role="menuitem"
+            onClick={() => { closeAndRestoreFocus(); onOpenInEditor(path) }}
+          >
+            <AppIcon name="externalLink" size="xs" /> Открыть во внешнем редакторе
+          </button>
+          <div className="git-file-item__menu-divider" />
+          <button
+            role="menuitem"
+            className="git-file-item__menu-danger"
+            disabled={actionLoading === path}
+            // Строка может исчезнуть из списка — фокус на триггер не возвращаем.
+            onClick={() => { close(); void onDiscard(path, isUntracked) }}
+          >
+            <AppIcon name="undo" size="xs" /> {isUntracked ? 'Удалить файл' : 'Отменить изменения'}
+          </button>
+        </div>
+      </Popover>
+    </div>
+  )
+}
+
 const GitTreeRow = memo(function GitTreeRow({
-  node, vItemStart, selectedFile, diffStats,
-  onToggleDir, onLoadDiff,
+  node, vItemStart, selectedFile, diffStats, actionLoading,
+  onToggleDir, onLoadDiff, onStage, onUnstage, onDiscard, onCopyPath, onOpenInEditor,
 }: {
   node: FlatGitNode
   vItemStart: number
   selectedFile: string | null
   diffStats: Record<string, { added: number; deleted: number }>
+  actionLoading: string | null
   onToggleDir: (path: string) => void
   onLoadDiff: (file: GitFileStatus) => void
+  onStage: (file: string) => void | Promise<void>
+  onUnstage: (file: string) => void | Promise<void>
+  onDiscard: (file: string, untracked: boolean) => void | Promise<void>
+  onCopyPath: (path: string) => void
+  onOpenInEditor: (path: string) => void
 }) {
   if (node.isDir) {
     return (
@@ -287,8 +426,15 @@ const GitTreeRow = memo(function GitTreeRow({
   }
   const badge = node.file ? getFileBadge(node.file) : null
   const stats = node.file ? diffStats[node.file.path] : undefined
+  const file = node.file
+  const isUntracked = !!file && file.indexStatus === '?' && file.worktreeStatus === '?'
+  const isStaged = !!file && file.indexStatus !== ' ' && file.indexStatus !== '?'
+  const isUnstaged = !!file && file.worktreeStatus !== ' ' && file.worktreeStatus !== '?'
   return (
-    <div style={{ ...rowStyle, transform: `translateY(${vItemStart}px)` }}>
+    <div
+      className={`git-file-item-row ${selectedFile === node.path ? 'git-file-item-row--selected' : ''}`}
+      style={{ ...rowStyle, transform: `translateY(${vItemStart}px)` }}
+    >
       <button
         className={`git-file-item ${selectedFile === node.path ? 'git-file-item--selected' : ''}`}
         style={{ paddingLeft: 8 + node.depth * 14 + 18 }}
@@ -305,6 +451,38 @@ const GitTreeRow = memo(function GitTreeRow({
           </span>
         )}
       </button>
+      {file && (
+        <div className="git-file-item__actions">
+          {isStaged && (
+            <button
+              className="git-file-action"
+              title="Убрать из коммита (git reset)"
+              onClick={(e) => { e.stopPropagation(); void onUnstage(file.path) }}
+              disabled={actionLoading === file.path}
+            >
+              <AppIcon name="minus" size="xs" />
+            </button>
+          )}
+          {(isUnstaged || isUntracked) && (
+            <button
+              className="git-file-action"
+              title="Добавить в коммит (git add)"
+              onClick={(e) => { e.stopPropagation(); void onStage(file.path) }}
+              disabled={actionLoading === file.path}
+            >
+              <AppIcon name="plus" size="xs" />
+            </button>
+          )}
+          <GitFileRowMenu
+            path={file.path}
+            isUntracked={isUntracked}
+            actionLoading={actionLoading}
+            onCopyPath={onCopyPath}
+            onOpenInEditor={onOpenInEditor}
+            onDiscard={onDiscard}
+          />
+        </div>
+      )}
     </div>
   )
 }, (prev, next) =>
@@ -312,8 +490,14 @@ const GitTreeRow = memo(function GitTreeRow({
   prev.vItemStart === next.vItemStart &&
   prev.selectedFile === next.selectedFile &&
   prev.diffStats === next.diffStats &&
+  prev.actionLoading === next.actionLoading &&
   prev.onToggleDir === next.onToggleDir &&
-  prev.onLoadDiff === next.onLoadDiff
+  prev.onLoadDiff === next.onLoadDiff &&
+  prev.onStage === next.onStage &&
+  prev.onUnstage === next.onUnstage &&
+  prev.onDiscard === next.onDiscard &&
+  prev.onCopyPath === next.onCopyPath &&
+  prev.onOpenInEditor === next.onOpenInEditor
 )
 
 // ── Memoized status-row (status-режим, без виртуализации) ───────────────
@@ -322,7 +506,7 @@ const GitTreeRow = memo(function GitTreeRow({
 // refresh, открытие диффа). Теперь — memo со стабильными пропсами.
 const StatusFileRow = memo(function StatusFileRow({
   file, selected, stats, actionLoading,
-  onStage, onUnstage, onDiscard, onLoadDiff,
+  onStage, onUnstage, onDiscard, onLoadDiff, onCopyPath, onOpenInEditor,
 }: {
   file: GitFileStatus
   selected: boolean
@@ -332,6 +516,8 @@ const StatusFileRow = memo(function StatusFileRow({
   onUnstage: (file: string) => void | Promise<void>
   onDiscard: (file: string, untracked: boolean) => void | Promise<void>
   onLoadDiff: (file: GitFileStatus) => void | Promise<void>
+  onCopyPath: (path: string) => void
+  onOpenInEditor: (path: string) => void
 }) {
   const badge = getFileBadge(file)
   const isUntracked = file.indexStatus === '?' && file.worktreeStatus === '?'
@@ -356,44 +542,36 @@ const StatusFileRow = memo(function StatusFileRow({
         )}
       </button>
       <div className="git-file-item__actions">
-        {isUntracked && (
+        {/* Быстрые +/−: частично staged файл (staged + новая правка) видит обе
+            кнопки — иначе нельзя ни доснять из индекса, ни дозалить правку. */}
+        {isStaged && (
           <button
             className="git-file-action"
-            title="Добавить (git add)"
-            onClick={(e) => { e.stopPropagation(); void onStage(file.path) }}
-            disabled={actionLoading === file.path}
-          >
-            <AppIcon name="plus" size="xs" />
-          </button>
-        )}
-        {isStaged && !isUntracked && (
-          <button
-            className="git-file-action"
-            title="Убрать из staged (git reset)"
+            title="Убрать из коммита (git reset)"
             onClick={(e) => { e.stopPropagation(); void onUnstage(file.path) }}
             disabled={actionLoading === file.path}
           >
             <AppIcon name="minus" size="xs" />
           </button>
         )}
-        {!isStaged && !isUntracked && isUnstaged && (
+        {(isUnstaged || isUntracked) && (
           <button
             className="git-file-action"
-            title="Добавить (git add)"
+            title="Добавить в коммит (git add)"
             onClick={(e) => { e.stopPropagation(); void onStage(file.path) }}
             disabled={actionLoading === file.path}
           >
             <AppIcon name="plus" size="xs" />
           </button>
         )}
-        <button
-          className="git-file-action git-file-action--danger"
-          title={isUntracked ? 'Удалить файл' : 'Отменить изменения'}
-          onClick={(e) => { e.stopPropagation(); void onDiscard(file.path, isUntracked) }}
-          disabled={actionLoading === file.path}
-        >
-          <AppIcon name="undo" size="xs" />
-        </button>
+        <GitFileRowMenu
+          path={file.path}
+          isUntracked={isUntracked}
+          actionLoading={actionLoading}
+          onCopyPath={onCopyPath}
+          onOpenInEditor={onOpenInEditor}
+          onDiscard={onDiscard}
+        />
       </div>
     </div>
   )
@@ -413,6 +591,7 @@ const GitDiffView = memo(function GitDiffView({
   selectedFile, selectedCommit, viewMode, diffLoading, diffError, diff, diffVersions,
   fileLoading, fileContent, commitFiles, selectedCommitFile,
   onViewMode, onLoadFileContent, onOpenInViewer, onOpenInEditor, onLoadCommitFileDiff,
+  narrow, onBack, fileNav, onPrevFile, onNextFile,
 }: {
   selectedFile: string | null
   selectedCommit: { hash: string; message: string; author: string; date: string } | null
@@ -430,7 +609,51 @@ const GitDiffView = memo(function GitDiffView({
   onOpenInViewer: (path: string) => void
   onOpenInEditor: (path: string) => void
   onLoadCommitFileDiff: (hash: string, file: string) => void | Promise<void>
+  /** Узкая панель: правки занимают всю ширину, список скрыт (см. .git-panel--reviewing). */
+  narrow: boolean
+  /** Возврат из полноширинного просмотра к списку (scroll/фильтр/выбор сохраняются). */
+  onBack: () => void
+  /** Позиция выбранного файла среди ВИДИМЫХ (отфильтрованных) изменённых файлов. */
+  fileNav: { index: number; total: number } | null
+  onPrevFile: () => void
+  onNextFile: () => void
 }) {
+  // Monaco DiffEditor: ref нужен для навигации по блокам изменений.
+  // onDidUpdateDiff — единственный корректный момент: Monaco считает diff
+  // в воркере и обновляет lineChanges асинхронно после смены моделей.
+  const diffEditorRef = useRef<monaco.editor.IStandaloneDiffEditor | null>(null)
+  const diffSubRef = useRef<monaco.IDisposable | null>(null)
+  const [changeCount, setChangeCount] = useState(0)
+
+  const handleDiffMount = useCallback((editor: monaco.editor.IStandaloneDiffEditor) => {
+    diffSubRef.current?.dispose()
+    diffEditorRef.current = editor
+    const sync = () => {
+      setChangeCount(editor.getLineChanges()?.length ?? 0)
+    }
+    sync()
+    diffSubRef.current = editor.onDidUpdateDiff(sync)
+  }, [])
+
+  useEffect(() => () => {
+    diffSubRef.current?.dispose()
+    diffSubRef.current = null
+    diffEditorRef.current = null
+  }, [])
+
+  const goToChange = useCallback((dir: 'previous' | 'next') => {
+    const editor = diffEditorRef.current
+    if (!editor || !changeCount) return
+    if (editor.getLineChanges()?.length) editor.goToDiff(dir)
+  }, [changeCount])
+
+  const backButton = narrow ? (
+    <button className="git-panel__back-btn" onClick={onBack} title="Назад к списку изменений">
+      <AppIcon name="chevronLeft" size="xs" />
+      <span>К изменениям</span>
+    </button>
+  ) : null
+
   return (
     <div className="git-panel__diff">
       <AnimatePresence>
@@ -444,9 +667,55 @@ const GitDiffView = memo(function GitDiffView({
             transition={{ duration: 0.12 }}
           >
             <div className="git-panel__diff-header">
+              {backButton}
               <AppIcon name="fileText" size="xs" />
               <span className="git-panel__diff-path" title={selectedFile}>{selectedFile}</span>
+              {/* Позиция среди ВИДИМЫХ файлов + переход без возврата в список */}
+              {fileNav && (
+                <div className="git-panel__file-nav">
+                  <button
+                    className="git-panel__action-btn"
+                    onClick={onPrevFile}
+                    disabled={fileNav.total < 2}
+                    title="Предыдущий изменённый файл (Alt+↑)"
+                  >
+                    <AppIcon name="chevronUp" size="xs" />
+                  </button>
+                  <span className="git-panel__file-nav-counter" title="Выбранный файл из видимых изменённых">
+                    {fileNav.index + 1} из {fileNav.total}
+                  </span>
+                  <button
+                    className="git-panel__action-btn"
+                    onClick={onNextFile}
+                    disabled={fileNav.total < 2}
+                    title="Следующий изменённый файл (Alt+↓)"
+                  >
+                    <AppIcon name="chevronDown" size="xs" />
+                  </button>
+                </div>
+              )}
               <div className="git-panel__diff-actions">
+                {viewMode === 'diff' && diffVersions && changeCount > 0 && (
+                  <div className="git-panel__change-nav">
+                    <button
+                      className="git-panel__action-btn"
+                      onClick={() => goToChange('previous')}
+                      title="Предыдущий блок изменений"
+                    >
+                      <AppIcon name="arrowUp" size="xs" />
+                    </button>
+                    <span className="git-panel__change-nav-counter" title="Количество блоков изменений">
+                      {changeCount}
+                    </span>
+                    <button
+                      className="git-panel__action-btn"
+                      onClick={() => goToChange('next')}
+                      title="Следующий блок изменений"
+                    >
+                      <AppIcon name="arrowDown" size="xs" />
+                    </button>
+                  </div>
+                )}
                 <div className="git-panel__view-toggle">
                   <button
                     className={`git-panel__view-btn ${viewMode === 'diff' ? 'git-panel__view-btn--active' : ''}`}
@@ -463,17 +732,20 @@ const GitDiffView = memo(function GitDiffView({
                     <AppIcon name="fileText" size="xs" />
                   </button>
                 </div>
+                {/* Явное действие: открыть diff файла во вкладке основной области */}
                 <button
-                  className="git-panel__action-btn"
+                  className="git-panel__open-tab-btn"
                   onClick={() => onOpenInViewer(selectedFile)}
-                  title="Открыть в просмотре"
+                  title="Открыть правки файла в отдельной вкладке правой панели"
                 >
-                  <AppIcon name="eye" size="xs" />
+                  <AppIcon name="externalLink" size="xs" />
+                  <span>Открыть во вкладке</span>
                 </button>
+                {/* Внешний редактор — отдельная иконка, чтобы не путать с вкладкой */}
                 <button
                   className="git-panel__action-btn"
                   onClick={() => onOpenInEditor(selectedFile)}
-                  title="Открыть в редакторе"
+                  title="Открыть в системном редакторе (внешнее приложение)"
                 >
                   <AppIcon name="filePen" size="xs" />
                 </button>
@@ -498,7 +770,8 @@ const GitDiffView = memo(function GitDiffView({
                       modified={diffVersions.modified}
                       language={getLanguage(selectedFile)}
                       theme="vs-dark"
-                      options={DIFF_EDITOR_OPTIONS}
+                      options={narrow ? DIFF_EDITOR_OPTIONS_INLINE : DIFF_EDITOR_OPTIONS}
+                      onMount={handleDiffMount}
                     />
                   ) : diff ? (
                     <div className="git-panel__diff-text">{diff}</div>
@@ -534,6 +807,7 @@ const GitDiffView = memo(function GitDiffView({
             transition={{ duration: 0.12 }}
           >
             <div className="git-panel__diff-header">
+              {backButton}
               <AppIcon name="git" size="xs" />
               <span className="git-panel__diff-path" title={selectedCommit.message}>
                 {selectedCommit.hash.slice(0, 7)} · {selectedCommit.message.split('\n')[0]}
@@ -674,9 +948,37 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
   const [activeSection, setActiveSection] = useState<'changes' | 'history' | 'stashes'>('changes')
   const [stashes, setStashes] = useState<Array<{ ref: string; message: string; date: string }>>([])
   const [stashLoading, setStashLoading] = useState(false)
+  // ── Adaptive review layout ────────────────────────────────────────
+  // Узкая панель (< NARROW_PANEL_BREAKPOINT) не может показать список и
+  // правки рядом: клик по файлу «уводит» в полноширинный просмотр, назад —
+  // к тому же списку (фильтр/выбор — стейт, скролл — listScrollRef).
+  const [narrow, setNarrow] = useState(true)
+  const [reviewing, setReviewing] = useState(false)
   const branchDropdownRef = useRef<HTMLDivElement>(null)
   const actionMenuRef = useRef<HTMLDivElement>(null)
   const treeScrollRef = useRef<HTMLDivElement>(null)
+  // Скролл списка до входа в полноширинный просмотр: display:none у списка
+  // сбрасывает scrollTop, поэтому позицию запоминаем и возвращаем вручную.
+  const listScrollRef = useRef(0)
+  const diffRequestRef = useRef(0)
+  const resizeObserverRef = useRef<ResizeObserver | null>(null)
+  // Callback-ref: меряет ширину панели и переживает ранние return-ы
+  // (нет workdir / не репозиторий / ошибка) — обычный useEffect с [] не
+  // переподключился бы после появления корня.
+  const panelRootRef = useCallback((el: HTMLDivElement | null) => {
+    resizeObserverRef.current?.disconnect()
+    resizeObserverRef.current = null
+    if (!el) return
+    if (el.clientWidth > 0) setNarrow(el.clientWidth < NARROW_PANEL_BREAKPOINT)
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(entries => {
+      const w = entries[0]?.contentRect.width ?? el.clientWidth
+      if (w > 0) setNarrow(w < NARROW_PANEL_BREAKPOINT)
+    })
+    ro.observe(el)
+    resizeObserverRef.current = ro
+  }, [])
+
   // Защита от наслаивания: пока refresh в полёте, поллинг не запускает новый.
   const refreshInFlightRef = useRef(false)
   const refreshRequestedRef = useRef(false)
@@ -850,6 +1152,7 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
 
   const loadDiff = useCallback(async (file: GitFileStatus) => {
     if (!workdir) return
+    const request = ++diffRequestRef.current
     setSelectedFile(file.path)
     setSelectedCommit(null)
     setSelectedCommitFile(null)
@@ -858,18 +1161,25 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
     setDiffLoading(true)
     setViewMode('diff')
     setDiffVersions(null)
+    // Узкая панель: правки открываются на всю ширину (см. reviewActive).
+    // Скролл списка фиксируем ДО скрытия — display:none его обнулит.
+    if (treeScrollRef.current?.clientHeight) listScrollRef.current = treeScrollRef.current.scrollTop
+    setReviewing(true)
     try {
       // Загружаем версии для Monaco DiffEditor (original из HEAD + modified с диска)
       const versionsResult = await window.syntee.git.fileVersions({ workdir, file: file.path }) as
         { success: boolean; original: string; modified: string; error?: string }
+      if (request !== diffRequestRef.current) return
       if (versionsResult.success) {
         setDiffVersions({ original: versionsResult.original, modified: versionsResult.modified })
+        return
       }
-      // Также загружаем unified diff текст (для fallback / текстового diff)
+      // Текст нужен только когда Monaco не получил обе версии файла.
       const isUntracked = file.indexStatus === '?' && file.worktreeStatus === '?'
       const result = isUntracked
         ? await window.syntee.fs.readFile({ root: workdir, relPath: file.path }) as { success: boolean; content: string; error?: string; isBinary?: boolean }
         : await window.syntee.git.diff({ workdir, file: file.path }) as { success: boolean; diff: string; error?: string }
+      if (request !== diffRequestRef.current) return
       if (!result.success) {
         setDiffError(result.error ?? 'Failed to load diff')
         return
@@ -882,9 +1192,9 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
         setDiff((result as { diff: string }).diff || 'Нет изменений в diff')
       }
     } catch (e) {
-      setDiffError(String((e as Error)?.message ?? e))
+      if (request === diffRequestRef.current) setDiffError(String((e as Error)?.message ?? e))
     } finally {
-      setDiffLoading(false)
+      if (request === diffRequestRef.current) setDiffLoading(false)
     }
   }, [workdir])
 
@@ -909,6 +1219,7 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
 
   const loadCommit = useCallback(async (entry: GitLogEntry) => {
     if (!workdir) return
+    const request = ++diffRequestRef.current
     setSelectedCommit({ hash: entry.hash, message: entry.message, author: entry.author, date: entry.date })
     setSelectedFile(null)
     setSelectedCommitFile(null)
@@ -917,11 +1228,13 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
     setDiffLoading(true)
     setCommitFiles([])
     setDiffVersions(null)
+    setReviewing(true)
     try {
       const [showResult, filesResult] = await Promise.all([
         window.syntee.git.show({ workdir, hash: entry.hash }) as Promise<{ success: boolean; diff: string; error?: string }>,
         window.syntee.git.showFiles({ workdir, hash: entry.hash }) as Promise<{ success: boolean; files: CommitFile[] }>,
       ])
+      if (request !== diffRequestRef.current) return
       if (showResult.success) {
         setDiff(showResult.diff || 'Нет изменений в этом коммите')
       } else {
@@ -931,15 +1244,16 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
         setCommitFiles(filesResult.files)
       }
     } catch (e) {
-      setDiffError(String((e as Error)?.message ?? e))
+      if (request === diffRequestRef.current) setDiffError(String((e as Error)?.message ?? e))
     } finally {
-      setDiffLoading(false)
+      if (request === diffRequestRef.current) setDiffLoading(false)
     }
   }, [workdir])
 
   // Загрузка diff конкретного файла из коммита
   const loadCommitFileDiff = useCallback(async (hash: string, file: string) => {
     if (!workdir) return
+    const request = ++diffRequestRef.current
     setSelectedCommitFile(file)
     setDiffLoading(true)
     setDiffError(null)
@@ -951,6 +1265,7 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
         window.syntee.git.show({ workdir, hash, file }) as
           Promise<{ success: boolean; diff: string; error?: string }>,
       ])
+      if (request !== diffRequestRef.current) return
       if (versionsResult.success) {
         setDiffVersions({ original: versionsResult.original, modified: versionsResult.modified })
       }
@@ -958,9 +1273,9 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
         setDiff(diffResult.diff || 'Нет изменений')
       }
     } catch (e) {
-      setDiffError(String((e as Error)?.message ?? e))
+      if (request === diffRequestRef.current) setDiffError(String((e as Error)?.message ?? e))
     } finally {
-      setDiffLoading(false)
+      if (request === diffRequestRef.current) setDiffLoading(false)
     }
   }, [workdir])
 
@@ -981,6 +1296,11 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
     const fullpath = workdir.replace(/[\\/]+$/, '') + '\\' + path.replace(/\//g, '\\')
     window.syntee.shell.openPath(fullpath)
   }, [workdir])
+
+  const handleCopyPath = useCallback(async (path: string) => {
+    const ok = await copyToClipboard(path)
+    useToast.getState().add(ok ? 'Путь скопирован' : 'Не удалось скопировать путь', ok ? 'success' : 'error')
+  }, [])
 
   // Открыть файл в просмотре (Monaco-редактор в основной области) в diff-режиме
   const handleOpenInViewer = useCallback((path: string) => {
@@ -1064,16 +1384,19 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
   }, [workdir, status, refresh])
 
   // ── Commit ─────────────────────────────────────────────────────────
+  // Коммит строго по индексу: никакого авто-staging. Если индекс пуст —
+  // показываем понятную ошибку, а не молча добавляем всё (иначе в коммит
+  // попадают чужие/агентские правки).
   const handleCommit = useCallback(async () => {
     if (!workdir || !commitMessage.trim()) return
+    const hasStaged = status?.files.some(f => f.indexStatus !== ' ' && f.indexStatus !== '?')
+    if (!hasStaged) {
+      setCommitError('Нет файлов в коммите — добавьте их кнопкой «Добавить всё» или «+» у файла')
+      return
+    }
     setCommitLoading(true)
     setCommitError(null)
     try {
-      // Если нет staged файлов — предлагаем stage all (как VS Code)
-      const hasStaged = status?.files.some(f => f.indexStatus !== ' ' && f.indexStatus !== '?')
-      if (!hasStaged && status?.files.length) {
-        await window.syntee.git.add({ workdir, files: status.files.map(f => f.path) })
-      }
       const result = await window.syntee.git.commit({ workdir, message: commitMessage }) as
         { success: boolean; error?: string }
       if (result.success) {
@@ -1175,6 +1498,13 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
   }, [fileTree])
 
   const statusGroups = useMemo(() => status?.files ? groupByStatus(status.files) : null, [status])
+  // Сколько файлов реально уйдёт в коммит (индекс, не рабочая директория).
+  const stagedCount = statusGroups?.staged.length ?? 0
+  // Файлы, у которых есть НЕ добавленная часть (untracked или правка поверх
+  // staged) — частично staged файл считается и там, и там, это корректно.
+  const notStagedCount = status?.files
+    ? status.files.filter(f => f.indexStatus === '?' || (f.worktreeStatus !== ' ' && f.worktreeStatus !== '?')).length
+    : 0
 
   // Имя ветки в шапке: как только общий стор хоть раз прочитал список
   // (lastLoadedAt !== null), показываем ТОЛЬКО его current — иначе старый
@@ -1199,6 +1529,108 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
     overscan: 8,
   })
 
+  // ── Adaptive review: узкая панель = список ИЛИ правки ────────────────
+  // Ширина меряется ResizeObserver'ом (panelRootRef), а не media query:
+  // панель ресайзится пользователем и не совпадает с шириной окна.
+  const reviewActive = narrow && reviewing && (!!selectedFile || !!selectedCommit)
+
+  // «Видимые изменённые файлы» — в том же порядке, что и в списке:
+  // tree-режим → порядок flat-дерева (уже отфильтрован поиском и раскрытием),
+  // status-режим → порядок групп Staged/Unstaged/Untracked с тем же фильтром.
+  const visibleChangedFiles = useMemo<GitFileStatus[]>(() => {
+    const all = status?.files ?? []
+    const q = search.toLowerCase().trim()
+    const matches = (f: GitFileStatus) => !q || f.path.toLowerCase().includes(q)
+    if (listMode === 'tree') {
+      const byPath = new Map(all.map(f => [f.path, f]))
+      const ordered: GitFileStatus[] = []
+      for (const node of flatTreeNodes) {
+        if (node.isDir) continue
+        const file = node.file ?? byPath.get(node.path)
+        if (file) ordered.push(file)
+      }
+      // Выбранный файл может лежать в свёрнутой директории — тогда порядок
+      // дерева не содержит его. В этом случае навигация идёт по общему
+      // списку изменённых файлов (с тем же фильтром), чтобы счётчик и
+      // ‹ › не «теряли» текущий файл.
+      if (selectedFile && !ordered.some(f => f.path === selectedFile)) {
+        return all.filter(matches)
+      }
+      return ordered
+    }
+    if (!statusGroups) return all.filter(matches)
+    const seen = new Set<string>()
+    return [...statusGroups.staged, ...statusGroups.unstaged, ...statusGroups.untracked].filter(file => {
+      if (!matches(file) || seen.has(file.path)) return false
+      seen.add(file.path)
+      return true
+    })
+  }, [status, search, listMode, flatTreeNodes, statusGroups, selectedFile])
+
+  const fileNav = useMemo(() => {
+    if (!selectedFile) return null
+    const index = visibleChangedFiles.findIndex(f => f.path === selectedFile)
+    if (index < 0) return null
+    return { index, total: visibleChangedFiles.length }
+  }, [selectedFile, visibleChangedFiles])
+
+  const stepFile = useCallback((dir: 1 | -1) => {
+    const files = visibleChangedFiles
+    if (files.length < 2) return
+    const current = selectedFile ? files.findIndex(f => f.path === selectedFile) : -1
+    const nextIndex = current < 0
+      ? (dir === 1 ? 0 : files.length - 1)
+      : (current + dir + files.length) % files.length
+    void loadDiff(files[nextIndex])
+  }, [visibleChangedFiles, selectedFile, loadDiff])
+
+  const handlePrevFile = useCallback(() => stepFile(-1), [stepFile])
+  const handleNextFile = useCallback(() => stepFile(1), [stepFile])
+
+  // Назад к списку: фильтр/выбор — обычный стейт (не трогаем), скролл —
+  // восстанавливаем в layout-effect после того, как список снова display:flex.
+  const [restoreScrollTick, setRestoreScrollTick] = useState(0)
+  const handleBackToList = useCallback(() => {
+    setReviewing(false)
+    setRestoreScrollTick(t => t + 1)
+  }, [])
+
+  useEffect(() => {
+    if (reviewing || restoreScrollTick === 0) return
+    const el = treeScrollRef.current
+    if (el) el.scrollTop = listScrollRef.current
+  }, [reviewing, restoreScrollTick])
+
+  // Запоминаем скролл списка, пока он видим (иначе display:none обнулит его).
+  useEffect(() => {
+    const el = treeScrollRef.current
+    if (!el || reviewActive) return
+    const onScroll = () => {
+      if (el.clientHeight > 0) listScrollRef.current = el.scrollTop
+    }
+    el.addEventListener('scroll', onScroll, { passive: true })
+    return () => el.removeEventListener('scroll', onScroll)
+  }, [reviewActive, activeSection, listMode])
+
+  // Горячие клавиши review: Alt+↑/↓ — файл, Esc — назад к списку.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!visible || e.defaultPrevented) return
+      if (e.target instanceof Element && e.target.closest('input, textarea, [contenteditable=true]') && !e.target.closest('.monaco-editor')) return
+      if (activeSection === 'changes' && selectedFile && (!narrow || reviewActive) && e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+        e.preventDefault()
+        stepFile(e.key === 'ArrowDown' ? 1 : -1)
+        return
+      }
+      if (e.key === 'Escape' && reviewActive) {
+        e.preventDefault()
+        handleBackToList()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [visible, activeSection, selectedFile, narrow, stepFile, reviewActive, handleBackToList])
+
   const renderStatusGroup = (label: string, files: GitFileStatus[], groupCls: string) => {
     if (files.length === 0) return null
     return (
@@ -1220,6 +1652,8 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
               onUnstage={handleUnstage}
               onDiscard={handleDiscard}
               onLoadDiff={loadDiff}
+              onCopyPath={handleCopyPath}
+              onOpenInEditor={handleOpenInEditor}
             />
           ))}
         </div>
@@ -1261,7 +1695,10 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
   }
 
   return (
-    <div className="git-panel">
+    <div
+      ref={panelRootRef}
+      className={`git-panel${narrow ? ' git-panel--narrow' : ''}${reviewActive ? ' git-panel--reviewing' : ''}`}
+    >
       <div className="git-panel__files">
         <div className="git-panel__header">
           <div className="git-panel__branch" ref={branchDropdownRef}>
@@ -1403,10 +1840,10 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
               {actionMenuOpen && (
                 <div className="git-panel__action-menu">
                   <button onClick={() => { setActionMenuOpen(false); void handleStageAll() }} disabled={actionLoading === '__all__' || !status?.files.length}>
-                    <AppIcon name="plus" size="xs" /> Stage all
+                    <AppIcon name="plus" size="xs" /> Добавить всё
                   </button>
                   <button onClick={() => { setActionMenuOpen(false); void handleUnstageAll() }} disabled={actionLoading === '__all__' || !status?.files.length}>
-                    <AppIcon name="minus" size="xs" /> Unstage all
+                    <AppIcon name="minus" size="xs" /> Убрать всё из коммита
                   </button>
                   <button onClick={() => { setActionMenuOpen(false); void handlePull() }} disabled={syncLoading}>
                     <AppIcon name="arrowDown" size="xs" /> Pull
@@ -1415,14 +1852,14 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
                     <AppIcon name="arrowUp" size="xs" /> Push
                   </button>
                   <button onClick={() => { setActionMenuOpen(false); void handleStash() }} disabled={stashLoading || !status?.files.length}>
-                    <AppIcon name="archive" size="xs" /> Stash changes
+                    <AppIcon name="archive" size="xs" /> Спрятать изменения (stash)
                   </button>
                   <button onClick={() => { setActionMenuOpen(false); void handleStashPop() }} disabled={stashLoading || !stashes.length}>
-                    <AppIcon name="download" size="xs" /> Apply latest stash
+                    <AppIcon name="download" size="xs" /> Применить последний stash
                   </button>
                   <div className="git-panel__action-menu-divider" />
                   <button className="git-panel__action-menu-danger" onClick={() => { setActionMenuOpen(false); void handleDiscardAll() }} disabled={actionLoading === '__all__' || !status?.files.length}>
-                    <AppIcon name="undo" size="xs" /> Discard all
+                    <AppIcon name="undo" size="xs" /> Отменить все изменения
                   </button>
                 </div>
               )}
@@ -1430,52 +1867,75 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
           </div>
         </div>
 
-        <div className="git-panel__statusbar">
-          <span className="git-panel__statusbar-dot" />
-          <span>{status?.files.length ? `${status.files.length} changes` : 'Working tree clean'}</span>
-          {statusGroups && <span className="git-panel__statusbar-meta">{statusGroups.staged.length} staged · {statusGroups.unstaged.length} unstaged · {statusGroups.untracked.length} untracked</span>}
-        </div>
         <div className="git-panel__sections">
           {(['changes', 'history', 'stashes'] as const).map(section => (
             <button key={section} className={activeSection === section ? 'git-panel__section--active' : ''} onClick={() => setActiveSection(section)}>
-              {section === 'changes' ? 'Changes' : section === 'history' ? 'History' : 'Stashes'}
+              {section === 'changes' ? 'Изменения' : section === 'history' ? 'История' : 'Stash'}
               {section === 'changes' && status?.files.length ? <span>{status.files.length}</span> : null}
               {section === 'stashes' && stashes.length ? <span>{stashes.length}</span> : null}
             </button>
           ))}
         </div>
 
-        {/* Commit message input — VS Code style */}
-        {activeSection === 'changes' && <div className="git-panel__commit">
-          <textarea
-            className="git-panel__commit-input"
-            placeholder="Сообщение коммита… (Ctrl+Enter — коммит)"
-            value={commitMessage}
-            onChange={e => { setCommitMessage(e.target.value); setCommitError(null) }}
-            onKeyDown={e => {
-              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                e.preventDefault()
-                void handleCommit()
-              }
-            }}
-            rows={2}
-          />
-          {commitError && (
-            <div className="git-panel__commit-error">{commitError}</div>
-          )}
-          <button
-            className="git-panel__commit-btn"
-            onClick={() => void handleCommit()}
-            disabled={!commitMessage.trim() || commitLoading}
-          >
-            {commitLoading ? (
-              <AppIcon name="loader" size="xs" animation="spin" />
-            ) : (
-              <AppIcon name="check" size="xs" />
+        {activeSection === 'changes' && <details className="git-panel__commit-disclosure">
+          <summary className="git-panel__commit-summary">
+            <AppIcon name="git" size="xs" />
+            <span className="git-panel__commit-summary-title">Создать коммит</span>
+            {commitMessage.trim() && <span className="git-panel__commit-draft">Черновик</span>}
+            {stagedCount > 0 && <span className="git-panel__commit-count">В коммит: {stagedCount}</span>}
+            <AppIcon className="git-panel__commit-chevron" name="chevronDown" size="xs" />
+          </summary>
+          <div className="git-panel__commit">
+            <textarea
+              className="git-panel__commit-input"
+              aria-label="Сообщение коммита"
+              placeholder="Сообщение коммита… (Ctrl+Enter — коммит)"
+              value={commitMessage}
+              onChange={e => { setCommitMessage(e.target.value); setCommitError(null) }}
+              onKeyDown={e => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault()
+                  void handleCommit()
+                }
+              }}
+              rows={2}
+            />
+            {commitError && (
+              <div className="git-panel__commit-error">{commitError}</div>
             )}
-            <span>Commit</span>
-          </button>
-        </div>}
+            <div className="git-panel__commit-actions">
+              <button
+                className="git-panel__commit-btn"
+                onClick={() => void handleCommit()}
+                disabled={!commitMessage.trim() || commitLoading || stagedCount === 0}
+                title={stagedCount === 0
+                  ? 'Сначала добавьте файлы в коммит'
+                  : `Закоммитить ${stagedCount} файл(ов) из индекса`}
+              >
+                {commitLoading ? (
+                  <AppIcon name="loader" size="xs" animation="spin" />
+                ) : (
+                  <AppIcon name="check" size="xs" />
+                )}
+                <span>{stagedCount > 0 ? `Коммит · ${stagedCount}` : 'Коммит'}</span>
+              </button>
+              <button
+                className="git-panel__commit-add-all"
+                onClick={() => void handleStageAll()}
+                disabled={actionLoading === '__all__' || !status?.files.length}
+                title="Добавить все изменённые файлы в коммит (git add -A)"
+              >
+                <AppIcon name="plus" size="xs" />
+                <span>Добавить всё</span>
+              </button>
+            </div>
+            <div className="git-panel__commit-hint">
+              {stagedCount > 0
+                ? `В коммит: ${stagedCount} · не добавлено: ${notStagedCount}`
+                : 'Ничего не добавлено — коммит только по индексу'}
+            </div>
+          </div>
+        </details>}
 
         {activeSection === 'changes' && <div className="git-panel__files-body">
           {loading && !status ? (
@@ -1536,8 +1996,14 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
                             vItemStart={vItem.start}
                             selectedFile={selectedFile}
                             diffStats={diffStats}
+                            actionLoading={actionLoading}
                             onToggleDir={toggleDir}
                             onLoadDiff={loadDiff}
+                            onStage={handleStage}
+                            onUnstage={handleUnstage}
+                            onDiscard={handleDiscard}
+                            onCopyPath={handleCopyPath}
+                            onOpenInEditor={handleOpenInEditor}
                           />
                         ))}
                       </div>
@@ -1556,9 +2022,9 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
                       }
                       return (
                         <div className="git-panel__status-groups">
-                          {renderStatusGroup('Staged', staged, 'git-status-group__dot--staged')}
-                          {renderStatusGroup('Unstaged', unstaged, 'git-status-group__dot--unstaged')}
-                          {renderStatusGroup('Untracked', untracked, 'git-status-group__dot--untracked')}
+                          {renderStatusGroup('В коммит', staged, 'git-status-group__dot--staged')}
+                          {renderStatusGroup('Не добавлено', unstaged, 'git-status-group__dot--unstaged')}
+                          {renderStatusGroup('Новые файлы', untracked, 'git-status-group__dot--untracked')}
                         </div>
                       )
                     })()
@@ -1595,29 +2061,7 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
           </div>
         )}
 
-        {activeSection === 'changes' && log.length > 0 && (
-          <div className="git-panel__log">
-            <div className="git-panel__log-header">
-              <AppIcon name="clock" size="xs" />
-              <span>Последние коммиты</span>
-            </div>
-            <div className="git-panel__log-list">
-              {log.map(entry => (
-                <button
-                  key={entry.hash}
-                  className={`git-log-item ${selectedCommit?.hash === entry.hash ? 'git-log-item--selected' : ''}`}
-                  title={entry.message}
-                  onClick={() => loadCommit(entry)}
-                >
-                  <span className="git-log-item__hash">{entry.shortHash}</span>
-                  <span className="git-log-item__msg">{entry.message.split('\n')[0]}</span>
-                  <span className="git-log-item__author">{entry.author}</span>
-                  <span className="git-log-item__date">{entry.date}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
+        {/* Последние коммиты убраны: дублировали вкладку «История». */}
       </div>
 
       <GitDiffView
@@ -1637,6 +2081,11 @@ export default function GitPanel({ workdir, visible = false }: GitPanelProps) {
         onOpenInViewer={handleOpenInViewer}
         onOpenInEditor={handleOpenInEditor}
         onLoadCommitFileDiff={loadCommitFileDiff}
+        narrow={narrow}
+        onBack={handleBackToList}
+        fileNav={fileNav}
+        onPrevFile={handlePrevFile}
+        onNextFile={handleNextFile}
       />
     </div>
   )

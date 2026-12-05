@@ -4,6 +4,10 @@
  * полноты (truncated/complete/authoritative) и завершение по событию, а не
  * polling.
  *
+ * Отдельно проверяется удаление КАТАЛОГА: Windows присылает событие только на
+ * сам каталог, поэтому вложенные файлы снимаются поддеревом, а не по точному
+ * совпадению пути.
+ *
  * Транспиляция на лету — тот же паттерн, что в map-analytics.test.mjs.
  * Каталоги — реальные (os.tmpdir), но вне git-репозитория, поэтому работает
  * эвристический путь (.gitignore + IGNORED_DIRS), а не `git ls-files`.
@@ -313,6 +317,46 @@ test('mutation: событие по каталогу убирает файл и�
     await waitFor(() => !files().includes('x.ts'), 3000, 'каталог остался в инвентаре файлов')
     assert.ok(seen.includes('x.ts'), 'потребитель не уведомлён — узел файла остался бы в графе')
     assert.deepEqual(files(), ['y.ts'])
+  } finally {
+    unsub()
+    await idx.stopIndexing(dir)
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ─── Мутация: удаление каталога снимает всё поддерево ────────────────────────
+
+test('mutation: удаление каталога снимает вложенные файлы и уведомляет потребителя', async () => {
+  const dir = makeWorkdir({
+    'keep.ts': 'k\n',
+    'deep/a.ts': 'a\n',
+    'deep/sub/b.ts': 'b\n',
+  })
+  const { idx, controls } = makeControlledIndexer()
+  const files = () => idx.getAllFiles(dir).map(f => f.relPath).sort()
+  const seen = []
+  let unsub = () => {}
+  try {
+    controls.forward = false
+    await idx.startIndexing(dir)
+    unsub = idx.subscribeFileChanges(dir, (rel) => seen.push(...rel))
+    assert.deepEqual(files(), ['deep/a.ts', 'deep/sub/b.ts', 'keep.ts'])
+
+    // Каталог удалён целиком: Windows отдаёт событие только на сам каталог,
+    // событий на вложенные файлы может не быть вовсе. Точное совпадение пути
+    // не находило ни одной записи, и поддерево оставалось в снимке навсегда.
+    fs.rmSync(dir + path.sep + 'deep', { recursive: true, force: true })
+    controls.handlers[0]('rename', 'deep')
+
+    await waitFor(() => files().length === 1, 4000, 'вложенные файлы остались в инвентаре')
+    assert.deepEqual(files(), ['keep.ts'])
+    assert.ok(seen.includes('deep/a.ts'), 'потребитель не уведомлён о deep/a.ts')
+    assert.ok(seen.includes('deep/sub/b.ts'), 'потребитель не уведомлён о deep/sub/b.ts')
+
+    // Удаление каталога — повод сверить список: часть событий при склейке
+    // теряется, а снимок не должен оставаться «авторитетным» с дырой.
+    await waitFor(() => idx.isInventoryAuthoritative(dir) === true, 4000, 'сверка не восстановила авторитетный снимок')
+    assert.deepEqual(files(), ['keep.ts'])
   } finally {
     unsub()
     await idx.stopIndexing(dir)

@@ -515,7 +515,51 @@ test('parseGitignore/isIgnored — Unity-проект: Library/Temp ушли, As
   }
 })
 
-// ─── Doc-контекст из sidecar в тексте документа ──────────────────────────────
+test('parseGitignore/isIgnored — /plugins/ привязан к корню и НЕ режет src/core/plugins', () => {
+  const api = loadFileIndexer()
+  const tmp = fs.mkdtempSync(path.join(nodeRequire('os').tmpdir(), 'syntee-anchor-'))
+  fs.writeFileSync(path.join(tmp, '.gitignore'), [
+    '/plugins/',
+    '/secret.txt',
+    '/generated/',
+    '*.log',
+    '',
+  ].join('\n'))
+  try {
+    const gi = api.parseGitignore(tmp)
+    assert.ok(gi.rootDirs.has('plugins'), 'корневой паттерн директории — в rootDirs')
+    assert.ok(!gi.dirs.has('plugins'), 'в dirs его быть не должно: dirs матчится по ЛЮБОМУ сегменту пути')
+    assert.ok(gi.rootFiles.has('secret.txt'), 'root-файл — точное совпадение relPath')
+
+    const ign = (rel) => api.isIgnored(rel, rel.split('/').pop(), gi)
+    assert.equal(ign('plugins/x/index.js'), true, 'корневая папка plugins игнорируется')
+    assert.equal(ign('src/core/plugins/pluginHost.ts'), false, 'src/core/plugins — часть проекта, не игнор')
+    assert.equal(ign('src/core/plugins/pluginManager.ts'), false)
+    assert.equal(ign('secret.txt'), true)
+    assert.equal(ign('src/secret.txt'), false, 'root-файл не матчится в глубине')
+    assert.equal(ign('generated/bundle.js'), true)
+    assert.equal(ign('src/generated/bundle.js'), false, 'root-директория не матчится в глубине')
+    assert.equal(ign('debug.log'), true, 'обычный *.log по-прежнему глобальный')
+    assert.equal(ign('src/debug.log'), true)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+// ─── Семантика: точное имя не должно выключать векторный канал ───────────────
+
+test('isIdentifierQuery — вектор выключает только запрос, который целиком имя символа', () => {
+  const api = loadMapSemantic()
+  assert.equal(api.isIdentifierQuery('GoalRuntime'), true)
+  assert.equal(api.isIdentifierQuery('  applyRollingWindowAsync  '), true)
+  assert.equal(api.isIdentifierQuery('GoalRuntime.evaluate'), true)
+  // Описательный запрос с одним ASCII-словом (agent/history) — НЕ имя символа:
+  // раньше такое слово отключало E5 и поиск по смыслу становился словарным.
+  assert.equal(api.isIdentifierQuery('где рантайм решает, что цель выполнена и текущий прогон надо остановить agent'), false)
+  assert.equal(api.isIdentifierQuery('chat history compaction'), false)
+  assert.equal(api.isIdentifierQuery('where does the agent decide a goal is complete'), false)
+  assert.equal(api.isIdentifierQuery(''), false)
+})
 
 test('buildSymbolDocText — docstring/декораторы попадают в документ и меняют hash', () => {
   const api = loadMapSemantic()
@@ -726,3 +770,129 @@ test('getSemanticStatus — незапрошенный проект честно
   const empty = loadMapSemantic({ store: { countDocs: () => ({ total: 0, indexed: 0 }) } })
   assert.equal(empty.getSemanticStatus('p1').state, 'off')
 })
+
+test('worker: занятый чат не останавливает прогрев на минуту', () => {
+  const src = fs.readFileSync(path.join(root, 'src/core/projectMap/mapSemantic.ts'), 'utf8')
+  // Раньше здесь было ожидание до 60 с: прогрев вставал целиком на каждый
+  // проект, пока в чате шёл ответ (а он большую часть времени ждёт API).
+  assert.doesNotMatch(src, /FOREGROUND_WAIT_CAP_MS/)
+  assert.match(src, /const FOREGROUND_PAUSE_MS = \d/)
+  assert.match(src, /const BATCH_BUSY = \d+/, 'во время чата пачка меньше')
+  assert.match(src, /pauseForForeground\(\)/, 'пауза перед пачкой, а не полный стоп')
+  // embed и запись в SQLite меряются отдельно: лечатся они по-разному.
+  assert.match(src, /embed %dms, save %dms/)
+})
+
+// ─── Тул: разделение реализации/документации, L0 (точки входа), L1 (подсистема) ─
+
+test('тул project_map: semantic делит реализацию и документацию, overview даёт точки входа, subsystem — карточку', async () => {
+  const db = new Database(':memory:')
+  transpile('src/core/db/migrations/codeMap.ts', {}).runCodeMapSchema(db)
+  const store = transpile('src/core/projectMap/mapStore.ts', { '../db/handle': { getDB: () => db } })
+  const mapSemantic = transpile('src/core/projectMap/mapSemantic.ts', {
+    './mapStore': store,
+    '../sidecar/sidecarClient': { resolveSemanticModelPaths: () => null, sidecarSemanticEmbed: async () => null },
+    '../memory/semanticIndex': { ensureModelFiles: async () => false },
+    '../context/embeddings': {
+      embeddingToBuffer: (emb) => Buffer.from(emb.buffer, emb.byteOffset, emb.byteLength),
+    },
+    '../logger': { log: () => {} },
+  })
+  mapSemantic.semanticWorker.stop()
+  const analytics = transpile('src/core/projectMap/mapAnalytics.ts', { './mapStore': store })
+  const tool = transpile('src/core/tools/projectMap.ts', {
+    '../projectMap/mapStore': store,
+    '../projectMap/mapSemantic': mapSemantic,
+    '../projectMap/mapAnalytics': analytics,
+    '../logger': { log: () => {} },
+  })
+
+  const meta = (p, lang = 'typescript') => ({
+    projectId: 'p1', path: p, language: lang, hash: 'x', mtime: 1, size: 10,
+    parser: lang === 'markdown' ? 'markdown-headings' : 'ts', truncated: false, indexedAt: 1,
+  })
+  const node = (filePath, name, kind, opts = {}) => ({
+    // id файла-узла === путь (store.fileNodeId), иначе file-рёбра не находятся.
+    id: opts.id ?? (kind === 'file' ? filePath : opts.parentName ? `${filePath}#${opts.parentName}.${name}` : `${filePath}#${name}`),
+    projectId: 'p1', filePath, name, kind,
+    parentName: opts.parentName ?? null,
+    lineStart: opts.line ?? 1, lineEnd: (opts.line ?? 1) + 8,
+    signature: opts.signature ?? '', exported: opts.exported ?? false, doc: opts.doc ?? null,
+  })
+  const edge = (from, to, type, filePath, line = 1) => ({
+    id: `${from}|${type}|${to}|${line}`, projectId: 'p1', fromNode: from, toNode: to,
+    type, precision: 'resolved', filePath, line,
+  })
+
+  // Реализация: рантайм цели + агент, который его вызывает.
+  const goalFile = node('src/core/agent/goalRuntime.ts', 'goalRuntime.ts', 'file')
+  const goalClass = node('src/core/agent/goalRuntime.ts', 'GoalRuntime', 'class', {
+    signature: 'export class GoalRuntime', exported: true, line: 25,
+    doc: 'Рантайм цели: решение о завершении прогона принимает оценщик',
+  })
+  const goalEval = node('src/core/agent/goalRuntime.ts', 'evaluate', 'method', {
+    parentName: 'GoalRuntime', line: 97, doc: 'goal completion verdict',
+  })
+  const agentFile = node('src/core/agent/Agent.ts', 'Agent.ts', 'file')
+  const agentRun = node('src/core/agent/Agent.ts', 'run', 'method', { parentName: 'Agent', line: 520 })
+  const callerFile = node('src/main/ipc/chatSendEngine.ts', 'chatSendEngine.ts', 'file')
+
+  // Документация: секция про /goal — полезный ориентир, но не место правки.
+  const docFile = node('docs/GOAL_CONTEXT.md', 'GOAL_CONTEXT.md', 'file')
+  const docSection = node('docs/GOAL_CONTEXT.md', 'Ключевое: работу судит не тот, кто её делает', 'section', {
+    line: 25, doc: 'goal completion вердикт: met / not_met / impossible, цель выполнена',
+  })
+
+  store.replaceFile('p1', meta('src/core/agent/goalRuntime.ts'), [goalFile, goalClass, goalEval], [
+    edge('src/core/agent/goalRuntime.ts', 'src/core/agent/goalRuntime.ts#GoalRuntime', 'contains', 'src/core/agent/goalRuntime.ts'),
+  ])
+  store.replaceFile('p1', meta('src/core/agent/Agent.ts'), [agentFile, agentRun], [
+    edge('src/core/agent/Agent.ts', 'src/core/agent/goalRuntime.ts', 'imports', 'src/core/agent/Agent.ts'),
+    edge('src/core/agent/Agent.ts#Agent.run', 'src/core/agent/goalRuntime.ts#GoalRuntime.evaluate', 'calls', 'src/core/agent/Agent.ts', 1368),
+  ])
+  store.replaceFile('p1', meta('src/main/ipc/chatSendEngine.ts'), [callerFile], [
+    edge('src/main/ipc/chatSendEngine.ts', 'src/core/agent/Agent.ts', 'imports', 'src/main/ipc/chatSendEngine.ts'),
+  ])
+  store.replaceFile('p1', meta('docs/GOAL_CONTEXT.md', 'markdown'), [docFile, docSection], [])
+  for (const [path, nodes] of [
+    ['src/core/agent/goalRuntime.ts', [goalFile, goalClass, goalEval]],
+    ['src/core/agent/Agent.ts', [agentFile, agentRun]],
+    ['src/main/ipc/chatSendEngine.ts', [callerFile]],
+    ['docs/GOAL_CONTEXT.md', [docFile, docSection]],
+  ]) mapSemantic.syncFileDocs('p1', path, nodes)
+  store.setStatus('p1', { state: 'ready' })
+  store.refreshCounts('p1')
+
+  // 1. semantic: реализация идёт отдельной группой, документация — своей.
+  const sem = await tool.projectMapQuery({ action: 'semantic', query: 'goal completion' }, 'p1')
+  assert.equal(sem.success, true)
+  const implIdx = sem.output.indexOf('Implementation')
+  const docIdx = sem.output.indexOf('Documentation')
+  assert.ok(implIdx >= 0, `есть группа реализации:\n${sem.output}`)
+  assert.ok(docIdx > implIdx, 'документация идёт после реализации')
+  assert.match(sem.output.slice(implIdx, docIdx), /GoalRuntime|evaluate/, 'реализация — в своей группе')
+  assert.match(sem.output.slice(docIdx), /GOAL_CONTEXT/, 'markdown-секция — в группе документации')
+  // Причина lexical-режима названа честно, а не «модель греется».
+  assert.match(sem.output, /no document vectors yet|semantic model is not ready/, sem.output)
+
+  // 2. overview (L0): файл без импортёров, который импортирует других — точка входа.
+  const ov = await tool.projectMapQuery({ action: 'overview' }, 'p1')
+  assert.match(ov.output, /Entry points/, ov.output)
+  assert.match(ov.output, /src\/main\/ipc\/chatSendEngine\.ts/, 'у chatSendEngine нет импортёров — это вход')
+  assert.doesNotMatch(ov.output, /Entry points[^]*src\/core\/agent\/Agent\.ts — imports/, 'Agent.ts импортируется — не вход')
+
+  // 3. subsystem (L1): кто внутри, с чего читать, с кем связан.
+  const sub = await tool.projectMapQuery({ action: 'subsystem', query: 'src/core/agent' }, 'p1')
+  assert.match(sub.output, /Subsystem src\/core\/agent — 2 file\(s\)/, sub.output)
+  assert.match(sub.output, /Entry files/)
+  assert.match(sub.output, /src\/core\/agent\/Agent\.ts/, 'Agent.ts никто внутри не импортирует — вход подсистемы')
+  assert.match(sub.output, /Key symbols/)
+  assert.match(sub.output, /evaluate/, 'ключевой символ — тот, куда приходят вызовы')
+  assert.match(sub.output, /Imported by: src\/main/, 'связь с внешней частью проекта')
+
+  // Несуществующий префикс — подсказка, а не пустой ответ.
+  const miss = await tool.projectMapQuery({ action: 'subsystem', query: 'src/nope' }, 'p1')
+  assert.equal(miss.success, true)
+  assert.match(miss.output, /No indexed files under/)
+})
+

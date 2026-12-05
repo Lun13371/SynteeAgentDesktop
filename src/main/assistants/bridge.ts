@@ -1,4 +1,5 @@
-import { Watcher, type WatcherTrigger, type Capability, prefilterCapabilities, scoreCapabilitiesSemantic, hashContext } from '../../core/agent/watcher'
+import { Watcher, type WatcherTrigger, hashContext } from '../../core/agent/watcher'
+import { getEmbedder, cosineSimilarity, type Embedding } from '../../core/context/embeddings'
 import { DEFAULT_ASSISTANTS_SETTINGS, type AssistantsSettings, type AssistantsWeights, type HintCandidate, type AssistantLogEntry, type AgentStatsMap, ASSISTANTS_LOG_MAX_ENTRIES, ASSISTANTS_LOG_RETENTION_MS } from '../../shared/assistants'
 import { log } from '../../core/logger'
 import { judgeDrift, distillSession, judgeCapability } from './llmClient'
@@ -12,6 +13,73 @@ import { localModels, type SetupProgress } from '../localModels/LocalModelManage
 import { detectModelSize, type ModelSize } from './modelManager'
 import type { Worker } from 'worker_threads'
 
+/** Возможность, доступная в ране: тул / MCP / plugin / скилл.
+ *  Раньше жила в watcher.ts; после переезда Watcher на якорный отбор хинтов
+ *  каталог возможностей остаётся заботой моста мини-агентов. */
+export interface Capability {
+  id: string
+  kind: 'tool' | 'mcp' | 'plugin' | 'skill'
+  name: string
+  desc: string
+}
+
+function extractKeywords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .split(/\s+/)
+    .filter(w => w.length > 3)
+    .slice(0, 12)
+}
+
+/** Дешёвый детерминированный prefilter: overlap ключевых слов контекста и описания. */
+export function prefilterCapabilities(caps: Capability[], query: string, limit = 10): Capability[] {
+  const kw = extractKeywords(query)
+  if (kw.length === 0) return []
+  const scored = caps.map(c => {
+    const hay = `${c.name} ${c.desc}`.toLowerCase()
+    const hits = kw.filter(k => hay.includes(k)).length
+    return { c, hits }
+  })
+  scored.sort((a, b) => b.hits - a.hits)
+  return scored.filter(s => s.hits > 0).slice(0, limit).map(s => s.c)
+}
+
+const capEmbeddingCache = new Map<string, Embedding>()
+const MAX_CAP_EMBEDDINGS = 4096
+
+/** Семантический скоринг каталога (fallback, когда keyword-overlap пуст). */
+export async function scoreCapabilitiesSemantic(caps: Capability[], query: string, signal?: AbortSignal): Promise<Array<{ cap: Capability; score: number }>> {
+  if (caps.length === 0) return []
+  try {
+    signal?.throwIfAborted()
+    const embedder = await getEmbedder()
+    const qv = await embedder.embed(query)
+    const scored: Array<{ cap: Capability; score: number }> = []
+    for (const cap of caps) {
+      signal?.throwIfAborted()
+      const key = `${embedder.mode}|${embedder.dim}|${cap.id}|${cap.name}|${cap.desc}`
+      let cv = capEmbeddingCache.get(key)
+      if (cv) capEmbeddingCache.delete(key)
+      if (!cv) {
+        cv = await embedder.embed(`${cap.name} ${cap.desc}`)
+        signal?.throwIfAborted()
+      }
+      capEmbeddingCache.set(key, cv)
+      if (capEmbeddingCache.size > MAX_CAP_EMBEDDINGS) {
+        const oldest = capEmbeddingCache.keys().next().value
+        if (oldest) capEmbeddingCache.delete(oldest)
+      }
+      scored.push({ cap, score: cosineSimilarity(qv, cv) })
+    }
+    scored.sort((a, b) => b.score - a.score)
+    return scored
+  } catch (err) {
+    log('[Watcher] semantic capability scoring failed: %s', (err as Error).message)
+    return []
+  }
+}
+
 interface ActiveAssistant {
   watcher: Watcher
   chatId: string
@@ -20,6 +88,8 @@ interface ActiveAssistant {
   capabilities: Capability[]
   projectWorkdir?: string
   projectId?: string
+  incognito?: boolean
+  memoryAllowed?: boolean
   lastHash: string
   lastErrorHash: string
   controller: AbortController
@@ -291,27 +361,34 @@ async function serverReadyOrWake(signal?: AbortSignal): Promise<boolean> {
   return false
 }
 
-export function attachAssistants(chatId: string, worker: Worker, opts: { projectWorkdir?: string; projectId?: string } = {}): void {
+function scopedSettings(memoryAllowed?: boolean): AssistantsSettings {
+  return memoryAllowed === false
+    ? { ...globalSettings, sources: { ...globalSettings.sources, memory: false } }
+    : globalSettings
+}
+
+export function attachAssistants(chatId: string, worker: Worker, opts: { projectWorkdir?: string; projectId?: string; incognito?: boolean; memoryAllowed?: boolean } = {}): void {
   if (!globalSettings.enabled) {
     log('[Assistants] attach skipped (disabled) chat=%s', chatId)
     return
   }
   const dbPath = dbPathResolver?.() ?? ''
-  const watcher = new Watcher(globalSettings, dbPath, opts)
-  // W1 feedback: веса источников (корректируются в onRunDone) влияют на
-  // отбор memory-хинтов — «расстроенный» источник замолкает.
-  watcher.setSourceWeightProvider((src) => sourceWeights.get(src) ?? 1)
+  const settings = scopedSettings(opts.memoryAllowed)
+  const watcher = new Watcher(settings, dbPath, { ...opts, chatId })
+  // W1 feedback: веса источников (корректируются в onRunDone) теперь
+  // применяются к каталогу возможностей в самом мосте, а не внутри Watcher.
   active.get(chatId)?.controller.abort()
   const a: ActiveAssistant = {
-    watcher, chatId, worker, settings: globalSettings, capabilities: [], projectWorkdir: opts.projectWorkdir,
-    projectId: opts.projectId, lastHash: '', lastErrorHash: '', controller: new AbortController(),
+    watcher, chatId, worker, settings, capabilities: [], projectWorkdir: opts.projectWorkdir,
+    projectId: opts.projectId, incognito: opts.incognito, memoryAllowed: opts.memoryAllowed,
+    lastHash: '', lastErrorHash: '', controller: new AbortController(),
     round: 0, taskRevision: 0, lastNavigatorRound: -1, lastUsefulRound: -100,
   }
   active.set(chatId, a)
   // Archivist больше не привязан к воркеру (см. agent_archivist): его фоновая
   // задача продолжается после exit и пишет факты в доверенный контекст.
   worker.once('exit', () => { if (active.get(chatId) === a) detachAssistants(chatId, true) })
-  worker.postMessage({ type: 'assistants_settings', settings: globalSettings })
+  worker.postMessage({ type: 'assistants_settings', settings })
   log('[Assistants] attached to chat %s (watcher=%s janitor=%s)', chatId, globalSettings.watcherEnabled, globalSettings.janitorEnabled)
 }
 
@@ -327,6 +404,17 @@ export function detachAssistants(chatId: string, preserveHintHistory = false): v
   injectedHints.delete(chatId)
   // Фоновые задачи Archivist намеренно НЕ отменяются: они переживают воркер.
   // Отмена — только onChatDeleted / выключение роли / выключение памяти.
+}
+
+/** Инкогнито/выключенная память: вотчер перестаёт подставлять постоянную память,
+ *  не дожидаясь переподключения. Явный recall_memory агента не затрагивается. */
+export function setActiveAssistantMemoryAllowed(chatId: string, allowed: boolean): void {
+  const a = active.get(chatId)
+  if (!a || a.memoryAllowed === allowed) return
+  a.memoryAllowed = allowed
+  a.settings = scopedSettings(allowed)
+  a.watcher.updateSettings(a.settings, allowed)
+  a.worker?.postMessage({ type: 'assistants_settings', settings: a.settings })
 }
 
 export async function onAgentEvent(chatId: string, trigger: WatcherTrigger): Promise<void> {
@@ -729,10 +817,12 @@ function appendLog(entry: AssistantLogEntry): void {
   }
 }
 
-export function getAssistantLog(since?: number): AssistantLogEntry[] {
+export function getAssistantLog(since?: number, limit?: number): AssistantLogEntry[] {
   const cutoff = Date.now() - ASSISTANTS_LOG_RETENTION_MS
   const filtered = assistantLog.filter(e => e.ts >= cutoff && (!since || e.ts >= since))
-  return filtered
+  if (typeof limit !== 'number' || !Number.isFinite(limit)) return filtered
+  const count = Math.max(0, Math.min(ASSISTANTS_LOG_MAX_ENTRIES, Math.trunc(limit)))
+  return count > 0 ? filtered.slice(-count) : []
 }
 
 export function pruneAssistantLog(): void {

@@ -7,12 +7,19 @@ import Stepper from '../../ui/Stepper/Stepper'
 import AppIcon, { type IconName } from '../../ui/AppIcon/AppIcon'
 import { SectionTitle, Group, Field } from '../SettingsPrimitives'
 import { useToast } from '../../ui/Toast/Toast'
-import type { AssistantsSettings, AssistantLogEntry, AgentStatsMap } from '../../../../../shared/assistants'
-import { DEFAULT_ASSISTANTS_SETTINGS } from '../../../../../shared/assistants'
+import type { AssistantsSettings, AssistantLogEntry, AgentStatsMap, AssistantHardwareAssessment, AssistantRuntimeStatus } from '../../../../../shared/assistants'
+import { DEFAULT_ASSISTANTS_SETTINGS, ASSISTANT_MODEL_OPTIONS } from '../../../../../shared/assistants'
 import './AssistantsSettingsTab.css'
 
-type Status = { serverState: string; modelSize: string; ctxSize?: number; ctxSetting?: string; device?: string; activeDevice?: string | null; modelDownloaded: boolean; binaryReady: boolean; idleUnloaded?: boolean; active?: number; queueLength?: number }
+type Status = AssistantRuntimeStatus
 type SetupPhase = { phase: string; percent: number; error?: string }
+
+const TIER_LABELS: Record<AssistantHardwareAssessment['tier'], string> = {
+  unsupported: 'Неподдерживаемая система (нужны Windows или Linux x64)',
+  limited: 'Ограниченные ресурсы',
+  balanced: 'Сбалансированный ПК',
+  performance: 'Мощный ПК',
+}
 
 const PHASE_LABELS: Record<string, string> = {
   binary: 'Скачиваю движок llama.cpp…',
@@ -88,17 +95,19 @@ const AGENTS: AgentDef[] = [
 export default function AssistantsSettingsTab() {
   const addToast = useToast(s => s.add)
   const [s, setS] = useState<AssistantsSettings>(DEFAULT_ASSISTANTS_SETTINGS)
-  const [status, setStatus] = useState<Status>({ serverState: 'stopped', modelSize: '1.2B', modelDownloaded: false, binaryReady: false })
+  const [status, setStatus] = useState<Status>({ serverState: 'idle', modelSize: '1.2B', ctxSize: 0, ctxSetting: 'auto', device: 'auto', activeDevice: null, modelDownloaded: false, binaryReady: false, restarts: 0, active: 0, queueLength: 0, idleUnloaded: false })
   const [setup, setSetup] = useState<SetupPhase | null>(null)
   const [log, setLog] = useState<AssistantLogEntry[]>([])
   const [stats, setStats] = useState<AgentStatsMap>({})
   const [info, setInfo] = useState<AgentDef | null>(null)
+  const [hardware, setHardware] = useState<AssistantHardwareAssessment | null>(null)
 
   const refresh = useCallback(() => {
     window.syntee.assistants.getSettings().then(setS).catch(() => {})
     window.syntee.assistants.getStatus().then(setStatus).catch(() => {})
     window.syntee.assistants.getLog().then(setLog).catch(() => {})
     window.syntee.assistants.getStats().then(setStats).catch(() => {})
+    window.syntee.assistants.getHardware().then(setHardware).catch(() => {})
   }, [])
 
   useEffect(() => {
@@ -173,17 +182,31 @@ export default function AssistantsSettingsTab() {
         </div>
       )}
 
+      {hardware && (
+        <div className={`assistants-ready${hardware.runtimeSupported ? '' : ' assistants-ready--off'}`}>
+          <span className={`assistants-dot ${hardware.runtimeSupported ? 'assistants-dot--ready' : 'assistants-dot--stopped'}`} />
+          <span>
+            {TIER_LABELS[hardware.tier]} · {hardware.totalMemoryGiB} ГиБ ОЗУ
+            {hardware.availableMemoryGiB !== null ? ` (свободно ${hardware.availableMemoryGiB})` : ''} · {hardware.logicalCpus} потоков
+            {hardware.recommendation
+              ? ` · рекомендуем ${ASSISTANT_MODEL_OPTIONS.find(o => o.value === hardware.recommendation!.modelSize)?.label ?? hardware.recommendation.modelSize}, контекст ${Math.round(hardware.recommendation.ctxSize / 1024)}K`
+              : ' · локальная модель недоступна: нужно минимум 3 ГиБ ОЗУ'}
+          </span>
+        </div>
+      )}
+
       <Group id="assistants-basic" icon="settings" title="Запуск"
         right={<Toggle value={s.enabled} onChange={v => upd({ enabled: v })} />}>
-        <Field label="Модель" description="Авто — LFM2.5 для большинства ПК. Gemma — лучше следует инструкциям. Qwen — самый лёгкий">
+        <Field label="Модель" description="Авто — подбирается по мощности ПК. 350M экономит память, но может пропускать подсказки; Coder-модели лучше в коде и инструментах">
           <Select
             value={s.modelSize}
             onChange={v => upd({ modelSize: v as AssistantsSettings['modelSize'] })}
             options={[
-              { value: 'auto', label: 'Авто (LFM2.5)' },
-              { value: '1.2B', label: 'LFM2.5-1.2B · 731 МБ · лучший' },
-              { value: '1B', label: 'Gemma 3 1B · 810 МБ · IFEval 80%' },
-              { value: '0.8B', label: 'Qwen3.5-0.8B · 580 МБ · ultra-light' },
+              { value: 'auto', label: 'Авто (по мощности ПК)' },
+              ...ASSISTANT_MODEL_OPTIONS.map(option => ({
+                value: option.value,
+                label: `${option.label} · ${option.download}${hardware?.recommendation?.modelSize === option.value ? ' · рекомендовано' : ''}`,
+              })),
             ]}
             disabled={!s.enabled}
           />

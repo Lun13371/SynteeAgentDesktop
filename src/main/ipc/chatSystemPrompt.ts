@@ -11,9 +11,11 @@ import { buildCuratedSummary, getMemoryStatsForProject } from '../../core/memory
 import { getGlobalMemoryEnabled, getMemorySettings } from '../../core/memory/globalMemorySettings'
 import { buildProjectGraph } from '../../core/memory/graphBuilder'
 import { getGraphStats } from '../../core/memory/graphStore'
+import { compactWorkingMemoryForPrompt } from '../../core/context/structuredMemory'
 import { buildSystemPrompt } from '../../core/prompts/buildSystemPrompt'
 import type { ProtectedVarPromptInfo } from '../../core/prompts/buildSystemPrompt'
 import { getStatus as getProjectMapStatus } from '../../core/projectMap/mapStore'
+import { compactStoredProjectScan } from '../../core/projectMap/projectScan'
 import { readProjectContextFiles } from '../../core/prompts/projectInstructions'
 import { resolveActive } from '../services/protectedVarsStore'
 import { getSkillManager } from '../../core/skills/skillManager'
@@ -21,11 +23,14 @@ import { getMcpManager } from '../../core/mcp/McpManager'
 import { getPluginManager } from '../../core/plugins/pluginManager'
 import { perfPhase, perfPhaseAsync } from '../../core/performanceDiagnostics'
 import { log } from '../../core/logger'
+import { formatSkillSearch } from '../../core/skills/skillSearch'
 import { DEFAULT_AGENT_SETTINGS } from '../../shared/types'
 import type { AgentSettings } from '../../shared/types'
 
 export async function getSystemPrompt(store: Store, chatId?: string, isIncognito?: boolean, oneShotSkill?: { name: string; instructions: string }, inspection?: Pick<ContextInspection, 'sources' | 'files'>, imageModeOverride?: boolean): Promise<string> {
     const contextPrefs = getContextPreferences(chatId)
+    const memorySettings = getMemorySettings()
+    const includeMemory = !isIncognito && contextPrefs.sources.memory && memorySettings.enabled
     const userName = store.get('userName') as string || ''
     let memoryContext = ''
     let workingMemory = ''
@@ -86,7 +91,7 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
       if (chatId) {
         const wctx = withRetrySync('getChatWorkdirContext', () => getChatWorkdirContext(chatId), { workdir: undefined as string | undefined, projectContext: undefined as string | undefined })
         workdir = wctx.workdir
-        projectContext = wctx.projectContext
+        projectContext = compactStoredProjectScan(wctx.projectContext, workdir)
         if (workdir) {
           const normalizedWorkdir = path.resolve(workdir)
           const found = getAllProjects().find(p => path.resolve(p.workdir) === normalizedWorkdir)
@@ -99,13 +104,13 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
     }
     // Curated memory summary: top global user_facts + top project_decisions.
     // Replaces the full getAllMemoriesForContext dump — ~400 token budget.
-    memoryContext = getMemorySettings().enabled
-      ? withRetrySync('buildCuratedSummary', () => buildCuratedSummary(promptProjectId), '')
+    memoryContext = includeMemory
+      ? withRetrySync('buildCuratedSummary', () => buildCuratedSummary(memorySettings.project ? promptProjectId : undefined), '')
       : ''
-    workingMemory = getMemorySettings().enabled
+    workingMemory = includeMemory && memorySettings.chat
       ? withRetrySync('workingMemory', () => chatId ? getWorkingMemory(chatId) : '', '')
       : ''
-    summary = getMemorySettings().enabled
+    summary = includeMemory && memorySettings.chat
       ? withRetrySync('chatSummary', () => chatId ? getChatSummary(chatId) : '', '')
       : ''
 
@@ -152,22 +157,25 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
       }, [])
     }
 
+    const promptWorkingMemory = compactWorkingMemoryForPrompt(workingMemory)
     const mergedWorkingMemory = summary
-      ? `${workingMemory ? workingMemory + '\n\n' : ''}## Earlier conversation summary\n${summary}`
-      : workingMemory
+      ? `${promptWorkingMemory ? promptWorkingMemory + '\n\n' : ''}## Earlier conversation summary\n${summary}`
+      : promptWorkingMemory
 
     // Global system prompt from Settings → AI → Parameters (or /sys command)
     const customSystemPrompt = (store.get('modelParams') as { systemPrompt?: string } | undefined)?.systemPrompt
 
     // Memory counters for the system prompt — the agent sees how much memory it has.
     const memoryStats: { globalCount: number; projectCount: number; globalByKind: Record<string, number>; projectByKind: Record<string, number> } | undefined =
-      getMemorySettings().enabled
-        ? withRetrySync('memoryStats', () => getMemoryStatsForProject(promptProjectId), undefined)
+      includeMemory
+        ? withRetrySync('memoryStats', () => getMemoryStatsForProject(memorySettings.project ? promptProjectId : undefined), undefined)
         : undefined
 
     // Knowledge graph stats — the agent sees the project structure.
     let graphStats: ReturnType<typeof getGraphStats> | undefined
-    graphStats = withRetrySync('graphStats', () => promptProjectId ? getGraphStats(promptProjectId) : undefined, undefined)
+    graphStats = includeMemory && memorySettings.project
+      ? withRetrySync('graphStats', () => promptProjectId ? getGraphStats(promptProjectId) : undefined, undefined)
+      : undefined
 
     // Auto-build graph if empty (first project open)
     if (graphStats && graphStats.nodeCount === 0 && promptProjectId) {
@@ -203,7 +211,7 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
     // Context providers плагинов: живой контекст в system prompt.
     // Инкогнито — пропуск (приватность). Таймауты внутри collectContext.
     let pluginContext: Array<{ name: string; content: string }> = []
-    if (!isIncognito) {
+    if (!isIncognito && chatId) {
       try {
         pluginContext = await getPluginManager().collectContext(chatId)
       } catch { /* плагины не должны ломать промпт */ }
@@ -246,7 +254,7 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
       inspection.sources = [
         { key: 'instructions', label: 'Дополнительные инструкции', enabled: sources.instructions, detail: 'Custom system prompt, инструкции проекта и статические секции плагинов. Базовые правила и режимы остаются.', characters: (customSystemPrompt?.length ?? 0) + projectInstructions.reduce((n, f) => n + f.content.length, 0) + pluginSections.reduce((n, f) => n + f.content.length, 0) },
         { key: 'projectFiles', label: 'Контекст проекта и файлы', enabled: sources.projectFiles, detail: 'Скан проекта, файлы инструкций и живой контекст плагинов. Workdir и доступ к файлам остаются.', characters: (projectContext?.length ?? 0) + projectInstructions.reduce((n, f) => n + f.content.length, 0) + pluginContext.reduce((n, f) => n + f.content.length, 0) },
-        { key: 'memory', label: 'Память в system prompt', enabled: sources.memory && getMemorySettings().enabled, detail: 'Curated memory, working memory, summary и граф. Явные вызовы recall_memory не блокируются.', characters: memoryContext.length + mergedWorkingMemory.length },
+        { key: 'memory', label: 'Память в system prompt', enabled: includeMemory, detail: 'Curated memory, working memory, summary и граф. Явные вызовы recall_memory не блокируются.', characters: memoryContext.length + mergedWorkingMemory.length },
         { key: 'history', label: 'История сообщений', enabled: sources.history, detail: 'После последнего сжатия. Закреплённые сообщения включаются даже при выключенной истории.', characters: 0 },
         { key: 'tools', label: 'История инструментов', enabled: sources.tools, detail: 'Прошлые tool calls и результаты. Доступность инструментов текущего запуска не меняется.', characters: 0 },
       ]
@@ -255,7 +263,7 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
 
     // Хук prompt:before-build — последняя точка вмешательства плагинов
     // в system prompt (modify → новый текст).
-    if (!isIncognito && !inspection && contextPrefs.sources.instructions) {
+    if (!isIncognito && !inspection && chatId && contextPrefs.sources.instructions) {
       try {
         systemPrompt = await perfPhaseAsync('chat.system_prompt.plugin_hook', () => getPluginManager().runPromptHook(chatId, systemPrompt))
       } catch { /* ignore */ }
@@ -286,7 +294,13 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
  * Строит текстовый отчёт об установленных расширениях для агента
  * (тул list_extensions). Включает MCP-серверы (статус, тулы) и skills.
  */
-export async function buildExtensionsReport(chatId: string): Promise<string> {
+export async function buildExtensionsReport(chatId: string, options?: { scope?: string; query?: string; offset?: number }): Promise<string> {
+    if (options?.scope === 'skills') {
+      const { workdir } = getChatWorkdirContext(chatId)
+      const projectId = workdir ? getAllProjects().find(p => path.resolve(p.workdir) === path.resolve(workdir))?.id : undefined
+      const skills = getSkillManager().getAllWithState({ projectWorkdir: workdir, projectId })
+      return formatSkillSearch(skills, options.query, options.offset)
+    }
     const lines: string[] = []
 
     // MCP-серверы

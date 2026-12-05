@@ -106,6 +106,14 @@ export interface CodeMapGraph {
   edges: CodeMapEdge[]
 }
 
+export interface CodeMapNeighbors {
+  node: CodeMapNode | null
+  callers: CodeMapNode[]
+  callees: CodeMapNode[]
+  callerCount: number
+  calleeCount: number
+}
+
 /** Прогресс-событие для баннера/настроек (паттерн assistants.onSetupProgress). */
 export interface CodeMapProgress {
   projectId: string
@@ -117,12 +125,27 @@ export interface CodeMapProgress {
   percent: number
   indexedFiles: number
   totalFiles: number
+  /**
+   * Сколько файлов ПРОСМОТРЕНО в текущем проходе (включая неизменённые,
+   * исключённые и сбойные). Это прогресс прохода, а не содержимое графа:
+   * `indexedFiles` в статусе проекта — файлы, реально записанные в граф, и он
+   * обновляется только в конце прохода (refreshCounts). Без этого поля UI
+   * показывал в колонке «Файлы» замороженное число с прошлой сборки, пока
+   * полоска активности отсчитывала реальный прогресс.
+   */
+  processedFiles?: number
   message?: string
   error?: string
   /** Имя проекта — для компактной полоски активности. */
   projectName?: string
   /** Сколько проектов ещё ждут фоновой индексации (очередь менеджера). */
   pendingProjects?: number
+  /**
+   * Замеры текущего прохода. Разбор, резолв (запись в SQLite) и уступки чату
+   * считаются отдельно: «индексация идёт медленно» без этих цифр не отличить
+   * от «проход стоит, уступая фореграунду».
+   */
+  stats?: { parseMs: number; resolveMs: number; waitMs: number }
   /** Точечное обновление после правки файла (не полная сборка). */
   incremental?: boolean
   /** Сколько файлов затронуто инкрементальным обновлением. */
@@ -188,6 +211,12 @@ export interface CodeMapSemanticResult {
   totalDocs: number
   indexedDocs: number
   hits: CodeMapSemanticHit[]
+  /**
+   * Почему ответ пришёл из lexical-канала, когда векторы есть. Без этого поля
+   * любой откат выглядел как «модель ещё не готова» — даже намеренный пропуск
+   * вектора для запроса, который целиком является именем символа.
+   */
+  lexicalReason?: 'exact-name' | 'no-vectors' | 'model-not-ready' | 'embed-deadline' | 'embed-failed'
 }
 
 /** Настройка скорости фоновой индексации. */

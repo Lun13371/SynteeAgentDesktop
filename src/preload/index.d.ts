@@ -577,9 +577,6 @@ declare const synteeAPI: {
              *  Несовместимые режимы (Ask/Plan/image) main отклоняет броском —
              *  renderer показывает причину в блоке оркестрации. */
             orchestration?: import("../shared/orchestration").OrchestrationSelection;
-          /** §resume — «Продолжить» с карточки прерванного рана: план и
-           *  список сделанного. Ран стартует сразу с исполнения. */
-          orchestrationResume?: import("../shared/orchestration").OrchestrationResume;
         }) => Promise<any>;
         delete: (chatId: string) => Promise<any>;
         rename: (chatId: string, title: string) => Promise<any>;
@@ -590,6 +587,10 @@ declare const synteeAPI: {
         deleteMessage: (messageId: string) => Promise<boolean>;
         reloadClient: () => Promise<any>;
         stop: (chatId?: string) => Promise<any>;
+        cancelTool: (chatId: string, callId: string) => Promise<{
+            cancelled: boolean;
+            reason?: string;
+        }>;
         getLiveState: (chatId: string) => Promise<any>;
         archive: (chatId: string, archived: boolean) => Promise<any>;
         pinChat: (chatId: string, pinned: boolean) => Promise<any>;
@@ -609,14 +610,7 @@ declare const synteeAPI: {
         getLastTurnChanges: (chatId: string) => Promise<import("../shared/types").LastTurnChanges | null>;
         getTurnChanges: (chatId: string, userMessageId?: string) => Promise<import("../shared/types").LastTurnChanges | null>;
         getSessionTurnChanges: (chatId: string) => Promise<Record<string, import("../shared/types").LastTurnChanges>>;
-        getCheckpointFileDiffs: (chatId: string, userMessageId: string) => Promise<Array<{
-            filePath: string;
-            original: string;
-            modified: string;
-            added: number;
-            deleted: number;
-            created: boolean;
-        }>>;
+        getCheckpointFileDiffs: (chatId: string, userMessageId: string) => Promise<import("../shared/types").CheckpointFileDiff[]>;
         undoLastTurnFiles: (chatId: string) => Promise<{
             restored?: number;
             failed?: string[];
@@ -870,6 +864,7 @@ declare const synteeAPI: {
             root: string;
             relPath?: string;
             maxEntries?: number;
+            showAll?: boolean;
         }) => Promise<any>;
         readFile: (params: {
             root: string;
@@ -881,8 +876,23 @@ declare const synteeAPI: {
             query: string;
             maxResults?: number;
             scopeId?: string;
+            showAll?: boolean;
         }) => Promise<any>;
         cancelSearch: (scopeId: string) => void;
+        watchDirectories: (params: {
+            root: string;
+            relPaths: string[];
+            scopeId: string;
+        }) => Promise<{
+            success: boolean;
+            watching: string[];
+            error?: string;
+        }>;
+        unwatchDirectories: (scopeId: string) => void;
+        onDirectoriesChanged: (cb: (payload: {
+            scopeId: string;
+            relPaths: string[];
+        }) => void) => () => Electron.IpcRenderer;
         writeFile: (params: {
             root: string;
             relPath: string;
@@ -1347,17 +1357,10 @@ declare const synteeAPI: {
     assistants: {
         getSettings: () => Promise<import("../shared/assistants").AssistantsSettings>;
         updateSettings: (patch: Partial<import("../shared/assistants").AssistantsSettings>) => Promise<import("../shared/assistants").AssistantsSettings>;
-        getLog: (since?: number) => Promise<import("../shared/assistants").AssistantLogEntry[]>;
+        getLog: (since?: number, limit?: number) => Promise<import("../shared/assistants").AssistantLogEntry[]>;
         getStats: () => Promise<import("../shared/assistants").AgentStatsMap>;
-        getStatus: () => Promise<{
-            serverState: string;
-            modelSize: string;
-            modelDownloaded: boolean;
-            binaryReady: boolean;
-            active: number;
-            queueLength: number;
-            idleUnloaded: boolean;
-        }>;
+        getHardware: () => Promise<import("../shared/assistants").AssistantHardwareAssessment>;
+        getStatus: () => Promise<import("../shared/assistants").AssistantRuntimeStatus>;
         setup: () => Promise<{
             ok: boolean;
             error?: string;
@@ -1383,11 +1386,7 @@ declare const synteeAPI: {
             active: string | null;
         }>;
         findNodes: (projectId: string, query: string, limit?: number) => Promise<import("../shared/projectMap").CodeMapNode[]>;
-        getNeighbors: (projectId: string, nodeId: string) => Promise<{
-            node: import("../shared/projectMap").CodeMapNode | null;
-            callers: import("../shared/projectMap").CodeMapEdge[];
-            callees: import("../shared/projectMap").CodeMapEdge[];
-        }>;
+        getNeighbors: (projectId: string, nodeId: string) => Promise<import("../shared/projectMap").CodeMapNeighbors>;
         getFileDeps: (projectId: string, filePath: string) => Promise<{
             imports: import("../shared/projectMap").CodeMapEdge[];
             importedBy: import("../shared/projectMap").CodeMapEdge[];

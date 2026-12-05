@@ -126,15 +126,23 @@ const IMPORT_NODE_TYPES: &[&str] = &[
 
 /// Cap on visited AST nodes. Large generated/minified files would otherwise
 /// spend seconds walking a tree nobody reads.
-const MAX_NODES: usize = 20_000;
-/// Cap on extracted definitions — matches the lexical extractor.
-const MAX_DEFINITIONS: usize = 300;
+///
+/// Was 20_000 — that stopped the walk in the middle of ordinary big source
+/// files: `src/core/agent/Agent.ts` (2715 lines) yielded 78 of ~200 symbols and
+/// the file was flagged truncated, so callers/affected looked complete while
+/// half the methods were missing. Minified bundles are already rejected by
+/// `isMinifiedOrHuge` before parsing, so this cap is a second line of defence,
+/// not the primary one — it only needs to stop pathological trees.
+const MAX_NODES: usize = 400_000;
+/// Cap on extracted definitions. 300 was reached only by very large files, but
+/// the same files that tripped MAX_NODES also carry more than 300 symbols.
+const MAX_DEFINITIONS: usize = 2_000;
 /// Cap on collected references.
-const MAX_REFERENCES: usize = 200;
+const MAX_REFERENCES: usize = 1_000;
 /// Cap on positioned call sites (project-map call edges).
-const MAX_CALL_SITES: usize = 500;
+const MAX_CALL_SITES: usize = 4_000;
 /// Cap on structured imports.
-const MAX_IMPORT_DETAILS: usize = 100;
+const MAX_IMPORT_DETAILS: usize = 400;
 /// Minimum identifier length for a call-site reference.
 const MIN_REFERENCE_LEN: usize = 4;
 

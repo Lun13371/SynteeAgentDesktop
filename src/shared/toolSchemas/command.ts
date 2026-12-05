@@ -5,14 +5,14 @@ export const COMMAND_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'run_command',
-      description: 'Run a command in the terminal. Windows: PowerShell by default (ls/cat/rm/Get-Process/$env:PATH etc.), cmd — via shell:"cmd". Linux/Mac: bash. Specify cwd for projects, timeout for long operations.',
+      description: 'Run a command in the terminal. Windows: PowerShell by default (ls/cat/rm/Get-Process/$env:PATH etc.), cmd — via shell:"cmd". Linux/Mac: bash. Specify cwd for projects; the default timeout is 900s, so long builds and installs are fine.',
       parameters: {
         type: 'object',
         properties: {
           command: { type: 'string', description: 'The command' },
           cwd: { type: 'string', description: 'Working directory' },
           shell: { type: 'string', enum: ['powershell', 'cmd'], description: 'Shell (Windows only, default powershell)' },
-          timeout: { type: 'number', description: 'Timeout in seconds (default 60)' },
+          timeout: { type: 'number', description: 'Timeout in seconds (default 900). Pass a smaller value only for commands you know finish quickly.' },
         },
         required: ['command'],
       },

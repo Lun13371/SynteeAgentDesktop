@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo, memo } from 'react'
+import { useState, useEffect, useRef, useCallback, useMemo, memo, type ReactNode } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -46,14 +46,30 @@ interface AgentRecord {
 
 interface AgentPanelProps {
   focusAgentId?: string | null
+  /** Монотонный счётчик «намерения фокуса». Позволяет повторно
+   *  сфокусировать того же агента (повторный клик по карточке саб-агента):
+   *  focusAgentId не меняется, а focusRequestId растёт. */
+  focusRequestId?: number
   currentChatId?: string | null
   /** Видим ли таб агентов — если false, приостанавливаем подписку IPC */
   isVisible?: boolean
 }
 
 const STATUS_LABEL: Record<string, string> = {
-  pending: 'Ожидает', running: 'Работает', done: 'Готово',
+  pending: 'Запускается', running: 'Работает', done: 'Готово',
   error: 'Ошибка', cancelled: 'Отменён',
+}
+
+// ── Группы: активные (включая запуск) / завершены ───────────────────────
+type GroupKey = 'working' | 'completed'
+
+const GROUPS: Array<{ key: GroupKey; label: string; statuses: AgentRecord['status'][] }> = [
+  { key: 'working', label: 'Активные', statuses: ['pending', 'running'] },
+  { key: 'completed', label: 'Завершены', statuses: ['done', 'error', 'cancelled'] },
+]
+
+function groupKeyOf(status: AgentRecord['status']): GroupKey {
+  return status === 'pending' || status === 'running' ? 'working' : 'completed'
 }
 
 const REMARK_PLUGINS = [remarkGfm, remarkMath] as const
@@ -86,27 +102,43 @@ function pluralSteps(n: number): string {
   return `${n} шагов`
 }
 
-export default function AgentPanel({ focusAgentId, currentChatId, isVisible = true }: AgentPanelProps) {
+export default function AgentPanel({
+  focusAgentId,
+  focusRequestId,
+  currentChatId,
+  isVisible = true,
+}: AgentPanelProps) {
   const [agents, setAgents] = useState<AgentRecord[]>([])
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<GroupKey>>(new Set())
   const scrollRef = useRef<HTMLDivElement>(null)
+  const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map())
 
-  // Загружаем список и подписываемся на обновления с debounce
-  // Приостанавливаем подписку когда таб скрыт (isVisible=false)
+  const registerCard = useCallback((id: string, el: HTMLDivElement | null) => {
+    if (el) cardRefs.current.set(id, el)
+    else cardRefs.current.delete(id)
+  }, [])
+
+  // ── Подписка на обновления агентов ───────────────────────────────────
+  // Приостанавливаем когда таб скрыт (isVisible=false) или чат не выбран.
+  // Важно: асинхронный list() может резолвиться ПОСЛЕ того как эффект уже
+  // размонтирован (isVisible→false / смена чата) или после того как пришли
+  // live-обновления — поэтому результат применяем только если эффект жив
+  // и за это время не было свежих событий (иначе мержим, не затирая их).
   useEffect(() => {
-    if (!isVisible) return // Не подписываемся когда таб не виден
+    if (!isVisible || !currentChatId) return
 
-    window.syntee.agent.list().then(setAgents)
-
-    // Буфер для batch обновлений — не на каждый IPC вызываем setAgents
-    const pendingUpdates = new Map<string, AgentRecord>()
+    let disposed = false
+    let gotUpdates = false
+    const pending = new Map<string, AgentRecord>()
     let timer: ReturnType<typeof setTimeout> | null = null
 
     const flush = () => {
       timer = null
-      if (pendingUpdates.size === 0) return
-      const updates = new Map(pendingUpdates)
-      pendingUpdates.clear()
+      if (disposed || pending.size === 0) return
+      gotUpdates = true
+      const updates = new Map(pending)
+      pending.clear()
       setAgents(prev => {
         const next = [...prev]
         for (const [id, u] of updates) {
@@ -119,89 +151,114 @@ export default function AgentPanel({ focusAgentId, currentChatId, isVisible = tr
     }
 
     const off = window.syntee.on('agent:update', (updated: unknown) => {
-      const u = updated as AgentRecord
-      pendingUpdates.set(u.id, u)
-      if (!timer) timer = setTimeout(flush, 200)
+      const u = updated as AgentRecord | undefined
+      if (!u || typeof u.id !== 'string') return
+      // Держим в состоянии только агентов активного чата — панель их и
+      // показывает, остальные лишь занимали бы память и ре-рендеры.
+      if (u.chatId !== currentChatId) return
+      pending.set(u.id, u)
+      if (!timer) timer = setTimeout(flush, 150)
     })
-    return () => { off(); if (timer) clearTimeout(timer) }
-  }, [isVisible])
 
-  // focusAgentId → раскрываем карточку (без снятия фильтра по чату)
-  useEffect(() => {
-    if (focusAgentId) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setExpanded(prev => {
-        if (prev.has(focusAgentId)) return prev
-        return new Set(prev).add(focusAgentId)
+    window.syntee.agent.list().then((list: unknown) => {
+      if (disposed) return
+      const forChat = (Array.isArray(list) ? (list as AgentRecord[]) : [])
+        .filter(a => a && a.chatId === currentChatId)
+      if (!gotUpdates) {
+        setAgents(forChat)
+        return
+      }
+      // Пока резолвился list() уже пришли live-события — они свежее.
+      setAgents(prev => {
+        const seen = new Set(prev.map(a => a.id))
+        const merged = [...prev]
+        for (const a of forChat) if (!seen.has(a.id)) merged.push(a)
+        return merged
       })
+    }).catch(() => { /* список недоступен — оставляем текущее состояние */ })
+
+    return () => {
+      disposed = true
+      off()
+      if (timer) clearTimeout(timer)
     }
-  }, [focusAgentId])
+  }, [isVisible, currentChatId])
+
+  // ── Фокус на конкретном агенте (клик по карточке в чате) ─────────────
+  // Только явный фокус: раскрываем карточку + её группу и скроллим
+  // ВНУТРИ панели. Никакого авто-раскрытия и авто-скролла по live-событиям.
+  const lastFocusKeyRef = useRef<string>('')
+  const focusedAgent = agents.find(a => a.id === focusAgentId && a.chatId === currentChatId)
+  const gk = focusedAgent ? groupKeyOf(focusedAgent.status) : null
+  useEffect(() => {
+    if (!isVisible || !focusAgentId || !gk) return
+    const key = `${focusAgentId}:${focusRequestId ?? 0}`
+    if (lastFocusKeyRef.current === key) return
+    lastFocusKeyRef.current = key
+
+    setExpanded(prev => (prev.has(focusAgentId) ? prev : new Set(prev).add(focusAgentId)))
+    setCollapsedGroups(prev => {
+      if (!prev.has(gk)) return prev
+      const next = new Set(prev)
+      next.delete(gk)
+      return next
+    })
+
+    // Двойной rAF: сначала React коммитит раскрытую группу/карточку,
+    // затем меряем позицию — иначе карточки ещё нет в DOM.
+    let raf2 = 0
+    const raf = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        const el = cardRefs.current.get(focusAgentId)
+        const container = scrollRef.current
+        if (!el || !container) return
+        const cRect = container.getBoundingClientRect()
+        const eRect = el.getBoundingClientRect()
+        if (eRect.top < cRect.top || eRect.bottom > cRect.bottom) {
+          container.scrollTo({
+            top: container.scrollTop + (eRect.top - cRect.top) - 8,
+            behavior: 'smooth',
+          })
+        }
+      })
+    })
+    return () => {
+      cancelAnimationFrame(raf)
+      if (raf2) cancelAnimationFrame(raf2)
+    }
+  }, [focusAgentId, focusRequestId, gk, isVisible])
 
   // ВСЕГДА фильтруем по currentChatId — показываем только агентов активного чата
   const filteredAgents = useMemo(
-    () => currentChatId ? agents.filter(a => a.chatId === currentChatId) : [],
+    () => (currentChatId ? agents.filter(a => a.chatId === currentChatId) : []),
     [agents, currentChatId]
   )
 
-  // Сортировка: активные сверху, потом по времени
-  const sorted = useMemo(() => {
-    return [...filteredAgents].sort((a, b) => {
-      const rank = (s: string) => s === 'running' ? 0 : s === 'pending' ? 1 : 2
-      if (rank(a.status) !== rank(b.status)) return rank(a.status) - rank(b.status)
-      return b.createdAt - a.createdAt
-    })
-  }, [filteredAgents])
-
-  // Дерево: корневые и дочерние
-  const roots = useMemo(
-    () => sorted.filter(a => a.parentId === null || !agents.find(p => p.id === a.parentId)),
-    [sorted, agents]
-  )
-  const childrenOf = useCallback(
-    (parentId: string) => sorted.filter(a => a.parentId === parentId),
-    [sorted]
-  )
-
-  // Авто-раскрытие running/pending агентов
-  useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setExpanded(prev => {
-      let changed = false
-      const next = new Set(prev)
-      for (const a of sorted) {
-        if ((a.status === 'running' || a.status === 'pending') && !next.has(a.id)) {
-          next.add(a.id)
-          changed = true
+  // ── Группировка + дерево внутри группы ───────────────────────────────
+  // Дочерний агент вкладывается под родителя, только если они в одной
+  // группе. Если статусы разъехались (родитель завершён, ребёнок ещё
+  // работает) — ребёнок показывается корнем своей группы с пометкой
+  // «суб-агент» и тултипом родительской задачи. Никто не скрывается.
+  const grouped = useMemo(() => {
+    return GROUPS.map(g => {
+      const items = filteredAgents
+        .filter(a => g.statuses.includes(a.status))
+        .sort((a, b) => (g.key === 'completed' ? b.createdAt - a.createdAt : a.createdAt - b.createdAt))
+      const ids = new Set(items.map(a => a.id))
+      const childrenMap = new Map<string, AgentRecord[]>()
+      const roots: AgentRecord[] = []
+      for (const a of items) {
+        if (a.parentId && ids.has(a.parentId)) {
+          const arr = childrenMap.get(a.parentId)
+          if (arr) arr.push(a)
+          else childrenMap.set(a.parentId, [a])
+        } else {
+          roots.push(a)
         }
       }
-      return changed ? next : prev
+      return { key: g.key, label: g.label, items, roots, childrenMap }
     })
-  }, [sorted])
-
-  // Sticky-автоскролл: скроллим вниз ТОЛЬКО если пользователь уже был внизу.
-  // Иначе стриминг токенов/thinking/steps будет дёргать скролл и мешать
-  // просмотру вышестоящих карточек. Проверяем «у дна» по scroll-позиции
-  // с допуском 40px (учитывает появление новых элементов без точной
-  // синхронизации с rAF).
-  const stickToBottomRef = useRef(true)
-
-  const handleScroll = useCallback(() => {
-    const el = scrollRef.current
-    if (!el) return
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight
-    stickToBottomRef.current = distance < 40
-  }, [])
-
-  const scrollToBottom = useCallback(() => {
-    requestAnimationFrame(() => {
-      if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight
-    })
-  }, [])
-
-  const hasRunning = sorted.some(a => a.status === 'running' || a.status === 'pending')
-  useEffect(() => {
-    if (hasRunning && stickToBottomRef.current) scrollToBottom()
-  }, [sorted, hasRunning, scrollToBottom])
+  }, [filteredAgents])
 
   const toggleExpand = useCallback((id: string) => {
     setExpanded(prev => {
@@ -212,9 +269,24 @@ export default function AgentPanel({ focusAgentId, currentChatId, isVisible = tr
     })
   }, [])
 
+  const toggleGroup = useCallback((key: GroupKey) => {
+    setCollapsedGroups(prev => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }, [])
+
   const handleCancel = useCallback(async (id: string) => {
     await window.syntee.agent.cancel(id)
   }, [])
+
+  const parentTaskOf = useCallback(
+    (a: AgentRecord): string | undefined =>
+      a.parentId ? agents.find(p => p.id === a.parentId)?.task : undefined,
+    [agents]
+  )
 
   // Empty: чат не выбран
   if (!currentChatId) {
@@ -242,50 +314,91 @@ export default function AgentPanel({ focusAgentId, currentChatId, isVisible = tr
     )
   }
 
+  const renderNode = (
+    childrenMap: Map<string, AgentRecord[]>,
+    agent: AgentRecord,
+    parentTask?: string,
+  ): ReactNode => {
+    const kids = childrenMap.get(agent.id) ?? []
+    return (
+      <div key={agent.id} className="agent-panel__node">
+        <div
+          className="agent-panel__node-card"
+          ref={(el) => { registerCard(agent.id, el) }}
+        >
+          <AgentStreamCard
+            agent={agent}
+            expanded={expanded.has(agent.id)}
+            onToggle={() => toggleExpand(agent.id)}
+            onCancel={handleCancel}
+            parentTask={parentTask}
+          />
+        </div>
+        {kids.map(k => renderNode(childrenMap, k, undefined))}
+      </div>
+    )
+  }
+
   return (
     <div className="agent-panel agent-panel--tab-content">
-      <div className="agent-panel__stream" ref={scrollRef} onScroll={handleScroll}>
-        {roots.map(agent => (
-          <div key={agent.id}>
-            <AgentStreamCard
-              agent={agent}
-              expanded={expanded.has(agent.id)}
-              onToggle={() => toggleExpand(agent.id)}
-              onCancel={handleCancel}
-            />
-            {childrenOf(agent.id).map(child => (
-              <div key={child.id} className="agent-panel__child">
-                <div className="agent-panel__child-line" />
-                <AgentStreamCard
-                  agent={child}
-                  expanded={expanded.has(child.id)}
-                  onToggle={() => toggleExpand(child.id)}
-                  onCancel={handleCancel}
+      <div className="agent-panel__stream" ref={scrollRef}>
+        {grouped.map(g => {
+          if (g.items.length === 0) return null
+          const isCollapsed = collapsedGroups.has(g.key)
+          return (
+            <section key={g.key} className={`agent-group agent-group--${g.key}`}>
+              <button
+                type="button"
+                className="agent-group__header"
+                onClick={() => toggleGroup(g.key)}
+                title={isCollapsed ? 'Развернуть' : 'Свернуть'}
+              >
+                <AppIcon
+                  name="chevronDown"
+                  size="xs"
+                  tone="muted"
+                  className={`agent-group__chevron${isCollapsed ? ' agent-group__chevron--closed' : ''}`}
                 />
-              </div>
-            ))}
-          </div>
-        ))}
+                <span className={`agent-group__dot agent-group__dot--${g.key}`} />
+                <span className="agent-group__label">{g.label}</span>
+                <span className="agent-group__count">{g.items.length}</span>
+              </button>
+              {!isCollapsed && (
+                <div className="agent-group__items">
+                  {g.roots.map(a => renderNode(g.childrenMap, a, parentTaskOf(a)))}
+                </div>
+              )}
+            </section>
+          )
+        })}
       </div>
     </div>
   )
 }
 
 // ── Карточка агента в потоке ────────────────────────────────────────────
-const AgentStreamCard = memo(function AgentStreamCard({ agent, expanded, onToggle, onCancel }: {
+const AgentStreamCard = memo(function AgentStreamCard({ agent, expanded, onToggle, onCancel, parentTask }: {
   agent: AgentRecord
   expanded: boolean
   onToggle: () => void
   onCancel: (id: string) => void
+  parentTask?: string
 }) {
   const isLive = agent.status === 'running' || agent.status === 'pending'
-  const currentTool = (agent.steps ?? []).filter(s => s.type === 'tool_call').slice(-1)[0]?.toolName
+  const steps = agent.steps ?? []
+  const toolSteps = steps.filter(s => s.type === 'tool_call' || s.type === 'tool_result')
+  const lastTool = steps.filter(s => s.type === 'tool_call').slice(-1)[0]
+  const currentTool = lastTool?.toolName
+  const toolMeta = currentTool ? getToolMeta(currentTool) : null
   const roleMeta = agent.role ? getSubagentRole(agent.role) : null
   const hasThinking = !!(agent.thinking && agent.thinking.trim())
-  const toolSteps = (agent.steps ?? []).filter(s => s.type === 'tool_call' || s.type === 'tool_result')
 
   // Показывать live-статус ("Думаю...", "Rate limit...") в хедере когда агент работает
   const statusText = isLive ? agent.statusText : null
+  // Короткая сводка для завершённых — читается без раскрытия карточки.
+  const preview = !isLive
+    ? (agent.error || agent.summary || '').trim()
+    : ''
 
   return (
     <div className={`agent-stream-card agent-stream-card--${agent.status}${isLive ? ' agent-stream-card--live' : ''}`}>
@@ -296,32 +409,60 @@ const AgentStreamCard = memo(function AgentStreamCard({ agent, expanded, onToggl
           <div className="agent-stream-card__status-icon">
             <AgentOrb role={agent.role} status={agent.status} size={18} />
           </div>
-          <span className="agent-stream-card__task" title={agent.task}>{agent.task}</span>
-          {statusText ? (
-            <span className="agent-stream-card__status-text">{statusText}</span>
-          ) : currentTool && isLive ? (
-            <span className="agent-stream-card__current-tool" title={currentTool}>
-              <AppIcon name={getToolMeta(currentTool).icon as IconName} size="xs" style={{ color: getToolMeta(currentTool).color }} />
-              {currentTool}
+
+          <div className="agent-stream-card__head-main">
+            <span className="agent-stream-card__task" title={agent.task}>{agent.task}</span>
+            <div className="agent-stream-card__sub">
+              {statusText ? (
+                <span className="agent-stream-card__status-text">{statusText}</span>
+              ) : currentTool && isLive ? (
+                <span className="agent-stream-card__current-tool" title={currentTool}>
+                  <AppIcon name={(toolMeta?.icon ?? 'wrench') as IconName} size="xs" style={{ color: toolMeta?.color }} />
+                  {currentTool}
+                </span>
+              ) : null}
+              {toolSteps.length > 0 && (
+                <span className="agent-stream-card__steps-count">{pluralSteps(toolSteps.length)}</span>
+              )}
+              <span className="agent-stream-card__elapsed">{elapsed(agent)}</span>
+              {parentTask && (
+                <span className="agent-stream-card__parent" title={`Родитель: ${parentTask}`}>
+                  <AppIcon name="git-branch" size="xs" tone="muted" />
+                  суб-агент
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="agent-stream-card__tail">
+            {roleMeta && (
+              <span className="agent-stream-card__role-badge" style={{ color: roleMeta.color }}>
+                {roleMeta.nameEn}
+              </span>
+            )}
+            <span className={`agent-stream-card__badge agent-stream-card__badge--${agent.status}`}>
+              {STATUS_LABEL[agent.status]}
             </span>
-          ) : null}
-          {roleMeta && (
-            <span className="agent-stream-card__role-badge" style={{ color: roleMeta.color }}>
-              {roleMeta.nameEn}
-            </span>
-          )}
-          <span className={`agent-stream-card__badge agent-stream-card__badge--${agent.status}`}>
-            {STATUS_LABEL[agent.status]}
-          </span>
-          <AppIcon
-            name="chevronDown"
-            size="xs"
-            tone="muted"
-            className={expanded ? 'agent-stream-card__chevron' : 'agent-stream-card__chevron agent-stream-card__chevron--closed'}
-          />
+            <AppIcon
+              name="chevronDown"
+              size="xs"
+              tone="muted"
+              className={expanded ? 'agent-stream-card__chevron' : 'agent-stream-card__chevron agent-stream-card__chevron--closed'}
+            />
+          </div>
         </div>
 
-        {/* Раскрытое тело */}
+        {/* Превью итога/ошибки — одна строка, без раскрытия */}
+        {preview && !expanded && (
+          <div
+            className={`agent-stream-card__preview${agent.error ? ' agent-stream-card__preview--error' : ''}`}
+            title={preview}
+          >
+            {preview}
+          </div>
+        )}
+
+        {/* Раскрытое тело — только по явному клику */}
         <AnimatePresence initial={false}>
           {expanded && (
             <motion.div
@@ -429,7 +570,11 @@ const AgentStreamCard = memo(function AgentStreamCard({ agent, expanded, onToggl
   // Кастомный comparator: перерендериваем только если реально что-то изменилось
   return prev.agent.id === next.agent.id
     && prev.agent.status === next.agent.status
-    && prev.agent.steps.length === next.agent.steps.length
+    && prev.agent.task === next.agent.task
+    && prev.agent.parentId === next.agent.parentId
+    && prev.agent.createdAt === next.agent.createdAt
+    && prev.agent.finishedAt === next.agent.finishedAt
+    && (prev.agent.steps?.length ?? 0) === (next.agent.steps?.length ?? 0)
     && prev.agent.result === next.agent.result
     && prev.agent.thinking === next.agent.thinking
     && prev.agent.statusText === next.agent.statusText
@@ -437,6 +582,7 @@ const AgentStreamCard = memo(function AgentStreamCard({ agent, expanded, onToggl
     && prev.agent.error === next.agent.error
     && prev.agent.thinkingMs === next.agent.thinkingMs
     && prev.expanded === next.expanded
+    && prev.parentTask === next.parentTask
 })
 
 // ── Thinking-блок — рассуждения агента (раскрываемый) ────────────────────

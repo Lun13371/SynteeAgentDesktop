@@ -30,7 +30,7 @@ export function sanitizeToolInstructions(prompt: string, settings: ToolSettings)
     const tokens = new Set(text.split(/[^a-zA-Z0-9_]+/))
     return disabled.some(name => tokens.has(name))
   }
-  const guidanceSections = /^(Tools|Code mode|Long-term memory|Memory \(long-term\)|Working memory|Sub-agents|Large and ambiguous tasks|Browser control|Image generation)/
+  const guidanceSections = /^(Tools|Code mode|Project map|Long-term memory|Memory \(long-term\)|Working memory|Sub-agents|Large and ambiguous tasks|Browser control|Image generation)/
   const sections = prompt.split(/(?=^## )/m)
   const cleaned = sections.map(section => {
     const heading = section.match(/^## (.+)/)?.[1] ?? ''
@@ -175,13 +175,13 @@ ${modeBlock}
 For multi-step tasks, outline the plan, start with cheap discovery, make targeted changes and verify the result.
 
 ## Long-term memory (save_memory / recall_memory)
-Recall relevant prior decisions, facts or conventions for new or unfamiliar work. Skip trivial or already-covered questions. Save durable facts, decisions, lessons or requested memories without duplicating entries. At the end of a substantive task save the conversation outcome. Use update_working_memory for temporary progress.
+Call recall_memory only if a prior fact, decision, or constraint is needed to answer the current request and the conversation does not already supply it. Answer standalone questions, model identity, and simple chat directly. Save durable facts, decisions, lessons or requested memories without duplicating entries. At the end of a substantive task save the conversation outcome. Use update_working_memory for temporary progress.
 
 ## Todo plans (update_todo)
 Update the visible plan as work progresses. Continue the latest unfinished [CURRENT TASK PLAN] when relevant. Replace it when the task changes.
 
 ## Sub-agents (spawn_agent)
-Delegate genuinely independent or context-heavy work using the least privileged role. Give each sub-agent a concrete task, files, constraints and expected result. Run independent calls together (up to ${maxParallelSubAgents ?? 5}) and synthesize and verify their returned results. Avoid polling. For gaps assign a focused follow-up.
+Delegate genuinely independent or context-heavy work using the least privileged role. Give each sub-agent a concrete task, files, constraints and expected result. Run independent calls together (global limit: ${maxParallelSubAgents ?? 5}) and synthesize and verify their returned results. If all slots are taken, new calls fail immediately rather than queueing. Avoid polling. For gaps assign a focused follow-up.
 
 ## Loop guard
 Avoid identical calls and A/B loops. If blocked, change the search, range or tool or ask the user. Correct malformed JSON once before retrying. Stop destructive actions after repeated failures.

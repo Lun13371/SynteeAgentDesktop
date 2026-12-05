@@ -2603,7 +2603,7 @@ const AgentSection = memo(function AgentSection({ settings, onSet }: { settings:
       </Group>
 
       <Group id="agent-limits" icon="shield" title="Лимиты и защита от циклов">
-        <Field id="maxParallelSubAgents" label="Параллельных суб-агентов" description="Сколько дочерних агентов можно держать активными одновременно">
+        <Field id="maxParallelSubAgents" label="Параллельных суб-агентов" description="Общий лимит активных суб-агентов на все чаты. При достижении лимита новые вызовы не ставятся в очередь">
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <Stepper
               value={agentSettings.maxParallelSubAgents}

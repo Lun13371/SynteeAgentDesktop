@@ -421,6 +421,15 @@ function sameName(a: string, b: string): boolean {
 }
 
 /**
+ * Запрос целиком является именем символа (тогда векторный канал не нужен).
+ * Экспортирован для тестов: правило «любое ASCII-слово = точное имя» ломало
+ * поиск по смыслу на запросах вроде «… текущий прогон надо остановить agent».
+ */
+export function isIdentifierQuery(query: string): boolean {
+  return /^[A-Za-z_$][\w$.:#-]*$/.test(query.trim())
+}
+
+/**
  * Гибридный семантический поиск по карте. mode='e5' — векторы готовы; 'lexical'
  * — модель недоступна/векторы не догрели/запрос попал в точное имя; 'none' —
  * ни один канал не дал ответа.
@@ -450,21 +459,26 @@ export async function searchSemantic(projectId: string, query: string, limit = 1
   const nameIds: string[] = []
   const seenNames = new Set<string>()
   let strongExactName = false
+  let lexicalReason: CodeMapSemanticResult['lexicalReason']
   const qLower = query.trim().toLowerCase()
+  // Векторный канал выключает ТОЛЬКО запрос, который целиком является именем
+  // символа. Раньше хватало любого ASCII-слова из запроса: «где рантайм решает,
+  // что цель выполнена … agent» терял E5 из-за слова `agent`, совпавшего с
+  // именем переменной, и поиск по смыслу молча превращался в поиск по словам.
+  const queryIsIdentifier = isIdentifierQuery(query)
   // Слова-идентификаторы первыми: точное имя сильнее полного-запроса LIKE.
   for (const w of queryIdentifierWords(query)) {
     const lower = w.toLowerCase()
     for (const n of store.findNodes(projectId, w, 5)) {
       const nameLower = n.name.toLowerCase()
       if (!nameLower.startsWith(lower)) continue
-      if (sameName(nameLower, lower)) strongExactName = true
       if (seenNames.has(n.id)) continue
       seenNames.add(n.id)
       nameIds.push(n.id)
     }
   }
   for (const n of store.findNodes(projectId, query, 10)) {
-    if (sameName(n.name.toLowerCase(), qLower)) strongExactName = true
+    if (queryIsIdentifier && sameName(n.name.toLowerCase(), qLower)) strongExactName = true
     if (!seenNames.has(n.id)) { seenNames.add(n.id); nameIds.push(n.id) }
   }
   const lexicalMs = Date.now() - lexicalStarted
@@ -473,11 +487,16 @@ export async function searchSemantic(projectId: string, query: string, limit = 1
   let vectorIds: string[] = []
   let embedMs = -1
   if (strongExactName) {
-    log('[mapSemantic] query "%s" — exact name match, vector channel skipped', query)
-  } else if (indexed > 0) {
+    lexicalReason = 'exact-name'
+    log('[mapSemantic] query "%s" — whole query is a symbol name, vector channel skipped', query)
+  } else if (indexed === 0) {
+    lexicalReason = 'no-vectors'
+  } else {
     const paths = resolveSemanticModelPaths()
     const m = paths ? getMatrix(projectId) : null
-    if (paths && m && m.ids.length > 0) {
+    if (!paths || !m || m.ids.length === 0) {
+      lexicalReason = 'model-not-ready'
+    } else {
       const embedStarted = Date.now()
       try {
         const qvec = await Promise.race([
@@ -493,10 +512,12 @@ export async function searchSemantic(projectId: string, query: string, limit = 1
             vectorIds.length, m.ids.length, Date.now() - matrixStarted)
         }
         if (embedMs >= QUERY_EMBED_DEADLINE_MS) {
+          lexicalReason = 'embed-deadline'
           log('[mapSemantic] query embed deadline hit (%dms) — sidecar busy, lexical fallback', embedMs)
         }
       } catch (e) {
         embedMs = Date.now() - embedStarted
+        lexicalReason = 'embed-failed'
         // sidecar занят/недоступен — тихо деградируем в lexical, агент видит режим.
         log('[mapSemantic] query embed failed (%dms), falling back to lexical: %s',
           embedMs, e instanceof Error ? e.message : String(e))
@@ -509,7 +530,7 @@ export async function searchSemantic(projectId: string, query: string, limit = 1
   else if (docWordIds.length > 0 || nameIds.length > 0) mode = 'lexical'
   if (mode === 'none') {
     log(`[mapSemantic] query "%s" — no channels (%d docs, %d indexed, %dms)`, query, total, indexed, Date.now() - started)
-    return { mode, totalDocs: total, indexedDocs: indexed, hits: [] }
+    return { mode, totalDocs: total, indexedDocs: indexed, hits: [], lexicalReason }
   }
 
   const merged = rrfMerge(vectorIds, docWordIds, nameIds)
@@ -528,7 +549,7 @@ export async function searchSemantic(projectId: string, query: string, limit = 1
     ({ node: h.node, score: h.score, matchedBy: h.matchedBy }))
   log(`[mapSemantic] query "%s" → mode=%s, %d/%d indexed, %d hits | embed=%dms lexical=%dms total=%dms`,
     query, mode, indexed, total, hits.length, embedMs, lexicalMs, Date.now() - started)
-  return { mode, totalDocs: total, indexedDocs: indexed, hits }
+  return { mode, totalDocs: total, indexedDocs: indexed, hits, lexicalReason }
 }
 
 // ─── Worker: фоновый эмбеддинг очереди документов ────────────────────────────
@@ -543,7 +564,18 @@ const BUILD_PAUSE_MS = 400
 const IDLE_PAUSE_MS = 120
 const BATCH_BUILD = 64
 const BATCH_IDLE = 128
-const FOREGROUND_WAIT_CAP_MS = 60_000
+/** Пачка, пока в чате идёт ответ: меньше, чтобы не держать sidecar и диск. */
+const BATCH_BUSY = 24
+/**
+ * Пауза перед пачкой, пока чат занят. Раньше здесь было ожидание до 60 с:
+ * прогрев семантики вставал целиком на минуту на каждый проект, хотя чат
+ * большую часть времени просто ждёт API. Теперь короткая пауза + уменьшенная
+ * пачка: прогрев продолжается, но не отбирает sidecar у парсинга карты и
+ * токенов.
+ */
+const FOREGROUND_PAUSE_MS = 2_000
+/** Пауза между пачками во время чата: дольше обычной, короче полного стопа. */
+const BUSY_PAUSE_MS = 600
 
 class SemanticWorker {
   private timer: NodeJS.Timeout | null = null
@@ -612,12 +644,21 @@ class SemanticWorker {
     }, NUDGE_DELAY_MS)
   }
 
-  private async waitWhileForeground(): Promise<void> {
+  /**
+   * Пауза перед пачкой, пока в чате идёт ответ.
+   *
+   * Возвращает true, если чат всё ещё занят: тогда пачка уменьшается
+   * (`BATCH_BUSY`) и пауза между пачками больше. Полного стопа нет — иначе
+   * прогрев на проекте в 4k документов не двигался бы, пока пользователь
+   * просто держит открытым чат с ответом.
+   */
+  private async pauseForForeground(): Promise<boolean> {
     let waited = 0
-    while (this.foregroundBusy() && waited < FOREGROUND_WAIT_CAP_MS && !this.stopped) {
-      await sleep(1000)
-      waited += 1000
+    while (this.foregroundBusy() && waited < FOREGROUND_PAUSE_MS && !this.stopped) {
+      await sleep(250)
+      waited += 250
     }
+    return this.foregroundBusy()
   }
 
   /**
@@ -729,10 +770,12 @@ class SemanticWorker {
 
       for (const pid of ordered) {
         if (this.stopped) return
-        await this.waitWhileForeground()
+        const busy = await this.pauseForForeground()
         if (this.stopped) return
         if (!this.hasRequested(pid)) continue
-        const batch = this.mapBuilding() ? BATCH_BUILD : BATCH_IDLE
+        // Пока чат занят — пачка меньше: sidecar serial, и парсинг карты не
+        // должен стоять за непрерывным прогревом.
+        const batch = busy ? BATCH_BUSY : this.mapBuilding() ? BATCH_BUILD : BATCH_IDLE
         const docs = store.listPendingDocs(pid, batch, MODEL_TAG)
         if (docs.length === 0) continue
         this.stateByProject.set(pid, 'warming')
@@ -745,6 +788,10 @@ class SemanticWorker {
         } catch (e) {
           log('[mapSemantic] embed batch failed: %s', e instanceof Error ? e.message : String(e))
         }
+        // embed и запись в SQLite меряются отдельно: «медленно» — это либо
+        // sidecar (модель/GPU), либо busy-соединение к syntee.db, и лечится
+        // это по-разному.
+        const embedMs = Date.now() - batchStarted
         if (!vectors || vectors.length !== docs.length) {
           this.park('sidecar embed failed — will retry', EMBED_RETRY_MS)
           return
@@ -759,6 +806,7 @@ class SemanticWorker {
           embeddedAt: now,
         }))
         let saved = 0
+        const saveStarted = Date.now()
         try {
           saved = store.saveDocEmbeddings(pid, items)
         } catch (e) {
@@ -769,6 +817,7 @@ class SemanticWorker {
           await sleep(IDLE_POLL_MS)
           continue
         }
+        const saveMs = Date.now() - saveStarted
         if (saved < docs.length) {
           log('[mapSemantic] batch saved %d/%d (hash-gate rejects stale texts)', saved, docs.length)
         }
@@ -777,11 +826,11 @@ class SemanticWorker {
         bumpVectorRev(pid)
         if (saved > 0) worked = true
         this.emitSemanticProgress(pid)
-        log('[mapSemantic] batch %s: %d docs in %dms (saved %d, tier up to %d)',
-          pid.slice(0, 8), docs.length, Date.now() - batchStarted, saved, docs[docs.length - 1].tier)
-        // Пачка ушла в sidecar — короткая пауза; при сборке карты подольше,
-        // чтобы embed-запросы не толкались с парсингом в serial-sidecar.
-        await sleep(this.mapBuilding() ? BUILD_PAUSE_MS : IDLE_PAUSE_MS)
+        log('[mapSemantic] batch %s: %d docs in %dms (embed %dms, save %dms, busy=%s, saved %d, tier up to %d)',
+          pid.slice(0, 8), docs.length, Date.now() - batchStarted, embedMs, saveMs, String(busy), saved, docs[docs.length - 1].tier)
+        // Пачка ушла в sidecar — пауза: при сборке карты подольше, во время
+        // чата ещё дольше, чтобы embed не толкался с парсингом в serial-sidecar.
+        await sleep(busy ? BUSY_PAUSE_MS : this.mapBuilding() ? BUILD_PAUSE_MS : IDLE_PAUSE_MS)
       }
       if (!worked) await sleep(IDLE_POLL_MS) // всё ждёт foreground — не крутиться
     }

@@ -70,6 +70,24 @@ test('code-navigation policy sits in the static prefix, not in session context',
   assert.ok(empty() === '', 'sanity')
 })
 
+test('the map is framed as the first step with concrete trigger examples', () => {
+  const g = guidance.PROJECT_MAP_GUIDANCE
+  assert.match(g, /^## Project map \(code graph\) — first move for code questions$/m)
+  assert.match(g, /FIRST step for almost any code question/, 'the policy is imperative, not optional')
+  for (const trigger of [
+    'action=semantic', 'action=search', 'action=callers',
+    'action=callees', 'action=path', 'action=affected',
+    'action=explain', 'action=overview',
+  ]) {
+    assert.ok(g.includes(trigger), `${trigger} must appear as a worked example`)
+  }
+  assert.match(g, /BEFORE editing/, 'affected is bound to the moment before a change')
+  assert.match(g, /verify in the source/i, 'verification in source stays mandatory')
+  assert.ok(!/when exposed and the index is usable/.test(g), 'soft opt-out wording is gone')
+  assert.ok(!/^For code structure/.test(g), 'the abstract one-liner is replaced by concrete situations')
+  assert.ok(!/^## /m.test(g.slice(1)), 'the policy stays a single section')
+})
+
 test('the old conflicting "search_code first" rule is gone', () => {
   const codeMode = buildCodeModeBlock('/tmp/project')
   assert.ok(!/For unfamiliar code, locate relevant files with search_code or find_files/.test(codeMode))

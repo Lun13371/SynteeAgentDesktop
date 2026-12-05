@@ -26,12 +26,30 @@ const SEMANTIC_LABELS: Record<string, string> = {
 /** Живой статус семантики из прогресс-событий (между перезагрузками listStats). */
 type SemanticLive = Record<string, CodeMapSemanticStatus>
 
+/**
+ * Живые цифры прохода по проекту. В БД числитель «Файлы» обновляется только в
+ * конце прохода (refreshCounts), поэтому во время сборки колонка показывала
+ * число файлов ПРОШЛОЙ сборки, пока полоска активности считала новую.
+ */
+type LiveFiles = Record<string, { files: number; total: number }>
+
+/**
+ * Замеры текущего прохода: разбор, запись (резолв) и уступки занятому чату.
+ * Без них «индексация идёт медленно» не отличить от «проход стоит, уступая
+ * фореграунду» — и непонятно, что вообще крутить.
+ */
+type PassStats = { projectId: string; parseMs: number; resolveMs: number; waitMs: number }
+
+const fmtMs = (ms: number): string => (ms >= 1000 ? `${(ms / 1000).toFixed(1)} с` : `${Math.round(ms)} мс`)
+
 export default function ProjectMapSettingsTab() {
   const [enabled, setEnabled] = useState(true)
   const [speed, setSpeed] = useState<ProjectMapSpeedSettings>(DEFAULT_PROJECT_MAP_SPEED)
   const [auto, setAuto] = useState<ProjectMapAutoInfo | null>(null)
   const [stats, setStats] = useState<ProjectMapProjectStats[]>([])
   const [semanticLive, setSemanticLive] = useState<SemanticLive>({})
+  const [liveFiles, setLiveFiles] = useState<LiveFiles>({})
+  const [passStats, setPassStats] = useState<PassStats | null>(null)
   const [mapProject, setMapProject] = useState<ProjectMapProjectStats | null>(null)
   const [device, setDevice] = useState<'auto' | 'cpu' | 'gpu'>('auto')
   const [deviceActive, setDeviceActive] = useState<string | null>(null)
@@ -40,6 +58,18 @@ export default function ProjectMapSettingsTab() {
   const loadStats = useCallback(() => {
     window.syntee.projectMap.listStats().then(rows => {
       setStats(rows)
+      // Живые цифры держим только для проектов, которые реально строятся:
+      // прерванный проход не шлёт терминального события, и без этой чистки
+      // в колонке «Файлы» застряло бы «328/740» при статусе «готова».
+      setLiveFiles(prev => {
+        const next: LiveFiles = {}
+        for (const r of rows) {
+          const live = prev[r.projectId]
+          if (live && r.state === 'building') next[r.projectId] = live
+        }
+        // Ничего не выкинули — не дёргаем рендер каждую секунду.
+        return Object.keys(next).length === Object.keys(prev).length ? prev : next
+      })
       // Свежие данные из listStats перекрывают живые события.
       setSemanticLive(prev => {
         const next: SemanticLive = {}
@@ -67,11 +97,32 @@ export default function ProjectMapSettingsTab() {
     loadStats()
   }, [loadStats])
 
-  // Обновляем таблицу по завершении сборки/инкрементала (не на каждый файл)
-  // и ведём живой прогресс семантики (фаза 'semantic', троттл 800мс на пачку).
+  // Обновляем таблицу по завершении сборки/инкрементала и ведём ЖИВЫЕ цифры
+  // прохода (колонка «Файлы»): в БД числитель меняется только в конце, поэтому
+  // раньше таблица стояла замороженной, пока полоска снизу шла вперёд.
   useEffect(() => {
     let t: ReturnType<typeof setTimeout> | null = null
     const unsub = window.syntee.projectMap.onProgress(p => {
+      if (!p.semantic) {
+        if (isCodeMapPhaseTerminal(p.phase)) {
+          setLiveFiles(prev => {
+            if (!(p.projectId in prev)) return prev
+            const next = { ...prev }
+            delete next[p.projectId]
+            return next
+          })
+          setPassStats(prev => (prev && prev.projectId === p.projectId ? null : prev))
+        } else if (p.totalFiles > 0) {
+          // totalFiles === 0 — фаза 'scanning', инвентарь ещё не посчитан:
+          // показываем прошлый снимок, а не «0/0».
+          setLiveFiles(prev => ({
+            ...prev,
+            [p.projectId]: { files: p.processedFiles ?? p.indexedFiles, total: p.totalFiles },
+          }))
+        }
+        // Замеры прохода: где реально уходит время (разбор / запись / уступки).
+        if (p.stats) setPassStats({ projectId: p.projectId, ...p.stats })
+      }
       if (p.semantic) {
         const s = p.semantic
         setSemanticLive(prev => ({
@@ -84,12 +135,13 @@ export default function ProjectMapSettingsTab() {
             error: null,
           },
         }))
-        // Раз в 2с синхронизируем полную таблицу (имена проектов, статусы).
-        const now = Date.now()
-        if (now - lastStatsReload.current > 2000) {
-          lastStatsReload.current = now
-          loadStats()
-        }
+      }
+      // Полную таблицу (имена, статусы, семантика) синхронизируем не чаще раза
+      // в секунду: на каждый файл летел бы IPC со списком всех проектов.
+      const now = Date.now()
+      if (now - lastStatsReload.current > 1000) {
+        lastStatsReload.current = now
+        loadStats()
       }
       if (!isCodeMapPhaseTerminal(p.phase)) return
       if (t) clearTimeout(t)
@@ -118,12 +170,12 @@ export default function ProjectMapSettingsTab() {
         Карта проекта
       </SectionTitle>
 
-      <Group id="pmap-index" icon="gauge" title="Фоновая индексация" note="Строит карты всех проектов; открытый чат — в приоритете.">
+      <Group id="pmap-index" icon="gauge" title="Фоновая индексация" note="Строит карты всех проектов; открытый чат — в приоритете, но фон продолжает двигаться, уступая ему часть времени.">
         <Field id="pmap-enabled" label="Индексировать проекты в фоне" description="Выключи, чтобы карта не строилась и не обновлялась автоматически.">
           <Toggle value={enabled} onChange={saveEnabled} />
         </Field>
 
-        <Field id="pmap-mode" label="Скорость индексации" description="Авто подбирает бюджет от железа (ядра/память) и уступает foreground. Вручную — задаёшь сам.">
+        <Field id="pmap-mode" label="Скорость индексации" description="Авто подбирает бюджет от железа (ядра/память). Пока в чате идёт ответ, индексация в любом режиме уступает примерно половину времени — но не встаёт. Вручную — задаёшь паузу сам.">
           <Select
             value={speed.mode}
             onChange={v => saveSpeed({ mode: v as ProjectMapSpeedSettings['mode'] })}
@@ -135,7 +187,7 @@ export default function ProjectMapSettingsTab() {
         </Field>
 
         {speed.mode === 'manual' ? (
-          <Field id="pmap-level" label={`Уровень: ${speed.level}`} description="0 — эко (максимальные паузы, почти не нагружает), 100 — быстро (без пауз)." block>
+          <Field id="pmap-level" label={`Уровень: ${speed.level}`} description="0 — эко (максимальные паузы, почти не нагружает), 100 — быстро (без пауз). Занятому чату индексация уступает долей времени при любом уровне." block>
             <input
               type="range"
               min={0}
@@ -152,10 +204,21 @@ export default function ProjectMapSettingsTab() {
               <AppIcon name="gauge" size="xs" tone="accent" />
               <span>
                 Авто: {auto.cores} ядер · {auto.memGB} ГБ ОЗУ → пауза {auto.backgroundDelayMs} мс между файлами.
-                Пока идёт генерация в чате, индексация ждёт.
+                Пока идёт генерация в чате, индексация уступает примерно половину времени, а не встаёт целиком.
               </span>
             </div>
           )
+        )}
+
+        {passStats && (
+          <div className="pmap-settings-auto">
+            <AppIcon name="gauge" size="xs" tone="accent" />
+            <span>
+              {stats.find(s => s.projectId === passStats.projectId)?.name ?? 'Проект'}: разбор {fmtMs(passStats.parseMs)}
+              {' · '}запись {fmtMs(passStats.resolveMs)}
+              {' · '}уступки чату {fmtMs(passStats.waitMs)}
+            </span>
+          </div>
         )}
 
         <Field id="pmap-device" label="Устройство для семантики" description="На чём считать E5-эмбеддинги. Авто — GPU (DirectML), если видеокарта с DX12 доступна, иначе CPU. GPU заметно ускоряет прогрев семантики, но нагружает видеокарту — в игре возможны просадки. Смена вступает в силу сразу: sidecar перезапустится, старые векторы остаются валидными.">
@@ -193,11 +256,20 @@ export default function ProjectMapSettingsTab() {
             // иначе выглядит как сломанный граф (было: две строки «ошибка»).
             const missingDir = s.state === 'error' && (s.error ?? '').includes('не найдена')
             const stateLabel = missingDir ? 'нет папки' : (STATE_LABELS[s.state] ?? s.state)
+            // Живые цифры прохода перекрывают БД-снимок: во время сборки в БД
+            // лежит числитель прошлой сборки, и колонка расходилась с полоской.
+            const live = liveFiles[s.projectId]
+            const filesText = live ? `${live.files}/${live.total}` : `${s.indexedFiles}/${s.totalFiles}`
+            const filesTitle = live
+              ? `Просмотрено ${live.files} из ${live.total} файлов текущего прохода`
+              : s.state === 'building'
+                ? 'Сборка идёт: показаны файлы предыдущего прохода'
+                : 'Файлов в графе карты'
             return (
               <div key={s.projectId} className="pmap-settings-row">
                 <span className="pmap-settings-name" title={s.workdir}>{s.name}</span>
                 <span className={`pmap-settings-state pmap-settings-state--${s.state}`} title={s.state === 'partial' ? codeMapPartialNote(s) : s.error ?? undefined}>{stateLabel}</span>
-                <span className="pmap-settings-num">{s.indexedFiles}/{s.totalFiles}</span>
+                <span className="pmap-settings-num" title={filesTitle}>{filesText}</span>
                 <span className="pmap-settings-num">{s.totalNodes}</span>
                 <span className="pmap-settings-num">{s.totalEdges}</span>
                 <span

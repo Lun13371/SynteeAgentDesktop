@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef, useMemo, lazy, Suspense } from 'react'
 import { createPortal } from 'react-dom'
-import { motion, useMotionValue, animate, AnimatePresence } from 'framer-motion'
+import { motion, useMotionValue, animate, AnimatePresence, Reorder } from 'framer-motion'
 import { useShallow } from 'zustand/react/shallow'
 import AppIcon from '../AppIcon/AppIcon'
 import FileIcon from '../FileIcon/FileIcon'
@@ -15,8 +15,8 @@ import BrowserPanel from '../BrowserPanel/BrowserPanel'
 import ChartPreviewPanel from './ChartPreviewPanel'
 import FileTabContextMenu from '../../layout/TitleBar/FileTabContextMenu'
 import { useUIStore, type RightPanelTab, type BuiltinRightPanelTab, PLUGIN_TAB_PREFIX, buildPluginTabId, parsePluginTabId } from '../../../store/ui.store'
-import { useRightPanelTabsStore } from '../../../store/rightPanelTabs.store'
-import { useFileTabsStore } from '../../../store/fileTabs.store'
+import { useRightPanelTabsStore, PANEL_TAB_KEY_PREFIX, FILE_TAB_KEY_PREFIX } from '../../../store/rightPanelTabs.store'
+import { useFileTabsStore, type FileTab } from '../../../store/fileTabs.store'
 import { useExtensionsStore } from '../../../store/extensions.store'
 import { usePluginPanelStore } from '../../../store/pluginPanel.store'
 import PluginIframe from '../PluginSlot/PluginIframe'
@@ -32,6 +32,9 @@ interface RightPanelProps {
   open: boolean
   onClose: () => void
   focusAgentId?: string | null
+  /** Монотонный счётчик «намерения фокуса» — прокидывается в AgentPanel,
+   *  чтобы повторный клик по тому же агенту снова раскрывал его карточку. */
+  focusRequestId?: number
   currentChatId?: string | null
   /** mainPage === 'chat' — панель реально на экране (не скрыта под другой
    *  страницей). Прокидывается вниз для гейтинга фонового поллинга (Git). */
@@ -113,15 +116,29 @@ function PluginRightPanelContent({ plugins, tabId }: { plugins: PluginRuntime[];
   )
 }
 
-export default function RightPanel({ open, onClose, focusAgentId, currentChatId, pageVisible = true }: RightPanelProps) {
+// ── Унифицированный элемент полосы табов (панели + файлы) ──────────────
+// Один Reorder.Group на всю полосу: панели и файлы перетаскиваются вместе,
+// порядок фиксируется в rightPanelTabs.store (панели) + fileTabs.store (файлы).
+
+type TabItem =
+  | { key: string; kind: 'panel'; panel: RightPanelTab }
+  | { key: string; kind: 'file'; file: FileTab }
+
+export default function RightPanel({ open, onClose, focusAgentId, focusRequestId, currentChatId, pageVisible = true }: RightPanelProps) {
   const tab = useUIStore(s => s.agentPanelTab)
   const setTab = useUIStore(s => s.setAgentPanelTab)
   const expanded = useUIStore(s => s.agentPanelExpanded)
   const setExpanded = useUIStore(s => s.setAgentPanelExpanded)
   const setAgentPanelWidth = useUIStore(s => s.setAgentPanelWidth)
 
-  const { openPanels, openPanel, closePanel } = useRightPanelTabsStore(
-    useShallow(s => ({ openPanels: s.openPanels, openPanel: s.openPanel, closePanel: s.closePanel }))
+  const { openPanels, openPanel, closePanel, tabOrder, setTabOrder } = useRightPanelTabsStore(
+    useShallow(s => ({
+      openPanels: s.openPanels,
+      openPanel: s.openPanel,
+      closePanel: s.closePanel,
+      tabOrder: s.tabOrder,
+      setTabOrder: s.setTabOrder,
+    }))
   )
 
   // Плагины (для plugin-табов правой панели) и их бейджи.
@@ -131,13 +148,13 @@ export default function RightPanel({ open, onClose, focusAgentId, currentChatId,
 
   // Метаданные таба: для встроенных — из PANEL_META, для plugin:{pluginId}:{panelId} —
   // из ui-вкладов запущенных плагинов (label/icon), иначе null (вклад не валиден).
-  const panelMeta = (kind: RightPanelTab): { label: string; icon: string } | null => {
+  const panelMeta = useCallback((kind: RightPanelTab): { label: string; icon: string } | null => {
     if (kind.startsWith(PLUGIN_TAB_PREFIX)) {
       const c = findPluginContribution(plugins, kind)
       return c ? { label: c.label, icon: c.icon || 'puzzle' } : null
     }
     return PANEL_META[kind as BuiltinRightPanelTab] ?? null
-  }
+  }, [plugins])
 
   // Плагиновые панели со slot 'right' — пункты меню "+" и empty-state.
   const pluginPanels = useMemo(
@@ -170,12 +187,24 @@ export default function RightPanel({ open, onClose, focusAgentId, currentChatId,
     }
   }, [plugins, pluginsLoading])
 
-  const [prevFocusAgentId, setPrevFocusAgentId] = useState<string | null>(null)
-  const [workdir, setWorkdir] = useState<string | null>(null)
+  const [workspace, setWorkspace] = useState<{ chatId: string; root: string | null } | null>(null)
+  const workdir = workspace?.chatId === currentChatId ? workspace?.root ?? null : null
   const [contentReady, setContentReady] = useState(false)
   const [showPanelMenu, setShowPanelMenu] = useState(false)
   const [fileCtxMenu, setFileCtxMenu] = useState<{ tabId: string; pos: MenuPos } | null>(null)
-  const [treeOpen, setTreeOpen] = useState(false)
+  const [wideFiles, setWideFiles] = useState(false)
+  const [splitTreeOpen, setSplitTreeOpen] = useState(true)
+  const [narrowTreeFor, setNarrowTreeFor] = useState<string | null>(null)
+  const [treeWidth, setTreeWidth] = useState(220)
+  const contentRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const content = contentRef.current
+    if (!content) return
+    const observer = new ResizeObserver(([entry]) => setWideFiles(entry.contentRect.width >= 620))
+    observer.observe(content)
+    return () => observer.disconnect()
+  }, [])
 
   // Видимость документа (окно свёрнуто/в фоне → 'hidden') — для гейтинга
   // фонового git-поллинга: свёрнутое окно не должно дёргать git.
@@ -200,15 +229,79 @@ export default function RightPanel({ open, onClose, focusAgentId, currentChatId,
   const tabsScrollRef = useRef<HTMLDivElement>(null)
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null)
 
-  // Клик по карточке саб-агента → переключаем на 'agents'
-  if (prevFocusAgentId !== focusAgentId) {
-    setPrevFocusAgentId(focusAgentId ?? null)
-    if (focusAgentId) {
-      setTab('agents')
-      openPanel('agents')
-      setActiveFileTab(null)
-    }
-  }
+  // Клик по карточке саб-агента → выбор таба 'agents' делает Host
+  // (RightPanelHost) ДО рендера панели; здесь никаких store-записей во время
+  // рендера нет — focusAgentId/focusRequestId только прокидываются в AgentPanel.
+
+  // ── Unified tab list (панели + файлы в одной полосе) ──
+  // Видимые панели: только те, у которых есть метаданные (встроенные всегда,
+  // plugin-табы — только у запущенных плагинов). Reorder.Group требует, чтобы
+  // values 1:1 совпадали с Reorder.Item, поэтому невалидные табы отфильтрованы.
+  const visiblePanels = useMemo(
+    () => openPanels.filter(p => panelMeta(p) !== null),
+    [openPanels, panelMeta],
+  )
+
+  // Базовый порядок: сохранённый tabOrder (панели+файлы) → затем новые табы
+  // в порядке появления (открытие панели/файла). Ключи закрытых табов в
+  // tabOrder просто игнорируются — «мягкая» реконсиляция.
+  const tabItems = useMemo<TabItem[]>(() => {
+    const items: TabItem[] = [
+      ...visiblePanels.map(p => ({ key: `${PANEL_TAB_KEY_PREFIX}${p}`, kind: 'panel' as const, panel: p })),
+      ...openFileTabs.map(f => ({ key: `${FILE_TAB_KEY_PREFIX}${f.id}`, kind: 'file' as const, file: f })),
+    ]
+    if (tabOrder.length === 0) return items
+    const idx = new Map(tabOrder.map((k, i) => [k, i]))
+    const known = items.filter(i => idx.has(i.key)).sort((a, b) => idx.get(a.key)! - idx.get(b.key)!)
+    const fresh = items.filter(i => !idx.has(i.key))
+    return [...known, ...fresh]
+  }, [visiblePanels, openFileTabs, tabOrder])
+
+  // Порядок во время drag — только локальный state (никаких записей в
+  // electron-store на каждый пиксель). В store коммитим на dragEnd.
+  const [dragOrder, setDragOrder] = useState<string[] | null>(null)
+  const dragOrderRef = useRef<string[] | null>(null)
+
+  const orderedItems = useMemo<TabItem[]>(() => {
+    if (!dragOrder) return tabItems
+    const byKey = new Map(tabItems.map(i => [i.key, i]))
+    const ordered = dragOrder.map(k => byKey.get(k)).filter((x): x is TabItem => !!x)
+    const rest = tabItems.filter(i => !dragOrder.includes(i.key))
+    return [...ordered, ...rest]
+  }, [dragOrder, tabItems])
+
+  const handleTabReorder = useCallback((keys: string[]) => {
+    dragOrderRef.current = keys
+    setDragOrder(keys)
+  }, [])
+
+  // Фиксация порядка после перетаскивания: единственная точка записи
+  // (rpTabOrder + порядок панелей + порядок файловых табов).
+  const commitTabOrder = useCallback(() => {
+    const keys = dragOrderRef.current
+    dragOrderRef.current = null
+    setDragOrder(null)
+    if (!keys) return
+
+    const panels = useRightPanelTabsStore.getState()
+    const files = useFileTabsStore.getState()
+    const panelKeys = new Map(panels.openPanels.map(p => [`${PANEL_TAB_KEY_PREFIX}${p}`, p]))
+    const fileIds = files.openFileTabs.map(f => f.id)
+    const fileKeys = new Map(fileIds.map(id => [`${FILE_TAB_KEY_PREFIX}${id}`, id]))
+    // Вкладки могли открыться или закрыться во время drag. Сохраняем
+    // перестановку только для ещё открытых и добавляем остальные в хвост.
+    const finalKeys = [...new Set([
+      ...keys.filter(k => panelKeys.has(k) || fileKeys.has(k)),
+      ...panelKeys.keys(),
+      ...fileKeys.keys(),
+    ])]
+    const nextPanels = finalKeys.map(k => panelKeys.get(k)).filter((p): p is RightPanelTab => p !== undefined)
+    const nextFileIds = finalKeys.map(k => fileKeys.get(k)).filter((id): id is string => id !== undefined)
+
+    setTabOrder(finalKeys)
+    if (nextPanels.some((p, i) => p !== panels.openPanels[i])) panels.setPanels(nextPanels)
+    if (nextFileIds.some((id, i) => id !== fileIds[i])) files.reorderFileTabs(nextFileIds)
+  }, [setTabOrder])
 
   // Keep-alive: добавляем открытые панели в mountedPanels
   useEffect(() => {
@@ -233,7 +326,9 @@ export default function RightPanel({ open, onClose, focusAgentId, currentChatId,
     if (!currentChatId) return
     let cancelled = false
     window.syntee.fs.getWorkdir(currentChatId).then((wd: string | null) => {
-      if (!cancelled) setWorkdir(wd)
+      if (!cancelled) setWorkspace({ chatId: currentChatId, root: wd })
+    }).catch(() => {
+      if (!cancelled) setWorkspace({ chatId: currentChatId, root: null })
     })
     return () => { cancelled = true }
   }, [currentChatId])
@@ -281,17 +376,12 @@ export default function RightPanel({ open, onClose, focusAgentId, currentChatId,
     return Math.min(Math.floor(w * 0.6), 1600)
   }, [])
 
-  // Анимация open/close/expand — плавный tween (не spring, чтобы не лагало).
-  // Drag-resize пишет в widthMV напрямую (мгновенно), анимация останавливается.
+  // widthMV is only for the docked width; CSS sizes the overlay to the workspace.
   useEffect(() => {
-    // Останавливаем предыдущую анимацию
     animCtrlRef.current?.stop()
+    if (expanded) return
     if (!open) {
-      // Закрытие — всегда схлопываем в 0 (даже если были expanded)
       animCtrlRef.current = animate(widthMV, 0, { duration: 0.18, ease: [0.4, 0, 1, 1] })
-    } else if (expanded) {
-      // Разворот на весь экран — анимируем ширину, чат плавно сжимается
-      animCtrlRef.current = animate(widthMV, window.innerWidth, { duration: 0.22, ease: [0.4, 0, 0.2, 1] })
     } else {
       const w = useUIStore.getState().agentPanelWidth
       const maxW = getMaxWidth()
@@ -310,12 +400,7 @@ export default function RightPanel({ open, onClose, focusAgentId, currentChatId,
       if (isDraggingRef.current) return
       if (timer) clearTimeout(timer)
       timer = setTimeout(() => {
-        if (!open) return
-        // В expanded-режиме панель всегда ровно на всю ширину окна
-        if (expanded) {
-          widthMV.set(window.innerWidth)
-          return
-        }
+        if (!open || expanded) return
         const current = widthMV.get()
         const maxW = getMaxWidth()
         if (current > maxW) {
@@ -372,7 +457,7 @@ export default function RightPanel({ open, onClose, focusAgentId, currentChatId,
     e.stopPropagation()
     closePanel(kind)
     if (tab === kind && !activeFileTabId) {
-      const remaining = openPanels.filter(p => p !== kind)
+      const remaining = visiblePanels.filter(p => p !== kind)
       if (remaining.length > 0) {
         setTab(remaining[0])
         window.syntee.settings.set('agentPanelTab', remaining[0])
@@ -383,6 +468,7 @@ export default function RightPanel({ open, onClose, focusAgentId, currentChatId,
   }
 
   const handleFileTabClick = (id: string) => {
+    setNarrowTreeFor(null)
     if (id === activeFileTabId) return
     setActiveFileTab(id)
   }
@@ -428,56 +514,34 @@ export default function RightPanel({ open, onClose, focusAgentId, currentChatId,
     return all.filter(p => !openPanels.includes(p.id))
   }, [openPanels, pluginPanels])
 
-  // Нет ни одного таба — показываем empty state
+  // Нет ни одного таба — показываем empty state (по открытому составу, а не по
+  // видимому: plugin-табы во время загрузки плагинов ещё без метаданных).
   const noTabs = openPanels.length === 0 && openFileTabs.length === 0
+  const narrowTreeOpen = !!activeFileTab && narrowTreeFor === activeFileTab.id
+  const treeVisible = activeFileTab
+    ? (wideFiles ? splitTreeOpen : narrowTreeOpen)
+    : !noTabs && tab === 'files' && openPanels.includes('files')
+  const splitFiles = !!activeFileTab && wideFiles && treeVisible
+  const editorVisible = !!activeFileTab && (wideFiles || !narrowTreeOpen)
 
-  // ── HTML5 Drag-and-drop для табов ──
-  const [dragTabId, setDragTabId] = useState<string | null>(null)
-
-  const handleDragStart = (e: React.DragEvent, id: string, _isPanel: boolean) => {
-    setDragTabId(id)
-    e.dataTransfer.effectAllowed = 'move'
-    // Необходимый фиктивный data для Firefox
-    e.dataTransfer.setData('text/plain', id)
+  const toggleEditorTree = () => {
+    if (wideFiles) setSplitTreeOpen(v => !v)
+    else setNarrowTreeFor(activeFileTab?.id ?? null)
   }
+  const showFileEditor = useCallback(() => setNarrowTreeFor(null), [])
 
-  const handleDragOver = (e: React.DragEvent, id: string) => {
-    if (dragTabId === null || dragTabId === id) return
-    e.preventDefault()
-    e.dataTransfer.dropEffect = 'move'
+  // ── Drag-and-drop: единый Reorder.Group (как в ChatTabs) ──
+  // Порядок держим в локальном state во время drag, коммитим в store на end.
+  const dragKeys = orderedItems.map(i => i.key)
+  const panelStyle = {
+    '--right-panel-docked-width': widthMV,
+    display: pageVisible ? undefined : 'none',
   }
-
-  const handleDrop = (e: React.DragEvent, dropId: string) => {
-    e.preventDefault()
-    if (dragTabId === null || dragTabId === dropId) return
-    // Переставляем в unified списке
-    const allItems: Array<{ id: string; isPanel: boolean; kind?: RightPanelTab; fileId?: string }> = [
-      ...openPanels.map(p => ({ id: `panel:${p}`, isPanel: true, kind: p })),
-      ...openFileTabs.map(t => ({ id: `file:${t.id}`, isPanel: false, fileId: t.id })),
-    ]
-    const fromIdx = allItems.findIndex(i => i.id === dragTabId)
-    const toIdx = allItems.findIndex(i => i.id === dropId)
-    if (fromIdx === -1 || toIdx === -1) return
-    const [moved] = allItems.splice(fromIdx, 1)
-    allItems.splice(toIdx, 0, moved)
-    // Разделяем обратно
-    const newPanels = allItems.filter(i => i.isPanel).map(i => i.kind!) as RightPanelTab[]
-    const newFileIds = allItems.filter(i => !i.isPanel).map(i => i.fileId!) as string[]
-    if (newPanels.join(',') !== openPanels.join(',')) {
-      useRightPanelTabsStore.getState().setPanels(newPanels)
-    }
-    if (newFileIds.length > 0 && newFileIds.join(',') !== openFileTabs.map(t => t.id).join(',')) {
-      useFileTabsStore.getState().reorderFileTabs(newFileIds)
-    }
-    setDragTabId(null)
-  }
-
-  const handleDragEnd = () => setDragTabId(null)
 
   return (
     <motion.div
       className={`right-panel-wrapper ${open ? 'right-panel-wrapper--open' : ''} ${expanded ? 'right-panel-wrapper--expanded' : ''}`}
-      style={{ width: widthMV }}
+      style={panelStyle}
     >
       <div className="right-panel-inner">
         {!expanded && <ResizeHandle side="right" onResize={handleResize} onResizeEnd={handleResizeEnd} />}
@@ -485,48 +549,55 @@ export default function RightPanel({ open, onClose, focusAgentId, currentChatId,
           {/* ── Header: единая полоса табов ── */}
           <div className="right-panel__header">
             <div className="right-panel__tabs" ref={tabsScrollRef} onWheel={handleTabsWheel}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '1px', height: '100%' }}>
-                {openPanels.map(kind => {
-                  const meta = panelMeta(kind)
-                  if (!meta) return null
-                  const isActive = tab === kind && !activeFileTabId
-                  const tabId = `panel:${kind}`
-                  const badge = pluginBadges[kind]
-                  return (
-                    <div
-                      key={kind}
-                      className={`rp-tab ${isActive ? 'rp-tab--active' : ''} ${dragTabId === tabId ? 'rp-tab--dragging' : ''}`}
-                      onClick={() => handlePanelTabClick(kind)}
-                      draggable
-                      onDragStart={(e) => handleDragStart(e, tabId, true)}
-                      onDragOver={(e) => handleDragOver(e, tabId)}
-                      onDrop={(e) => handleDrop(e, tabId)}
-                      onDragEnd={handleDragEnd}
-                    >
-                      <AppIcon name={meta.icon as 'folder'} size="xs" />
-                      <span>{meta.label}</span>
-                      {typeof badge === 'number' && (
-                        <span className="rp-tab__badge">{badge > 99 ? '99+' : badge}</span>
-                      )}
-                      <button
-                        className="rp-tab__close"
-                        onPointerDown={e => e.stopPropagation()}
-                        onClick={(e) => handlePanelTabClose(e, kind)}
-                        title="Закрыть"
+              <Reorder.Group
+                as="div"
+                axis="x"
+                values={dragKeys}
+                onReorder={handleTabReorder}
+                className="rp-tabs-list"
+              >
+                {orderedItems.map(item => {
+                  if (item.kind === 'panel') {
+                    const kind = item.panel
+                    const meta = panelMeta(kind)
+                    if (!meta) return null
+                    const isActive = tab === kind && !activeFileTabId
+                    const badge = pluginBadges[kind]
+                    return (
+                      <Reorder.Item
+                        as="div"
+                        key={item.key}
+                        value={item.key}
+                        className={`rp-tab ${isActive ? 'rp-tab--active' : ''}`}
+                        onClick={() => handlePanelTabClick(kind)}
+                        onDragEnd={commitTabOrder}
+                        transition={{ type: 'spring', stiffness: 500, damping: 35 }}
                       >
-                        <AppIcon name="x" size="xs" />
-                      </button>
-                    </div>
-                  )
-                })}
+                        <AppIcon name={meta.icon as 'folder'} size="xs" />
+                        <span>{meta.label}</span>
+                        {typeof badge === 'number' && (
+                          <span className="rp-tab__badge">{badge > 99 ? '99+' : badge}</span>
+                        )}
+                        <button
+                          className="rp-tab__close"
+                          onPointerDown={e => e.stopPropagation()}
+                          onClick={(e) => handlePanelTabClose(e, kind)}
+                          title="Закрыть"
+                        >
+                          <AppIcon name="x" size="xs" />
+                        </button>
+                      </Reorder.Item>
+                    )
+                  }
 
-                {openFileTabs.map(ft => {
+                  const ft = item.file
                   const isActive = ft.id === activeFileTabId
-                  const tabId = `file:${ft.id}`
                   return (
-                    <div
-                      key={ft.id}
-                      className={`rp-tab rp-tab--file ${isActive ? 'rp-tab--active' : ''} ${dragTabId === tabId ? 'rp-tab--dragging' : ''}`}
+                    <Reorder.Item
+                      as="div"
+                      key={item.key}
+                      value={item.key}
+                      className={`rp-tab rp-tab--file ${isActive ? 'rp-tab--active' : ''}`}
                       onClick={() => handleFileTabClick(ft.id)}
                       onContextMenu={e => handleFileCtx(e, ft.id)}
                       onMouseDown={(e: React.MouseEvent) => { if (e.button === 1) e.preventDefault() }}
@@ -534,12 +605,9 @@ export default function RightPanel({ open, onClose, focusAgentId, currentChatId,
                         e.preventDefault()
                         if (e.button === 1) { e.stopPropagation(); closeFileTab(ft.id) }
                       }}
+                      onDragEnd={commitTabOrder}
                       title={ft.relPath}
-                      draggable
-                      onDragStart={(e) => handleDragStart(e, tabId, false)}
-                      onDragOver={(e) => handleDragOver(e, tabId)}
-                      onDrop={(e) => handleDrop(e, tabId)}
-                      onDragEnd={handleDragEnd}
+                      transition={{ type: 'spring', stiffness: 500, damping: 35 }}
                     >
                       <FileIcon name={ft.name} size={12} />
                       <span>{ft.name}</span>
@@ -556,10 +624,10 @@ export default function RightPanel({ open, onClose, focusAgentId, currentChatId,
                       >
                         <AppIcon name="x" size="xs" />
                       </button>
-                    </div>
+                    </Reorder.Item>
                   )
                 })}
-              </div>
+              </Reorder.Group>
 
               {/* + button */}
               <div className="rp-tab-add-wrap">
@@ -579,7 +647,8 @@ export default function RightPanel({ open, onClose, focusAgentId, currentChatId,
               <button
                 className="rp-action-btn"
                 onClick={handleExpand}
-                title={expanded ? 'Свернуть панель' : 'Развернуть на весь экран'}
+                title={expanded ? 'Свернуть панель' : 'Развернуть на всю область чата'}
+                aria-expanded={expanded}
               >
                 <AppIcon name={(expanded ? 'minimize' : 'maximize') as 'maximize'} size="xs" />
               </button>
@@ -594,10 +663,59 @@ export default function RightPanel({ open, onClose, focusAgentId, currentChatId,
           </div>
 
           {/* ── Content ── */}
-          <div className="right-panel__content">
+          <div ref={contentRef} className="right-panel__content">
             <div className="right-panel__content-fade">
               {contentReady && (
                 <>
+                  <div className="rp-file-view" hidden={!open || (!treeVisible && !activeFileTab)}>
+                    <div className={`rp-tree-sidebar${splitFiles ? ' rp-tree-sidebar--split' : ''}`} hidden={!treeVisible} style={splitFiles ? { width: treeWidth } : undefined}>
+                      {activeFileTab && !wideFiles && narrowTreeOpen && (
+                        <button className="rp-file-back" onClick={showFileEditor}>
+                          <AppIcon name="filePen" size="xs" />
+                          <span>К редактору: {activeFileTab.name}</span>
+                        </button>
+                      )}
+                      {(openPanels.includes('files') || activeFileTab) && (
+                        <FileExplorer
+                          key={workdir ?? 'no-workdir'}
+                          workdir={workdir}
+                          visible={treeVisible && open && pageVisible && docVisible}
+                          onFileOpen={showFileEditor}
+                        />
+                      )}
+                    </div>
+                    {splitFiles && (
+                      <div
+                        className="rp-file-divider"
+                        role="separator"
+                        aria-label="Ширина дерева файлов"
+                        aria-orientation="vertical"
+                        aria-valuemin={160}
+                        aria-valuemax={320}
+                        aria-valuenow={treeWidth}
+                        tabIndex={0}
+                        onPointerDown={e => { if (e.button === 0) e.currentTarget.setPointerCapture(e.pointerId) }}
+                        onPointerMove={e => {
+                          if (!e.currentTarget.hasPointerCapture(e.pointerId)) return
+                          const left = contentRef.current?.getBoundingClientRect().left
+                          if (left !== undefined) setTreeWidth(Math.max(160, Math.min(320, e.clientX - left)))
+                        }}
+                        onKeyDown={e => {
+                          if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+                          e.preventDefault()
+                          const step = e.key === 'ArrowLeft' ? -10 : 10
+                          setTreeWidth(w => Math.max(160, Math.min(320, w + step)))
+                        }}
+                      />
+                    )}
+                    <div className="rp-file-view__editor" hidden={!editorVisible}>
+                      {activeFileTab && (
+                        <Suspense fallback={<div className="rp-file-loader"><AppIcon name="loader" size="md" animation="spin" /></div>}>
+                          <FileEditorPane key={activeFileTab.id} tab={activeFileTab} treeOpen={splitFiles} onToggleTree={toggleEditorTree} />
+                        </Suspense>
+                      )}
+                    </div>
+                  </div>
                   {noTabs ? (
                     <div className="rp-empty-state">
                       <p className="rp-empty-title">Открыть панель</p>
@@ -614,70 +732,58 @@ export default function RightPanel({ open, onClose, focusAgentId, currentChatId,
                         ))}
                       </div>
                     </div>
-                  ) : activeFileTab ? (
-                    /* File view: редактор слева + tree справа */
-                    <div className="rp-file-view">
-                      <div className="rp-file-view__editor" style={{ display: 'flex', flex: 1, minWidth: 0 }}>
-                        <Suspense fallback={<div style={{ display: 'grid', placeItems: 'center', width: '100%', height: '100%' }}><AppIcon name="loader" size="md" animation="spin" /></div>}>
-                          <FileEditorPane
-                            key={activeFileTab.id}
-                            tab={activeFileTab}
-                            treeOpen={treeOpen}
-                            onToggleTree={() => setTreeOpen(v => !v)}
-                          />
-                        </Suspense>
-                      </div>
-                      <AnimatePresence initial={false}>
-                        {treeOpen && (
-                          <motion.div
-                            className="rp-tree-sidebar"
-                            initial={{ width: 0 }}
-                            animate={{ width: 220 }}
-                            exit={{ width: 0 }}
-                            transition={{ duration: 0.18, ease: 'easeOut' }}
-                            style={{ overflow: 'hidden', flexShrink: 0 }}
-                          >
-                            <FileExplorer key={workdir ?? 'no-workdir'} workdir={workdir} />
-                          </motion.div>
-                        )}
-                      </AnimatePresence>
-                    </div>
                   ) : (
-                    Array.from(mountedPanels).map(panelKind => (
-                      <div
-                        key={panelKind}
-                        className="right-panel__tab-content"
-                        style={{ display: tab === panelKind ? 'flex' : 'none', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden' }}
-                      >
-                        {panelKind === 'agents' && (
-                          <AgentPanel focusAgentId={focusAgentId} currentChatId={currentChatId} isVisible={tab === 'agents'} />
-                        )}
-                        {panelKind === 'sidechat' && (
-                          <SideChatPanel currentChatId={currentChatId ?? null} />
-                        )}
-                        {panelKind === 'files' && (
-                          <FileExplorer key={workdir ?? 'no-workdir'} workdir={workdir} />
-                        )}
-                        {panelKind === 'git' && (
-                          <GitPanel key={workdir ?? 'no-workdir'} workdir={workdir} visible={gitPanelVisible} />
-                        )}
-                        {panelKind === 'session' && (
-                          <SessionChangesPanel key={currentChatId ?? 'no-chat'} chatId={currentChatId} />
-                        )}
-                        {panelKind === 'terminal' && (
-                          <TerminalPanel currentChatId={currentChatId} />
-                        )}
-                        {panelKind === 'chart' && (
-                          <ChartPreviewPanel />
-                        )}
-                        {panelKind === 'browser' && (
-                          <BrowserPanel />
-                        )}
-                        {panelKind.startsWith(PLUGIN_TAB_PREFIX) && (
-                          <PluginRightPanelContent plugins={plugins} tabId={panelKind} />
-                        )}
-                      </div>
-                    ))
+                    Array.from(mountedPanels).filter(panelKind =>
+                      panelKind !== 'files' && (panelKind === 'git' ? openPanels.includes('git') : !activeFileTab)
+                    ).map(panelKind => {
+                      const isAgentsTab = panelKind === 'agents'
+                      // Не пересчитываем layout Git/Monaco на каждом кадре закрытия.
+                      // Git остаётся смонтированным поверх переключений на файловые табы.
+                      const active = !activeFileTab && tab === panelKind && (open || (!isAgentsTab && panelKind !== 'git'))
+                      return (
+                        <div
+                          key={panelKind}
+                          className="right-panel__tab-content"
+                          style={{ display: active ? 'flex' : 'none', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden' }}
+                        >
+                          {isAgentsTab && (
+                            <AgentPanel
+                              focusAgentId={focusAgentId}
+                              focusRequestId={focusRequestId}
+                              currentChatId={currentChatId}
+                              isVisible={
+                                open && pageVisible && docVisible && tab === 'agents' && !activeFileTab
+                              }
+                            />
+                          )}
+                          {panelKind === 'sidechat' && (
+                            <SideChatPanel currentChatId={currentChatId ?? null} />
+                          )}
+                          {panelKind === 'git' && (
+                            <GitPanel key={workdir ?? 'no-workdir'} workdir={workdir} visible={gitPanelVisible} />
+                          )}
+                          {panelKind === 'session' && (
+                            <SessionChangesPanel
+                              key={currentChatId ?? 'no-chat'}
+                              chatId={currentChatId}
+                              visible={open && pageVisible && tab === 'session'}
+                            />
+                          )}
+                          {panelKind === 'terminal' && (
+                            <TerminalPanel currentChatId={currentChatId} />
+                          )}
+                          {panelKind === 'chart' && (
+                            <ChartPreviewPanel />
+                          )}
+                          {panelKind === 'browser' && (
+                            <BrowserPanel />
+                          )}
+                          {panelKind.startsWith(PLUGIN_TAB_PREFIX) && (
+                            <PluginRightPanelContent plugins={plugins} tabId={panelKind} />
+                          )}
+                        </div>
+                      )
+                    })
                   )}
                 </>
               )}

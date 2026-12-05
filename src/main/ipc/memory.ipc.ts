@@ -72,7 +72,11 @@ export function registerMemoryIPC(_store: Store): void {
   setSemanticIndexerForegroundPredicate(() => activeRuns.size > 0 || activeRunMeta.size > 0 || compactRuns.size > 0)
   startSemanticIndexer()
 
-  // Карта проекта уступает foreground так же, как semantic-индексация.
+  // Карта проекта уступает foreground так же, как semantic-индексация, но
+  // ДОЛЕЙ времени (≈50%), а не простоем на каждый файл: раньше занятый чат
+  // означал до 5 с ожидания на файл, и карта чужого проекта почти не двигалась
+  // при свободном CPU. Сигнал остаётся дешёвым булевым — политику уступки
+  // решает mapBuilder (yieldForForeground).
   projectMapManager.setForegroundPredicate(() => activeRuns.size > 0 || activeRunMeta.size > 0 || compactRuns.size > 0)
 
   // Список с фильтрами (замена memory:getAll)

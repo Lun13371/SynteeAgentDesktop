@@ -324,14 +324,124 @@
   cursor: not-allowed;
 }
 
-/* ── Commit message input ─────────────────────────────────────────── */
-.git-panel__commit {
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--border);
+/* ── Commit composer ──────────────────────────────────────────────── */
+.git-panel__commit-disclosure {
   flex-shrink: 0;
+  margin: 6px 8px 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+}
+
+.git-panel__commit-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 3px 7px;
+  border-radius: inherit;
+  color: var(--text-secondary);
+  font-size: 11px;
+  list-style: none;
+  cursor: pointer;
+}
+
+.git-panel__commit-summary::-webkit-details-marker {
+  display: none;
+}
+
+.git-panel__commit-summary:hover,
+.git-panel__commit-disclosure[open] > .git-panel__commit-summary {
+  background: var(--overlay-3);
+  color: var(--text-primary);
+}
+
+.git-panel__commit-summary:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.git-panel__commit-summary-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.git-panel__commit-draft,
+.git-panel__commit-count {
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.git-panel__commit-draft {
+  color: var(--text-tertiary);
+}
+
+.git-panel__commit-count {
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-bg);
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.git-panel__commit-chevron {
+  flex-shrink: 0;
+}
+
+.git-panel__commit-disclosure[open] .git-panel__commit-chevron {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .git-panel__commit-chevron {
+    transition: transform 0.15s ease;
+  }
+}
+
+.git-panel__commit {
+  padding: 6px 7px;
+  border-top: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.git-panel__commit-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.git-panel__commit-add-all {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 10px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background var(--transition, 0.1s ease), color var(--transition, 0.1s ease);
+  white-space: nowrap;
+}
+
+.git-panel__commit-add-all:hover:not(:disabled) {
+  background: var(--overlay-3);
+  color: var(--text-primary);
+}
+
+.git-panel__commit-add-all:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.git-panel__commit-hint {
+  font-size: 10px;
+  color: var(--text-tertiary, #777);
+  padding: 0 2px;
 }
 
 .git-panel__commit-input {
@@ -789,13 +899,21 @@
   align-items: center;
   gap: 2px;
   padding-right: 6px;
-  opacity: 0;
-  transition: opacity 0.12s ease;
   flex-shrink: 0;
 }
 
-.git-file-item-row:hover .git-file-item__actions,
-.git-file-item-row--selected .git-file-item__actions {
+/* +/− видны всегда (быстрое добавление/снятие из коммита), меню ⋯ —
+   только на hover/выбранной строке, чтобы не шуметь. Открытое меню
+   (портал) держит кнопку видимой, иначе триггер исчезает под курсором. */
+.git-file-item__menu-wrap {
+  position: relative;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.git-file-item-row:hover .git-file-item__menu-wrap,
+.git-file-item-row--selected .git-file-item__menu-wrap,
+.git-file-item__menu-wrap--open {
   opacity: 1;
 }
 
@@ -826,6 +944,54 @@
 .git-file-action:disabled {
   opacity: 0.4;
   cursor: not-allowed;
+}
+
+/* ── Per-file overflow menu (⋯) ──────────────────────────────────── */
+/* Меню рендерится в портал (Popover: position: fixed + z-index 9999),
+   поэтому здесь только внешний вид — никакого absolute/top/right:
+   внутри строки оно обрезалось overflow списка у нижних строк. */
+.popover.git-file-item__menu {
+  min-width: 200px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+}
+
+.git-file-item__menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  padding: 6px 8px;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.git-file-item__menu button:hover:not(:disabled) {
+  background: var(--overlay-3);
+}
+
+.git-file-item__menu button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.git-file-item__menu-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 0;
+}
+
+.git-file-item__menu-danger {
+  color: #ef4444 !important;
 }
 
 /* ── Diff stats (+X -Y) ─────────────────────────────────────────── */
@@ -1168,26 +1334,6 @@
   height: 100%;
 }
 
-.git-panel__statusbar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  color: var(--text-secondary);
-  font-size: 11px;
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
-}
-
-.git-panel__statusbar-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 7px color-mix(in srgb, var(--accent) 55%, transparent);
-}
-
-.git-panel__statusbar-meta { margin-left: auto; color: var(--text-tertiary, #777); font-size: 10px; }
 .git-panel__sections { display: flex; border-bottom: 1px solid var(--border); flex-shrink: 0; padding: 0 8px; gap: 2px; }
 .git-panel__sections button { flex: 1; border: none; border-bottom: 2px solid transparent; background: transparent; color: var(--text-tertiary, #777); padding: 8px 4px 6px; font-size: 11px; cursor: pointer; }
 .git-panel__sections button:hover { color: var(--text-primary); }
@@ -1214,4 +1360,132 @@
     width: 220px;
     min-width: 220px;
   }
+}
+
+/* ── Adaptive review layout ─────────────────────────────────────────────
+   Классы ставит GitPanel по ResizeObserver'у ширины САМОЙ панели (не окна):
+   .git-panel--narrow  — панель уже 700px, список и правки рядом не влезают;
+   .git-panel--reviewing — открыт файл/коммит → правки на всю ширину.
+   Список НЕ размонтируется (display:none): фильтр, выбор и развёрнутые
+   директории остаются в стейте, скролл восстанавливает GitPanel. */
+.git-panel--narrow .git-panel__files {
+  width: 100%;
+  min-width: 0;
+  flex: 1;
+  border-right: none;
+}
+
+.git-panel--narrow.git-panel--reviewing .git-panel__files {
+  display: none;
+}
+
+/* Узкая панель без открытого файла: правки не занимают половину высоты
+   пустой заглушкой — список получает всю ширину и высоту. */
+.git-panel--narrow:not(.git-panel--reviewing) .git-panel__diff {
+  display: none;
+}
+
+/* Шапка правок в узкой панели: путь переносится на свою строку,
+   кнопки не сжимаются в нечитаемую полосу. */
+.git-panel--narrow .git-panel__diff-header {
+  flex-wrap: wrap;
+  row-gap: 4px;
+  padding: 6px 8px;
+}
+
+.git-panel--narrow .git-panel__diff-path {
+  flex: 1 1 100%;
+  order: 3;
+}
+
+.git-panel--narrow .git-panel__diff-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  row-gap: 4px;
+}
+
+/* «← К изменениям» — возврат из полноширинного просмотра */
+.git-panel__back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  padding: 3px 6px 3px 4px;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-family: var(--font-family);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background var(--transition, 0.1s ease), color var(--transition, 0.1s ease);
+}
+
+.git-panel__back-btn:hover {
+  background: var(--accent-bg);
+  color: #fff;
+}
+
+/* Навигация по видимым изменённым файлам: ‹ 3 из 12 › */
+.git-panel__file-nav,
+.git-panel__change-nav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  padding: 1px;
+  background: var(--bg-tertiary);
+  border-radius: var(--radius-sm);
+}
+
+.git-panel__file-nav-counter,
+.git-panel__change-nav-counter {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  padding: 0 2px;
+  min-width: 30px;
+  text-align: center;
+}
+
+.git-panel__action-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* Явное «Открыть во вкладке» — текст, а не загадочная иконка глаза */
+.git-panel__open-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 3px 7px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-family: var(--font-family);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--transition, 0.1s ease), color var(--transition, 0.1s ease);
+}
+
+.git-panel__open-tab-btn:hover {
+  background: var(--bg-tertiary);
+  color: var(--accent);
+}
+
+.git-panel--narrow .git-panel__open-tab-btn {
+  padding: 3px 5px;
+}
+
+.git-panel__diff-header {
+  flex-wrap: wrap;
+}
+
+.git-panel__diff-actions {
+  flex-wrap: wrap;
+  max-width: 100%;
 }

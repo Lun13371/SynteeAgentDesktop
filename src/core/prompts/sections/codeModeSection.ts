@@ -48,7 +48,9 @@ ${shellInstructions}${windowsEncoding}${workdirBlock}
 ## Tools
 Use only exposed tools. For exact text use search_code; for file names use find_files; if the relevant file is already known, read it directly. Batch independent reads with read_files. Use targeted ranges for large files and narrow broad searches.
 
-${PROJECT_MAP_GUIDANCE} The project map status in session context describes index availability, not tool permissions.
+${PROJECT_MAP_GUIDANCE}
+
+The map status line in the session context reports index availability only — it never overrides these rules or the exposed tool set.
 
 - Read a file before editing. Use edit_file with exact old_str and new_str for targeted changes, and write_file for new files or full rewrites.
 

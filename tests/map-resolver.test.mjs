@@ -116,7 +116,107 @@ test('resolveFileImports: после появления цели след пус
   assert.equal(after.unresolved.length, 0, 'цель найдена — восстанавливать нечего')
 })
 
-// ─── Эмиссия неразрешённых вызовов ──────────────────────────────────────────
+// ─── Receiver: однофамилец из другого файла — не вызов ───────────────────────
+
+const mkNode = (filePath, name, kind, opts = {}) => ({
+  id: opts.parentName ? `${filePath}#${opts.parentName}.${name}` : `${filePath}#${name}`,
+  projectId: 'p1', filePath, name, kind,
+  parentName: opts.parentName ?? null,
+  lineStart: opts.line ?? 1, lineEnd: (opts.line ?? 1) + 5,
+  signature: '', exported: false, doc: null,
+})
+
+test('resolveFileCalls: вызов с неразрешённым receiver НЕ даёт ребра на глобального однофамильца', () => {
+  const index = makeIndex('p1', ['src/a.ts', 'src/notify.ts'])
+  index.addFileNodes('src/a.ts', [mkNode('src/a.ts', 'needsApproval', 'function')])
+  // Одноимённый метод в другом файле: `reasons.push(...)` — это Array.push,
+  // а не NotificationManager.push. Раньше такая связь попадала в граф и в affected.
+  index.addFileNodes('src/notify.ts', [mkNode('src/notify.ts', 'push', 'method', { parentName: 'NotificationManager' })])
+
+  const res = resolver.resolveFileCalls(index, 'src/a.ts', [
+    { name: 'push', receiver: 'reasons', line: 5 },
+    { name: 'push', receiver: 'this.store', line: 6 },
+  ], [], 'typescript')
+
+  assert.equal(res.edges.length, 0, 'ни одного ребра на чужой push')
+  assert.deepEqual(res.unresolved, [], 'метод с receiver не пишет след восстановления')
+})
+
+test('resolveFileCalls: this.method() резолвится в метод своего класса', () => {
+  const index = makeIndex('p1', ['src/a.ts'])
+  index.addFileNodes('src/a.ts', [
+    mkNode('src/a.ts', 'Agent', 'class'),
+    mkNode('src/a.ts', 'pushSteer', 'method', { parentName: 'Agent' }),
+  ])
+
+  const res = resolver.resolveFileCalls(index, 'src/a.ts', [
+    { name: 'pushSteer', receiver: 'this', parentName: 'Agent', line: 12 },
+  ], [], 'typescript')
+
+  assert.equal(res.edges.length, 1)
+  assert.equal(res.edges[0].toNode, 'src/a.ts#Agent.pushSteer')
+  assert.equal(res.edges[0].precision, 'resolved')
+})
+
+// ─── IPC-каналы ──────────────────────────────────────────────────────────────
+
+test('extractIpcChannels — каналы хендлера и вызывающей стороны с номерами строк', () => {
+  const handler = [
+    "ipcMain.handle('mcp:setServerToolApproval', (_e, params) => {",
+    '  return true',
+    '})',
+    "ipcMain.handle(\"chat:send\", () => {})",
+    "ipcMain.handle('mcp:setServerToolApproval', () => {})", // дубль канала — один узел
+  ].join('\n')
+  const ipc = resolver.extractIpcChannels(handler)
+  assert.deepEqual(ipc.handled, [
+    { channel: 'mcp:setServerToolApproval', line: 1 },
+    { channel: 'chat:send', line: 4 },
+  ])
+  assert.deepEqual(ipc.invoked, [])
+
+  const preload = [
+    'const synteeAPI = {',
+    '  mcp: {',
+    "    setServerToolApproval: (params) => ipcRenderer.invoke('mcp:setServerToolApproval', params),",
+    '  },',
+    '}',
+  ].join('\n')
+  assert.deepEqual(resolver.extractIpcChannels(preload).invoked, [
+    { channel: 'mcp:setServerToolApproval', line: 3 },
+  ])
+  assert.deepEqual(resolver.extractIpcChannels('const x = 1').handled, [], 'файл без IPC — пусто')
+})
+
+test('ipcChannelNodes/ipcChannelEdges — хендлер становится узлом, вызывающий — ребром к нему', () => {
+  const handlerIpc = resolver.extractIpcChannels("ipcMain.handle('mcp:setServerToolApproval', () => {})")
+  const nodes = resolver.ipcChannelNodes('p1', 'src/main/ipc/mcp.ipc.ts', handlerIpc)
+  assert.equal(nodes.length, 1)
+  assert.equal(nodes[0].id, 'ipc:mcp:setServerToolApproval')
+  assert.equal(nodes[0].kind, 'variable')
+  assert.equal(nodes[0].filePath, 'src/main/ipc/mcp.ipc.ts')
+
+  const preloadIpc = resolver.extractIpcChannels([
+    'function setApproval(params) {',
+    "  return ipcRenderer.invoke('mcp:setServerToolApproval', params)",
+    '}',
+  ].join('\n'))
+  const preloadNodes = [mkNode('src/preload/index.ts', 'setApproval', 'function', { line: 1 })]
+  const edges = resolver.ipcChannelEdges('p1', 'src/preload/index.ts', preloadIpc, preloadNodes)
+
+  assert.equal(edges.length, 1)
+  assert.equal(edges[0].fromNode, 'src/preload/index.ts#setApproval', 'источник — функция, где стоит вызов')
+  assert.equal(edges[0].toNode, 'ipc:mcp:setServerToolApproval')
+  assert.equal(edges[0].type, 'calls')
+  assert.equal(edges[0].precision, 'resolved')
+  assert.equal(edges[0].line, 2)
+})
+
+test('ipcChannelEdges — без вызовов рёбер нет (нет мусорных связей)', () => {
+  const ipc = resolver.extractIpcChannels("ipcMain.handle('chat:send', () => {})")
+  assert.deepEqual(resolver.ipcChannelEdges('p1', 'src/main/ipc/chat.ipc.ts', ipc, []), [])
+})
+
 
 test('resolveFileCalls: голый неразрешённый вызов — след; метод с receiver — нет', () => {
   const index = makeIndex('p1', ['src/a.ts'])

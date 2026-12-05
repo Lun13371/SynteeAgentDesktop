@@ -4,10 +4,12 @@ import { existsSync, mkdirSync, createWriteStream, statSync, unlinkSync, renameS
 import { get } from 'https'
 import type { IncomingMessage } from 'node:http'
 import { pipeline } from 'node:stream/promises'
-import { totalmem } from 'os'
 import { log } from '../../core/logger'
+import { createHash } from 'node:crypto'
+import type { AssistantCtxSize, AssistantModelSize } from '../../shared/assistants'
+import { assessAssistantHardware } from './hardware'
 
-export type ModelSize = '1.2B' | '1B' | '0.8B'
+export type ModelSize = AssistantModelSize
 
 export interface ModelInfo {
   size: ModelSize
@@ -16,16 +18,26 @@ export interface ModelInfo {
   expectedBytes: number
   quant: string
   label: string
+  sha256?: string
 }
 
 const MODELS: Record<ModelSize, ModelInfo> = {
+  'lfm-350m': {
+    size: 'lfm-350m',
+    fileName: 'LFM2.5-350M-Q4_K_M.gguf',
+    url: 'https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF/resolve/657e078c94084481950a2d555a941481f715536b/LFM2.5-350M-Q4_K_M.gguf',
+    sha256: '7e6f72643caafc9a68256686638c4d7916f2cec76d1df478d4c3ddcd95a6aed4',
+    expectedBytes: 229_312_224,
+    quant: 'Q4_K_M',
+    label: 'LFM2.5 350M',
+  },
   '1.2B': {
     size: '1.2B',
     fileName: 'LFM2.5-1.2B-Instruct-Q4_K_M.gguf',
     url: 'https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF/resolve/main/LFM2.5-1.2B-Instruct-Q4_K_M.gguf',
     expectedBytes: 731_000_000,
     quant: 'Q4_K_M',
-    label: 'LFM2.5-1.2B (Liquid AI, newest, best-in-class)',
+    label: 'LFM2.5-1.2B',
   },
   '1B': {
     size: '1B',
@@ -33,7 +45,7 @@ const MODELS: Record<ModelSize, ModelInfo> = {
     url: 'https://huggingface.co/bartowski/google_gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q4_K_M.gguf',
     expectedBytes: 810_000_000,
     quant: 'Q4_K_M',
-    label: 'Gemma 3 1B (IFEval 80%, proven)',
+    label: 'Gemma 3 1B',
   },
   '0.8B': {
     size: '0.8B',
@@ -41,14 +53,43 @@ const MODELS: Record<ModelSize, ModelInfo> = {
     url: 'https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf',
     expectedBytes: 580_000_000,
     quant: 'Q4_K_M',
-    label: 'Qwen3.5-0.8B (ultra-light, 580 MB)',
+    label: 'Qwen3.5-0.8B',
+  },
+  'qwen-instruct-1.5b': {
+    size: 'qwen-instruct-1.5b',
+    fileName: 'qwen2.5-1.5b-instruct-q4_k_m.gguf',
+    url: 'https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf',
+    sha256: '6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e',
+    expectedBytes: 1_117_320_736,
+    quant: 'Q4_K_M',
+    label: 'Qwen2.5 1.5B Instruct',
+  },
+  'qwen-coder-1.5b': {
+    size: 'qwen-coder-1.5b',
+    fileName: 'qwen2.5-coder-1.5b-instruct-q4_k_m.gguf',
+    url: 'https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/f86cb2c1fa58255f8052cc32aeede1b7482d4361/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf',
+    sha256: 'cc324af070c2ecbfd324a30884d2f951a7ff756aba85cb811a6ec436933bb046',
+    expectedBytes: 1_117_320_768,
+    quant: 'Q4_K_M',
+    label: 'Qwen2.5 Coder 1.5B',
+  },
+  'qwen-coder-abliterated': {
+    size: 'qwen-coder-abliterated',
+    fileName: 'Qwen2.5-Coder-1.5B-Instruct-abliterated-Q4_K_M.gguf',
+    url: 'https://huggingface.co/bartowski/Qwen2.5-Coder-1.5B-Instruct-abliterated-GGUF/resolve/823ab8183896816dec7d29899310b556e655ad73/Qwen2.5-Coder-1.5B-Instruct-abliterated-Q4_K_M.gguf',
+    sha256: '389b8172028c874b79a11358d258222dbce272b56ab3512ccc743893a25e06b4',
+    expectedBytes: 1_117_321_696,
+    quant: 'Q4_K_M',
+    label: 'Qwen2.5 Coder 1.5B Abliterated',
   },
 }
 
+export function isModelSize(value: unknown): value is ModelSize {
+  return typeof value === 'string' && Object.hasOwn(MODELS, value)
+}
+
 export function detectModelSize(): ModelSize {
-  const ram = totalmem()
-  if (ram < 6 * 1024 * 1024 * 1024) return '0.8B'
-  return '1.2B'
+  return assessAssistantHardware().recommendation?.modelSize ?? '0.8B'
 }
 
 export function getModelsDir(): string {
@@ -62,10 +103,10 @@ export function getModelPath(size: ModelSize): string {
 }
 
 /** Настройка контекста локального сервера: 'auto' или фиксированный размер. */
-export type CtxSizeSetting = 'auto' | 4096 | 8192 | 16384 | 24576 | 32768
+export type CtxSizeSetting = AssistantCtxSize
 
 export const CTX_SIZE_OPTIONS: Array<{ value: CtxSizeSetting; label: string }> = [
-  { value: 'auto', label: 'Авто (по объёму RAM)' },
+  { value: 'auto', label: 'Авто (по ОЗУ и ядрам)' },
   { value: 4096, label: '4K токенов' },
   { value: 8192, label: '8K токенов' },
   { value: 16384, label: '16K токенов' },
@@ -73,20 +114,9 @@ export const CTX_SIZE_OPTIONS: Array<{ value: CtxSizeSetting; label: string }> =
   { value: 32768, label: '32K токенов' },
 ]
 
-/**
- * Разрешение 'auto' в конкретный размер контекста по объёму RAM.
- *
- * Порог с запасом ~2× от веса модели (0.6–0.8 ГБ) плюс KV-кэш: иначе система
- * уходит в swap и декод на CPU просаживается в разы. Большие значения юзер
- * осознанно выбирает вручную — там уже его ответственность за память.
- */
 export function resolveCtxSize(setting: CtxSizeSetting): number {
-  if (setting !== 'auto') return setting
-  const gb = totalmem() / 1024 ** 3
-  if (gb < 8) return 4096
-  if (gb < 16) return 8192
-  if (gb < 32) return 16384
-  return 24576
+  if (typeof setting === 'number' && CTX_SIZE_OPTIONS.some(option => option.value === setting)) return setting
+  return assessAssistantHardware().recommendation?.ctxSize ?? 4096
 }
 
 export function isModelDownloaded(size: ModelSize): boolean {
@@ -94,31 +124,61 @@ export function isModelDownloaded(size: ModelSize): boolean {
   if (!existsSync(p)) return false
   try {
     const st = statSync(p)
-    return st.size > MODELS[size].expectedBytes * 0.9
+    const info = MODELS[size]
+    return info.sha256 ? st.size === info.expectedBytes : st.size > info.expectedBytes * 0.9
   } catch { return false }
 }
 
 export type DownloadProgress = { phase: 'downloading' | 'done' | 'error'; percent: number; bytes: number; error?: string }
 
-const downloads = new Map<ModelSize, { promise: Promise<string>; listeners: Set<(p: DownloadProgress) => void> }>()
-
-export function downloadModel(size: ModelSize, onProgress: (p: DownloadProgress) => void): Promise<string> {
-  const existing = downloads.get(size)
-  if (existing) {
-    existing.listeners.add(onProgress)
-    return existing.promise
-  }
-  const listeners = new Set([onProgress])
-  const promise = downloadModelFile(size, progress => {
-    for (const listener of listeners) {
-      try { listener(progress) } catch { /* progress observers do not own the download */ }
-    }
-  }).finally(() => downloads.delete(size))
-  downloads.set(size, { promise, listeners })
-  return promise
+interface ModelDownload {
+  promise: Promise<string>
+  controller: AbortController
+  listeners: Set<{ onProgress: (p: DownloadProgress) => void }>
 }
 
-async function downloadModelFile(size: ModelSize, onProgress: (p: DownloadProgress) => void): Promise<string> {
+const downloads = new Map<ModelSize, ModelDownload>()
+
+export function downloadModel(size: ModelSize, onProgress: (p: DownloadProgress) => void, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) return Promise.reject(signal.reason)
+  let entry = downloads.get(size)
+  if (entry?.controller.signal.aborted) {
+    // Let the canceled stream remove its temporary file before retrying.
+    return entry.promise.catch(() => undefined).then(() => downloadModel(size, onProgress, signal))
+  }
+  const listener = { onProgress }
+  if (entry) {
+    entry.listeners.add(listener)
+  } else {
+    const controller = new AbortController()
+    const listeners = new Set([listener])
+    const promise = downloadModelFile(size, progress => {
+      for (const subscriber of listeners) {
+        try { subscriber.onProgress(progress) } catch { /* Progress is best effort. */ }
+      }
+    }, controller.signal).finally(() => downloads.delete(size))
+    entry = { promise, controller, listeners }
+    downloads.set(size, entry)
+  }
+  if (!signal) return entry.promise
+  const { listeners, controller, promise } = entry
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      signal.removeEventListener('abort', onAbort)
+      listeners.delete(listener)
+    }
+    const onAbort = () => {
+      cleanup()
+      if (listeners.size === 0) controller.abort()
+      reject(signal.reason)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    void promise.then(value => { cleanup(); resolve(value) }, error => { cleanup(); reject(error) })
+    if (signal.aborted) onAbort()
+  })
+}
+
+async function downloadModelFile(size: ModelSize, onProgress: (p: DownloadProgress) => void, signal: AbortSignal): Promise<string> {
   const info = MODELS[size]
   const dest = getModelPath(size)
   if (isModelDownloaded(size)) {
@@ -129,7 +189,7 @@ async function downloadModelFile(size: ModelSize, onProgress: (p: DownloadProgre
   const request = (url: string, redirects: number): Promise<IncomingMessage> => {
     return new Promise((resolve, reject) => {
       if (redirects > 5) { reject(new Error('Too many redirects')); return }
-      const connection = get(url, { headers: { 'User-Agent': 'SynteeHelper/1.0' } }, (res) => {
+      const connection = get(url, { signal, headers: { 'User-Agent': 'SynteeHelper/1.0' } }, (res) => {
         if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume()
           resolve(request(new URL(res.headers.location, url).href, redirects + 1))
@@ -137,7 +197,7 @@ async function downloadModelFile(size: ModelSize, onProgress: (p: DownloadProgre
         }
         if (res.statusCode !== 200) {
           res.resume()
-          reject(new Error(`HTTP ${res.statusCode} for ${url}`))
+          reject(new Error(`Model download failed (HTTP ${res.statusCode})`))
           return
         }
         resolve(res)
@@ -147,15 +207,29 @@ async function downloadModelFile(size: ModelSize, onProgress: (p: DownloadProgre
     })
   }
   const tmp = dest + '.tmp'
+  const digest = info.sha256 ? createHash('sha256') : null
   let received = 0
+  let lastPercent = -1
+  let lastProgressAt = 0
   try {
     const response = await request(info.url, 0)
     const total = parseInt(response.headers['content-length'] ?? '0', 10) || info.expectedBytes
     response.on('data', (chunk: Buffer) => {
       received += chunk.length
-      onProgress({ phase: 'downloading', percent: Math.min(99, Math.round(received / total * 100)), bytes: received })
+      digest?.update(chunk)
+      const percent = Math.min(99, Math.round(received / total * 100))
+      const now = Date.now()
+      if (percent !== lastPercent && now - lastProgressAt >= 125) {
+        lastPercent = percent
+        lastProgressAt = now
+        onProgress({ phase: 'downloading', percent, bytes: received })
+      }
     })
-    await pipeline(response, createWriteStream(tmp))
+    await pipeline(response, createWriteStream(tmp), { signal })
+    signal.throwIfAborted()
+    if (digest && (received !== info.expectedBytes || digest.digest('hex') !== info.sha256)) {
+      throw new Error('Model download failed integrity verification')
+    }
     if (existsSync(dest)) unlinkSync(dest)
     renameSync(tmp, dest)
     onProgress({ phase: 'done', percent: 100, bytes: received })

@@ -10,46 +10,117 @@ import '../ChatContextMenu/ChatContextMenu.css'
 
 export interface FileTreeContextMenuProps {
   relPath: string | null
+  /** Абсолютный путь из бэкенда (listDirectory/searchFiles отдают entry.path). */
+  absPath?: string | null
+  /** Пункт меню для папки, а не файла. */
+  isDir?: boolean
   workdir: string | null
   pos: MenuPos | null
   onClose: () => void
+  onFileOpen?: () => void
 }
 
-// ── Контекстное меню файла в дереве FileExplorer (правый клик) ─────────
-// Пункты: открыть в просмотре, открыть в проводнике, копировать путь.
-export default function FileTreeContextMenu({ relPath, workdir, pos, onClose }: FileTreeContextMenuProps) {
+/** Разделитель пути по виду workdir (Windows `C:\...` vs POSIX `/...`). */
+function pathSep(base: string): string {
+  if (/^[a-zA-Z]:[\\/]/.test(base) || base.includes('\\')) return '\\'
+  return '/'
+}
+
+/** Абсолютный путь: доверяем бэкенду, иначе собираем платформо-зависимо. */
+function resolveEntryAbsPath(
+  relPath: string,
+  absPath: string | null | undefined,
+  workdir: string | null,
+): string | null {
+  if (absPath) return absPath
+  if (!workdir) return null
+  const sep = pathSep(workdir)
+  const root = workdir.replace(/[\\/]+$/, '')
+  const rel = relPath.split('/').filter(Boolean).join(sep)
+  if (!rel) return workdir
+  return `${root}${sep}${rel}`
+}
+
+// ── Контекстное меню файла/папки в дереве FileExplorer (правый клик) ───
+// Файл: открыть в редакторе, открыть изменения (diff), показать в проводнике,
+// копировать путь / относительный путь.
+// Папка: открыть в проводнике, копировать путь / относительный путь.
+export default function FileTreeContextMenu({
+  relPath,
+  absPath,
+  isDir = false,
+  workdir,
+  pos,
+  onClose,
+  onFileOpen,
+}: FileTreeContextMenuProps) {
   const ref = useRef<HTMLDivElement>(null)
   const addToast = useToast(s => s.add)
 
   useEffect(() => {
-    const handler = (e: MouseEvent) => {
+    if (relPath === null || !pos) return
+    const onDown = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) onClose()
     }
-    document.addEventListener('mousedown', handler)
-    return () => document.removeEventListener('mousedown', handler)
-  }, [onClose])
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [relPath, pos, onClose])
 
-  if (!relPath || !pos || !workdir) return null
+  if (relPath === null || !pos || !workdir) return null
 
   const { openUp, ...menuStyle } = getContextMenuPosition(pos)
+  const fullPath = resolveEntryAbsPath(relPath, absPath, workdir)
 
   const handleOpenInViewer = () => {
-    void useFileTabsStore.getState().openFile(relPath, workdir)
+    if (!isDir) {
+      void useFileTabsStore.getState().openFile(relPath, workdir)
+      onFileOpen?.()
+    }
     onClose()
   }
 
   const handleOpenDiff = () => {
-    void useFileTabsStore.getState().openFileDiff(relPath, workdir)
+    if (!isDir) {
+      void useFileTabsStore.getState().openFileDiff(relPath, workdir)
+      onFileOpen?.()
+    }
     onClose()
   }
 
-  const handleOpenInExplorer = () => {
-    window.syntee.shell.openPath(workdir)
+  // Реальный путь: папка → открыть её в проводнике, файл → показать с
+  // выделением. Раньше всегда открывался корень проекта.
+  const handleReveal = () => {
+    const target = fullPath
+    if (!target) {
+      addToast('Не удалось определить путь', 'error')
+      onClose()
+      return
+    }
+    const call = isDir
+      ? window.syntee.shell.openPath(target)
+      : window.syntee.shell.showItemInFolder(target)
+    Promise.resolve(call)
+      .then((res: unknown) => {
+        // shell:openPath возвращает строку: '' при успехе, текст ошибки иначе.
+        if (typeof res === 'string' && res.length > 0) addToast(res, 'error')
+        else if (res && typeof res === 'object') {
+          const r = res as { success?: boolean; error?: string }
+          if (r.success === false) addToast(r.error || 'Не удалось открыть проводник', 'error')
+        }
+      })
+      .catch(() => addToast('Не удалось открыть проводник', 'error'))
     onClose()
   }
 
   const handleCopyPath = async () => {
-    const fullPath = workdir.replace(/[\\/]+$/, '') + '\\' + relPath.replace(/\//g, '\\')
+    if (!fullPath) return
     try {
       await navigator.clipboard.writeText(fullPath)
       addToast('Путь скопирован', 'success')
@@ -71,7 +142,7 @@ export default function FileTreeContextMenu({ relPath, workdir, pos, onClose }: 
 
   return createPortal(
     <AnimatePresence>
-      {relPath && pos && (
+      {pos && (
         <motion.div
           ref={ref}
           className="chat-ctx-menu"
@@ -81,12 +152,23 @@ export default function FileTreeContextMenu({ relPath, workdir, pos, onClose }: 
           exit={{ opacity: 0, scale: 0.95, y: -4 }}
           transition={{ type: 'spring', stiffness: 500, damping: 32 }}
         >
-          <CtxItem icon="filePen" label="Открыть в редакторе" onClick={handleOpenInViewer} />
-          <CtxItem icon="git" label="Открыть изменения (diff)" onClick={handleOpenDiff} />
-          <div className="ctx-divider" />
-          <CtxItem icon="folder" label="Открыть в проводнике" onClick={handleOpenInExplorer} />
+          <div className="file-ctx-label" title={fullPath ?? relPath}>
+            {relPath || workdir}
+          </div>
+          {!isDir && (
+            <>
+              <CtxItem icon="filePen" label="Открыть в редакторе" onClick={handleOpenInViewer} />
+              <CtxItem icon="git" label="Открыть изменения (diff)" onClick={handleOpenDiff} />
+              <div className="ctx-divider" />
+            </>
+          )}
+          <CtxItem
+            icon="folder"
+            label={isDir ? 'Открыть папку в проводнике' : 'Показать в проводнике'}
+            onClick={handleReveal}
+          />
           <CtxItem icon="copy" label="Копировать путь" onClick={handleCopyPath} />
-          <CtxItem icon="copy" label="Копировать отн. путь" onClick={handleCopyRelPath} />
+          {relPath && <CtxItem icon="copy" label="Копировать отн. путь" onClick={handleCopyRelPath} />}
         </motion.div>
       )}
     </AnimatePresence>,

@@ -1,7 +1,7 @@
 import { app, BrowserWindow, ipcMain } from 'electron'
 import { Worker } from 'worker_threads'
 import { attachBrowserWorkerBroker, disposeBrowserWorkerBroker } from '../../core/agent/browserWorkerBroker'
-import { join } from 'path'
+import { join, resolve } from 'path'
 import type Store from 'electron-store'
 import type { ChatMode } from '../../shared/types'
 import { getToolSchemas } from '../../core/tools'
@@ -89,8 +89,8 @@ function resolveSubagentModelAssignment(
  *                WIP родителя; безопасно только при отсутствии параллелизма.
  * - 'worktree' — отдельный git worktree от HEAD родителя; дельта сливается
  *                обратно через `git apply --3way` после завершения.
- * - 'auto'     — 'worktree' если уже есть pending/running суб-агент на этом
- *                workdir (реальный параллелизм), иначе 'none'.
+ * - 'auto'     — 'worktree' для пишущей роли, если в той же папке уже
+ *                допущен другой пишущий агент, иначе 'none'.
  */
 export type IsolationMode = 'auto' | 'worktree' | 'none'
 
@@ -144,6 +144,8 @@ export interface AgentRecord {
   thinkingMs?: number
   /** Live-статус агента ("Думаю...", "Анализирую...", "Rate limit — жду 3с..."). */
   statusText?: string
+  /** Возможность менять файлы; используется только для auto-изоляции. */
+  writesFiles?: boolean
 }
 
 export interface SubagentContext {
@@ -171,9 +173,20 @@ export interface SubagentContext {
   isolation?: IsolationMode
 }
 
+const SUBAGENT_CANCELLED = 'Суб-агент отменен пользователем'
+const WRITE_TOOLS = new Set(['edit_file', 'write_file', 'run_command'])
+
+function workdirKey(workdir?: string): string {
+  const absolute = resolve(workdir ?? process.cwd())
+  return process.platform === 'win32' ? absolute.toLowerCase() : absolute
+}
+
 class AgentManager {
   private agents = new Map<string, AgentRecord>()
   private workers = new Map<string, Worker>()
+  // Hold global slots through worker startup, termination and worktree merge-back.
+  private admitted = new Map<string, AgentRecord>()
+  private terminating = new Map<string, Promise<void>>()
   /** Throttle: последний broadcast thinking_token (мс). */
   private _lastThinkingBroadcast = 0
   /** Throttle: последний broadcast token (стриминг result). */
@@ -379,7 +392,9 @@ class AgentManager {
     if (!target) return
     const wins = Array.isArray(target) ? target : [target]
     for (const win of wins) {
-      if (!win.isDestroyed()) win.webContents.send(channel, payload)
+      if (!win.isDestroyed()) {
+        try { win.webContents.send(channel, payload) } catch { /* renderer was closed */ }
+      }
     }
   }
 
@@ -414,17 +429,48 @@ class AgentManager {
     ).length
   }
 
-  /**
-   * Число pending+running суб-агентов на данном workdir. Считаем и 'pending'
-   * (между agents.set и переходом в 'running' есть окно) — это закрывает TOCTOU:
-   * второй spawn, проверяя count в той же синхронной секции, где делает set,
-   * видит первого ещё до старта его worker'а.
-   */
-  getRunningCountByWorkdir(workdir: string): number {
-    return this.getAll().filter(a =>
-      (a.status === 'pending' || a.status === 'running') &&
-      a.workdir === workdir
-    ).length
+  /** Auto isolation is a preference, not a launch restriction. */
+  private resolveIsolation(request: IsolationMode, record: AgentRecord): 'worktree' | 'none' {
+    if (request !== 'auto') return request
+    if (!record.workdir || !record.writesFiles) return 'none'
+    const key = workdirKey(record.workdir)
+    return [...this.admitted.values()].some(other => other.writesFiles && workdirKey(other.workdir) === key)
+      ? 'worktree'
+      : 'none'
+  }
+
+  private async prepareWorktree(record: AgentRecord): Promise<void> {
+    if (record.isolationMode !== 'worktree') return
+    if (!record.workdir) {
+      record.isolationMode = 'none'
+      record.isolationFallback = 'not-git'
+      return
+    }
+    try {
+      const info = await createSubagentWorktree(record.workdir, record.id)
+      if (info) {
+        record.worktreeInfo = info
+      } else {
+        record.isolationMode = 'none'
+        record.isolationFallback = 'not-git'
+      }
+    } catch (error) {
+      record.isolationMode = 'none'
+      record.isolationFallback = 'error'
+      console.warn(`[AgentManager] worktree creation failed for ${record.id} (fallback to shared): ${error}`)
+    }
+  }
+
+  private isCancelled(record: AgentRecord): boolean {
+    return record.status === 'cancelled'
+  }
+
+  private stopWorker(id: string, worker: Worker): Promise<void> {
+    disposeBrowserWorkerBroker(worker)
+    this.workers.delete(id)
+    const terminating = worker.terminate().then(() => {}, () => {})
+    this.terminating.set(id, terminating)
+    return terminating
   }
 
   /**
@@ -433,10 +479,14 @@ class AgentManager {
    * не соревновался за index родителя.
    */
   private serializedMerge(workdir: string, info: WorktreeInfo): Promise<import('./WorktreeIsolation').MergeResult> {
-    const prev = this.mergeChain.get(workdir) ?? Promise.resolve()
+    const key = workdirKey(workdir)
+    const prev = this.mergeChain.get(key) ?? Promise.resolve()
     const result = prev.then(() => mergeWorktreeBack(workdir, info))
-    // В цепочку кладём promise без rejection — чтобы один упавший merge не валил всех.
-    this.mergeChain.set(workdir, result.then(() => undefined, () => undefined))
+    const tail = result.then(() => undefined, () => undefined)
+    this.mergeChain.set(key, tail)
+    void tail.then(() => {
+      if (this.mergeChain.get(key) === tail) this.mergeChain.delete(key)
+    })
     return result
   }
 
@@ -508,12 +558,6 @@ class AgentManager {
     role?: string  // §roles — специализация суб-агента (researcher/editor/...)
     onFileSnapshot?: (snapshots: Array<{ path: string; contentBefore: string | null }>) => void
   }): Promise<{ summary: string; error?: string }> {
-    const maxParallel = this.getMaxParallel()
-    const running = this.getRunningCount()
-    if (running >= maxParallel) {
-      return { summary: '', error: `Достигнут лимит параллельных агентов (${maxParallel}). Подождите завершения текущих.` }
-    }
-
     // §roles — роль резолвится ДО модели: role-specific назначение
     // `subagent:<id>` приоритетнее opts.model / generic subagent / main.
     const roleDef = getSubagentRole(opts.role)
@@ -539,22 +583,7 @@ class AgentManager {
       ],
     }
 
-    // Резолвим режим изоляции синхронно — в той же секции, что и agents.set,
-    // чтобы getRunningCountByWorkdir был атомарным с регистрацией записи.
-    // isGitRepo проверяется позже в _runWorker (асинхронно); если не-git —
-    // fallback на 'none' там.
-    const workdir = opts.context?.workdir
-    // Isolation: явный override > context > role default > 'auto'.
-    // Read-only роли (researcher/deep-researcher/reviewer) → 'none' (безопасно),
-    // пишущие (editor/implementer) → 'worktree' (защита от гонок).
-    const isolationRequest: IsolationMode = opts.isolation ?? opts.context?.isolation ?? roleDef.defaultIsolation
-    let isolationMode: 'worktree' | 'none' = 'none'
-    if (isolationRequest === 'worktree') {
-      isolationMode = 'worktree'
-    } else if (isolationRequest === 'auto' && workdir) {
-      isolationMode = this.getRunningCountByWorkdir(workdir) > 0 ? 'worktree' : 'none'
-    }
-
+    const isolationRequest = opts.isolation ?? opts.context?.isolation ?? roleDef.defaultIsolation
     const record: AgentRecord = {
       id: opts.id,
       parentId: opts.parentId,
@@ -567,16 +596,56 @@ class AgentManager {
       result: '',
       summary: '',
       createdAt: Date.now(),
-      workdir,
-      isolationMode,
+      workdir: opts.context?.workdir,
+      isolationMode: 'none',
       role: roleDef.id,
+      writesFiles: !roleDef.allowedTools.length || roleDef.allowedTools.some(tool => WRITE_TOOLS.has(tool)),
     }
 
-    this.agents.set(opts.id, record)
-    this.persist(record)
-    this.broadcast('agent:update', record)
+    this.agents.set(record.id, record)
+    const maxParallel = Math.max(1, Math.floor(this.getMaxParallel()) || 1)
+    if (this.admitted.size >= maxParallel) {
+      record.status = 'error'
+      record.error = `Достигнут глобальный лимит параллельных суб-агентов (${maxParallel}). Повторите вызов после завершения одного из них.`
+      record.finishedAt = Date.now()
+      this.persistNow(record)
+      this.broadcast('agent:update', record)
+      return { summary: '', error: record.error }
+    }
 
-    return this._runWorker(record, subStoreData, opts.context, opts.onFileSnapshot)
+    // Resolve isolation and reserve the slot synchronously: sibling spawns see
+    // this reservation before starting their own setup, without waiting for it.
+    record.isolationMode = this.resolveIsolation(isolationRequest, record)
+    this.admitted.set(record.id, record)
+    record.statusText = 'Подготовка к запуску'
+    try {
+      this.persist(record)
+      this.broadcast('agent:update', record)
+      if (record.isolationMode === 'worktree' && !this.isCancelled(record)) await this.prepareWorktree(record)
+      if (this.isCancelled(record)) return { summary: '', error: SUBAGENT_CANCELLED }
+      return await this._runWorker(record, subStoreData, opts.context, opts.onFileSnapshot)
+    } catch (error) {
+      if (this.isCancelled(record)) return { summary: '', error: SUBAGENT_CANCELLED }
+      const message = error instanceof Error ? error.message : String(error)
+      record.status = 'error'
+      record.statusText = undefined
+      record.error = message
+      record.finishedAt = Date.now()
+      const worker = this.workers.get(record.id)
+      if (worker) await this.stopWorker(record.id, worker)
+      this.resolvers.get(record.id)?.({ summary: '', error: message })
+      await this.finalizeWorktreeOnError(record)
+      this.persistNow(record)
+      this.broadcast('agent:update', record)
+      return { summary: record.summary, error: message }
+    } finally {
+      await this.terminating.get(record.id)
+      this.terminating.delete(record.id)
+      if (this.isCancelled(record) && record.worktreeInfo && record.workdir) {
+        try { await discardWorktree(record.workdir, record.worktreeInfo) } catch { /* noop */ }
+      }
+      this.admitted.delete(record.id)
+    }
   }
 
   private async _runWorker(
@@ -587,38 +656,6 @@ class AgentManager {
   ): Promise<{ summary: string; error?: string }> {
     // §roles — получаем roleDef из record.role (roleDef из spawn здесь не виден).
     const roleDef = getSubagentRole(record.role)
-    // §изоляция — если режим 'worktree', создаём отдельный git worktree ДО старта
-    // worker'а и подменяем workdir. Не-git workdir → fallback на 'none' (shared).
-    // Cancel во время создания: cancel() ставит status='cancelled' синхронно,
-    // здесь мы это видим и делаем discard + return.
-    if (record.isolationMode === 'worktree' && record.workdir) {
-      try {
-        const info = await createSubagentWorktree(record.workdir, record.id)
-        if (info) {
-          record.worktreeInfo = info
-          this.persist(record)
-          this.broadcast('agent:update', record)
-        } else {
-          // не-git → shared, как и без изоляции
-          record.isolationMode = 'none'
-          record.isolationFallback = 'not-git'
-        }
-      } catch (e: any) {
-        // Не удалось создать worktree (git error, нет прав и т.п.) — fallback на
-        // shared, чтобы суб-агент хотя бы запустился. Логируем для диагностики.
-        record.isolationMode = 'none'
-        record.isolationFallback = 'error'
-        this.persist(record)
-        console.warn(`[AgentManager] worktree creation failed for ${record.id} (fallback to shared): ${e.message}`)
-      }
-      // Cancel мог прийти во время await — не стартуем worker, чистим worktree.
-      if (record.status === 'cancelled') {
-        if (record.worktreeInfo) {
-          try { await discardWorktree(record.workdir, record.worktreeInfo) } catch { /* noop */ }
-        }
-        return { summary: '', error: 'Суб-агент отменен пользователем' }
-      }
-    }
     const effectiveWorkdir = record.worktreeInfo?.worktreePath ?? context?.workdir
     // §worktree — маппинг projectRoot → worktreePath для авто-перенаправления
     // путей мутирующих тулов суб-агента (см. Agent.worktreeMap).
@@ -652,7 +689,7 @@ class AgentManager {
     const briefingContinuity = assistantsSettingsSnapshot.enabled && assistantsSettingsSnapshot.briefingEnabled
       ? await getBriefingContinuityWithin(effectiveWorkdir)
       : ''
-    if (record.status === 'cancelled') return { summary: '', error: 'Суб-агент отменен пользователем' }
+    if (this.isCancelled(record)) return { summary: '', error: SUBAGENT_CANCELLED }
 
     return new Promise((resolvePromise) => {
       const workerPath = join(__dirname, 'ai-worker.js')
@@ -724,19 +761,22 @@ class AgentManager {
         record.status = 'error'
         record.error = e.message
         record.finishedAt = Date.now()
-        this.persistNow(record)
-        this.broadcast('agent:update', record)
-        resolve({ summary: '', error: e.message })
+        void this.finalizeWorktreeOnError(record).finally(() => {
+          this.persistNow(record)
+          this.broadcast('agent:update', record)
+          resolve({ summary: record.summary, error: e.message })
+        })
         return
       }
 
+      this.workers.set(record.id, worker)
       attachBrowserWorkerBroker(worker, async (payload, signal) => {
         const { browserManager } = await import('./BrowserManager')
         if (signal.aborted || record.status !== 'running') return { success: false, error: 'Browser run stopped.' }
         return browserManager.execute(record.chatId, { ...payload, action: String(payload.action ?? '') } as Parameters<typeof browserManager.execute>[1], signal)
       })
       record.status = 'running'
-      this.workers.set(record.id, worker)
+      record.statusText = undefined
       // A parent turn must not wait forever for a delegated job. This is an
       // outer safety net; individual tools and the worker still have their
       // own timeouts. Keep it long enough for genuine implementation tasks.
@@ -745,14 +785,10 @@ class AgentManager {
         record.status = 'error'
         record.error = 'Суб-агент превысил общий лимит времени (60 минут)'
         record.finishedAt = Date.now()
-        disposeBrowserWorkerBroker(worker)
-        void worker.terminate().then(async () => {
+        void this.stopWorker(record.id, worker).then(async () => {
           record.summary = buildSubagentSummary(record.result.trim(), undefined)
           if (record.worktreeInfo && record.workdir) await this.finalizeWorktreeOnError(record)
-        }).catch(() => {
-          if (record.worktreeInfo) record.summary += `\nWorktree сохранён: ${record.worktreeInfo.worktreePath}`
         }).finally(() => {
-          this.workers.delete(record.id)
           this.persistNow(record)
           this.broadcast('agent:update', record)
           resolve({ summary: record.summary, error: record.error })
@@ -957,15 +993,14 @@ class AgentManager {
             // §изоляция — предупредить, что суб-агент работал в общей папке
             // проекта (worktree не создался), а не в изолированной копии.
             if (record.isolationFallback) this.appendIsolationFallbackNote(record)
-            this.workers.delete(record.id)
-            disposeBrowserWorkerBroker(worker)
-            worker.terminate()
+            const terminated = this.stopWorker(record.id, worker)
             this.resolvers.delete(record.id)
             // §изоляция — merge-back worktree в родительский workdir (сериализованно
             // per workdir). Отменённый суб-агент уже discard'нут cancel() — не трогаем.
             if (record.worktreeInfo && record.workdir) {
               ;(async () => {
                 try {
+                  await terminated
                   const mergeResult = await this.serializedMerge(record.workdir!, record.worktreeInfo!)
                   onFileSnapshot?.(mergeResult.fileSnapshots)
                   if (!onFileSnapshot) this.appendMergedSnapshots(record.chatId, mergeResult.fileSnapshots)
@@ -1014,9 +1049,7 @@ resolve({ summary: record.summary })
             // родительский агент теряет весь прогресс суб-агента.
             record.summary = buildSubagentSummary(record.result.trim(), msg.agentSummary)
             if (record.isolationFallback) this.appendIsolationFallbackNote(record)
-            this.workers.delete(record.id)
-            disposeBrowserWorkerBroker(worker)
-            worker.terminate()
+            const terminated = this.stopWorker(record.id, worker)
             this.resolvers.delete(record.id)
              // §изоляция — при ошибке суб-агент мог успеть сделать полезные
              // правки (ошибка API на последнем шаге, rate limit и т.п.).
@@ -1025,6 +1058,7 @@ resolve({ summary: record.summary })
              // нет → discard.
              if (record.worktreeInfo && record.workdir) {
                ;(async () => {
+                 await terminated
                  await this.finalizeWorktreeOnError(record)
                  this.persistNow(record)
                  this.broadcast('agent:update', record)
@@ -1305,13 +1339,12 @@ resolve({ summary: record.summary, error: record.error })
         record.status = 'error'
         record.error = e.message
         record.finishedAt = Date.now()
-        this.workers.delete(record.id)
-        disposeBrowserWorkerBroker(worker)
-        worker.terminate()
+        const terminated = this.stopWorker(record.id, worker)
         // §изоляция — при crash worker'а правки не выбрасываем молча:
         // есть изменения → сохраняем worktree + note в summary.
         if (record.worktreeInfo && record.workdir) {
           ;(async () => {
+            await terminated
             await this.finalizeWorktreeOnError(record)
             this.persistNow(record)
             this.broadcast('agent:update', record)
@@ -1351,33 +1384,20 @@ resolve({ summary: '', error: e.message })
   }
 
   cancel(id: string) {
-    const worker = this.workers.get(id)
     const record = this.agents.get(id)
-    if (worker) {
-      disposeBrowserWorkerBroker(worker)
-      try { worker.postMessage({ type: 'abort_run' }) } catch { /* worker already stopped */ }
-      worker.terminate()
-      this.workers.delete(id)
-    }
-    if (record) {
-      // The outer timeout also checks status, so cancellation is idempotent.
+    if (record && (record.status === 'pending' || record.status === 'running')) {
       record.status = 'cancelled'
+      record.statusText = undefined
       record.finishedAt = Date.now()
+      const worker = this.workers.get(id)
+      if (worker) {
+        try { worker.postMessage({ type: 'abort_run' }) } catch { /* worker already stopped */ }
+        this.stopWorker(id, worker)
+      }
       this.persistNow(record)
       this.broadcast('agent:update', record)
-      // §изоляция — discard worktree при cancel. Если worktree ещё создаётся
-      // (record.worktreeInfo не установлен), discard сделает _runWorker по
-      // проверке status === 'cancelled'. Идемпотентен — двойной discard безопасен.
-      if (record.worktreeInfo && record.workdir) {
-        ;(async () => {
-          try { await discardWorktree(record.workdir!, record.worktreeInfo!) } catch { /* noop */ }
-        })()
-      }
-    }
-    const resolver = this.resolvers.get(id)
-    if (resolver) {
-      this.resolvers.delete(id)
-      resolver({ summary: '', error: 'Суб-агент отменен пользователем' })
+      // During setup the spawn itself sees cancellation and discards the worktree.
+      this.resolvers.get(id)?.({ summary: '', error: SUBAGENT_CANCELLED })
     }
     for (const child of this.getChildren(id)) {
       this.cancel(child.id)
@@ -1397,6 +1417,17 @@ resolve({ summary: '', error: e.message })
     let cancelled = 0
     for (const [id, record] of [...this.agents]) {
       if (record.chatId !== chatId) continue
+      if (record.status !== 'running' && record.status !== 'pending') continue
+      this.cancel(id)
+      cancelled++
+    }
+    return cancelled
+  }
+
+  /** Останавливает всех живых агентов, включая тех, кто ещё запускается. */
+  cancelAll(): number {
+    let cancelled = 0
+    for (const [id, record] of [...this.agents]) {
       if (record.status !== 'running' && record.status !== 'pending') continue
       this.cancel(id)
       cancelled++

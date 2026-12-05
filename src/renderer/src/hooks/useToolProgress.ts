@@ -214,7 +214,7 @@ export function useToolProgress() {
         if (buf.flushTimer !== null) { clearTimeout(buf.flushTimer); buf.flushTimer = null }
         drainBufs(chatId)
 
-        const newStep: ToolStep = {
+        let newStep: ToolStep = {
           id: uuid(), type: 'tool_call' as const,
           toolName: step.toolName, toolArgs: step.toolArgs,
           content: step.content, success: step.success,
@@ -222,9 +222,9 @@ export function useToolProgress() {
           callId: step.callId,
           serverName: step.serverName,
         }
-        buf.steps.push(newStep)
-
-        // Заменяем pending-карточку in-place. Сначала по pendingCallId
+        // Заменяем pending-карточку in-place, сохраняя её UI-идентичность.
+        // callId по-прежнему берём из реального вызова для результата/отмены.
+        // Сначала по pendingCallId
         // (точный ключ), затем — если pendingCallId не совпал — по
         // toolName в последней итерации, чтобы не плодить дубль
         // (раньше при несовпадении создавалась вторая итерация, а
@@ -232,9 +232,11 @@ export function useToolProgress() {
         let replacedPending = false
         if (step.pendingCallId) {
           const itersForReplace = buf.iters.map(iter => {
-            const stepIdx = iter.steps.findIndex(s => s.type === 'tool_call' && s.callId === step.pendingCallId)
+            if (replacedPending) return iter
+            const stepIdx = iter.steps.findIndex(s => s.type === 'tool_call' && s.pending && s.callId === step.pendingCallId)
             if (stepIdx === -1) return iter
             replacedPending = true
+            newStep = { ...newStep, id: iter.steps[stepIdx].id }
             const nextSteps = [...iter.steps]
             nextSteps[stepIdx] = newStep
             return { ...iter, steps: nextSteps }
@@ -252,6 +254,7 @@ export function useToolProgress() {
               s.type === 'tool_call' && s.toolName === step.toolName && s.pending
             )
             if (stepIdx !== -1) {
+              newStep = { ...newStep, id: last.steps[stepIdx].id }
               const nextSteps = [...last.steps]
               nextSteps[stepIdx] = newStep
               buf.iters = [...buf.iters.slice(0, -1), { ...last, steps: nextSteps }]
@@ -280,6 +283,7 @@ export function useToolProgress() {
           }
           buf.iters = newIters
         }
+        buf.steps.push(newStep)
         buf.text = ''
         buf.thinking = ''
         buf.thinkingMs = undefined

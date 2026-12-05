@@ -19,24 +19,31 @@ import { getCatalogModel } from '../tokens/modelCatalog'
 
 import { getContextLimit } from '../tokens/ModelContextLimits'
 import { BUILTIN_MODELS } from '../../shared/data/builtinModels'
+import { DEFAULT_SETTINGS } from '../../shared/constants'
 import { getGatewayModelsCache, GATEWAY_PROVIDER_ID } from '../tokens/gatewayModelsCache'
 import type { ModelMeta, ModelAssignment } from '../../shared/types'
 
-export function getModelContextWindow(storeData: Record<string, unknown>, role: 'main' | 'subagent' = 'main'): number {
+export function getModelContextWindow(
+  storeData: Record<string, unknown>,
+  role: 'main' | 'subagent' = 'main',
+  requested?: { modelId: string; providerId?: string },
+): number {
   const assignments = storeData.modelAssignments as ModelAssignment[] | undefined
   // Суб-агент может иметь свою модель — если она не назначена, поведение
   // совпадает с AIClient.chatWithTools (fallback на 'main').
   const roleAssignment = role === 'subagent' ? assignments?.find(a => a.role === 'subagent') : undefined
-  const mainAssignment = (roleAssignment?.modelId ? roleAssignment : assignments?.find(a => a.role === 'main'))
-  if (!mainAssignment?.modelId) return 128_000
-
-  const modelId = mainAssignment.modelId
-  const providerId = mainAssignment.providerId ?? ''
+  const mainAssignment = assignments?.find(a => a.role === 'main')
+  const assignment = roleAssignment?.modelId ? roleAssignment : mainAssignment
+  const legacySubagentModel = role === 'subagent' ? storeData.subagentModel as string | undefined : undefined
+  const modelId = requested?.modelId || roleAssignment?.modelId || legacySubagentModel
+    || mainAssignment?.modelId || (storeData.mainModel as string | undefined) || DEFAULT_SETTINGS.mainModel
+  const providerId = requested ? requested.providerId ?? '' : legacySubagentModel && !roleAssignment?.modelId
+    ? roleAssignment?.providerId ?? '' : assignment?.providerId ?? ''
 
   // 1. Кастомные модели — пользователь мог задать явно
   const customModels = storeData.customModels as ModelMeta[] | undefined
-  const custom = customModels?.find(m => m.id === modelId)
-  if (custom?.contextWindow && custom.contextWindow > 0) return custom.contextWindow
+  const custom = customModels?.find(m => m.id === modelId && m.providerId === providerId)
+  if (custom?.contextWindow && Number.isFinite(custom.contextWindow) && custom.contextWindow > 0) return custom.contextWindow
 
   // 2. Модели Syntee-Gateway + каталог models.dev — берём МАКСИМУМ.
   // Gateway отдаёт max_tokens (часто это output-лимит, а не контекстное окно),
@@ -84,6 +91,8 @@ export interface ContextSettings {
 
   // Token counter
   tokenCounterEnabled: boolean
+  /** Load large MCP tool catalogues on demand. */
+  deferredMcpTools: boolean
 
   // Diff journal
   diffJournalEnabled: boolean
@@ -102,6 +111,7 @@ export const DEFAULT_CONTEXT_SETTINGS: ContextSettings = {
   rollingKeepLast: 20,         // было 12 — больше свежей истории
   contextLimitTokens: 200_000,
   tokenCounterEnabled: true,
+  deferredMcpTools: true,
   diffJournalEnabled: true,
   diffJournalLines: 15,        // было 5 — больше деталей о правках в рабочей памяти
   fileMapEnabled: true,
@@ -109,7 +119,7 @@ export const DEFAULT_CONTEXT_SETTINGS: ContextSettings = {
 
 export function getContextSettings(input: Record<string, unknown> | Partial<ContextSettings>): ContextSettings {
   const rec = input as Record<string, unknown>
-  const saved = ('toolTruncEnabled' in rec || 'rollingEnabled' in rec || 'tokenCounterEnabled' in rec)
+  const saved = ('toolTruncEnabled' in rec || 'rollingEnabled' in rec || 'tokenCounterEnabled' in rec || 'deferredMcpTools' in rec)
     ? rec as Partial<ContextSettings>
     : (rec['contextSettings'] ?? {}) as Partial<ContextSettings>
   return { ...DEFAULT_CONTEXT_SETTINGS, ...saved }
@@ -134,9 +144,10 @@ export interface ChatMessage {
   /** Visual tool-result sources; hydrated only at the agent request boundary. */
   imagePaths?: string[]
   /** Джанитор заменил content резюме/свёрткой — точного контента здесь больше
-   *  нет. rereadGuard не считает такое сообщение «контентом в контексте»,
-   *  иначе модель запрещали перечитывать то, что джанитор сжал. */
+   *  нет. Точный текст можно получить через recall или новым чтением. */
   janitorCollapsed?: boolean
+  /** Failed, visual or diff results must retain their exact contents. */
+  janitorProtected?: boolean
   tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>
   tool_call_id?: string
   name?: string

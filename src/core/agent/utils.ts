@@ -449,6 +449,9 @@ export function getToolErrorHint(toolName: string, error: string): string {
     return '\n\n[Hint: путь не существует. Используй find_files чтобы найти правильный путь.]'
   }
   if (toolName === 'run_command') {
+    if (matchAny('stopped by user', 'остановлена пользователем')) {
+      return '\n\n[Hint: команду остановил пользователь. Не перезапускай её без явной просьбы — уточни, что делать дальше, или продолжи другим шагом.]'
+    }
     if (matchAny('not recognized', 'command not found', 'не распознан', 'не является внутренней или внешней')) {
       return '\n\n[Hint: команда не найдена. Проверь что она установлена, или используй известную альтернативу.]'
     }
@@ -456,7 +459,7 @@ export function getToolErrorHint(toolName: string, error: string): string {
       return '\n\n[Hint: нет прав. Возможно нужен другой путь, запуск от администратора, или файл занят другим процессом.]'
     }
     if (matchAny('timed out', 'timeout', 'превысил таймаут', 'превысила таймаут', 'timeout:', 'процесс убит')) {
-      return '\n\n[Hint: команда превысила таймаут. Передай большее значение timeout (120/300) или разбей на более короткие шаги.]'
+      return '\n\n[Hint: команда превысила таймаут (по умолчанию 900с). Если нужно больше — передай явный timeout, либо разбей работу на более короткие шаги.]'
     }
     if (matchAny('ebusy', 'resource busy', 'занят другим процессом')) {
       return '\n\n[Hint: файл/ресурс занят другим процессом. Закрой редактор/приложение которое держит файл, и повтори.]'
@@ -478,19 +481,6 @@ export function getToolErrorHint(toolName: string, error: string): string {
     return '\n\n[Hint: диагностическая команда упала — проверка не отработала. Запусти run_command "npx tsc --noEmit" вручную чтобы увидеть причину.]'
   }
   return ''
-}
-
-export function isSequentialTool(name: string): boolean {
-  // run_command — sequential: lastShellCwd это shared state, и при
-  // Promise.all параллельные команды читают/пишут его одновременно
-  // (cd project + npm test в одном раунде → npm test запустится в wrong cwd).
-  // run_command вернули в sequential: lastShellCwd — shared state, и при
-  // Promise.all параллельные команды читают/пишут его одновременно
-  // (cd project + npm test в одном раунде → npm test в wrong cwd).
-  return name === 'write_file' ||
-    name === 'edit_file' ||
-    name === 'manage_chats' ||
-    name === 'run_command'
 }
 
 export function stableStringify(value: unknown): string {

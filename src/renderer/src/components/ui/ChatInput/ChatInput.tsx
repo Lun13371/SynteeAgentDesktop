@@ -878,7 +878,7 @@ function ChatInput({
   // чат → tabActions.selectChat (глобальный мост ChatPage), проект → самый
   // свежий чат проекта. Превью-модалка чатам/проектам не подходит (нет path).
   const handleChipPreview = useCallback((a: Attachment) => {
-    if (a.kind === 'mcp') return
+    if (a.kind === 'mcp' || a.kind === 'plugin') return
     if (a.kind === 'chat' && a.chatId) {
       tabActions.selectChat?.(a.chatId)
       return
@@ -918,6 +918,43 @@ function ChatInput({
       kind: 'mcp',
       name: server.name,
       mcpServerId: server.id,
+      source: 'mention',
+      attachedAt: Date.now(),
+    }
+    onAttachmentsChange?.([...attachments, att])
+    editorApiRef.current?.insertAttachmentAtCaret(att)
+    return true
+  }, [attachments, maxAttachments, onAttachmentsChange])
+
+  // ── Прикрепление скилла из плюс-панели ──
+  // Чип kind='skill': main инжектит инструкции в контекст этого запроса
+  // (one-shot — skillsState/scope не меняются).
+  const handleMenuAttachSkill = useCallback((skill: { id: string; name: string }): boolean => {
+    if (attachments.length >= maxAttachments) return false
+    if (attachments.some(a => a.kind === 'skill' && a.skillId === skill.id)) return false
+    const att: Attachment = {
+      id: crypto.randomUUID(),
+      kind: 'skill',
+      name: skill.name,
+      skillId: skill.id,
+      source: 'mention',
+      attachedAt: Date.now(),
+    }
+    onAttachmentsChange?.([...attachments, att])
+    editorApiRef.current?.insertAttachmentAtCaret(att)
+    return true
+  }, [attachments, maxAttachments, onAttachmentsChange])
+
+  // ── Прикрепление плагина из плюс-панели ──
+  // Чип kind='plugin': main инжектит описание плагина и его тулы в этот запрос.
+  const handleMenuAttachPlugin = useCallback((plugin: { id: string; name: string }): boolean => {
+    if (attachments.length >= maxAttachments) return false
+    if (attachments.some(a => a.kind === 'plugin' && a.pluginId === plugin.id)) return false
+    const att: Attachment = {
+      id: crypto.randomUUID(),
+      kind: 'plugin',
+      name: plugin.name,
+      pluginId: plugin.id,
       source: 'mention',
       attachedAt: Date.now(),
     }
@@ -1159,8 +1196,7 @@ function ChatInput({
 
   return (
     // Контейнер .chat-input-wrap абсолютно позиционирован (bottom:0).
-    // .chat-input-main — бейджи + инпут. Todo-план вынесен наверх чата
-    // в отдельный компонент LiveTodoBar (в ChatPage).
+    // .chat-input-main — бейджи + инпут.
     <div
       className={`chat-input-wrap ${isIncognito ? 'chat-input-wrap--incognito' : ''}`}>
 
@@ -1309,6 +1345,8 @@ function ChatInput({
             maxAttachments={maxAttachments}
             onAttachItem={handleMenuAttach}
             onAttachMcp={handleMenuAttachMcp}
+            onAttachSkill={handleMenuAttachSkill}
+            onAttachPlugin={handleMenuAttachPlugin}
             customCommands={customCommands}
             onInsertCommand={selectCommand}
             orchestrationActive={!!orchestration}

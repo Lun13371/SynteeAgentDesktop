@@ -49,7 +49,17 @@ interface TokenResponse {
 }
 
 export class GatewayAuthError extends Error {
-  constructor(message: string, public statusCode: number = 401) {
+  /**
+   * true — сервер однозначно отверг refresh-токен (сессия реально кончилась,
+   * нужен повторный вход). false — токен просто не приняли в конкретном
+   * запросе (401/403 на endpoint'е): это НЕ повод стирать сохранённую сессию,
+   * сеть/сервис могут быть временно недоступны.
+   */
+  constructor(
+    message: string,
+    public statusCode: number = 401,
+    public sessionInvalid: boolean = false,
+  ) {
     super(message)
     this.name = 'GatewayAuthError'
   }
@@ -196,7 +206,7 @@ const makeHeaders = (token: string | null): Record<string, string> => {
       }
     } else if (refreshResult.kind === 'invalid') {
       clearTokens()
-      throw new GatewayAuthError('Session expired', refreshResult.statusCode)
+      throw new GatewayAuthError('Session expired', refreshResult.statusCode, true)
     } else {
       // Временная ошибка gateway: токены сохраняем, вызывающий код сможет
       // открыть приложение в offline/degraded режиме и повторить запрос.
@@ -247,7 +257,40 @@ export async function exchangeDesktopCode(code: string): Promise<TokenResponse> 
 }
 
 export async function getMe(): Promise<GatewayUser> {
-  return request<GatewayUser>('/api/user/auth/me')
+  const user = await request<GatewayUser>('/api/user/auth/me')
+  setCachedMe(user)
+  return user
+}
+
+// ── Кэш последнего успешного профиля ────────────────────────────────────
+// Нужен, чтобы при обрыве сети/падении gateway UI не терял имя, аватар и
+// роль пользователя: auth:me отдаёт этот снимок со статусом 'unavailable'
+// вместо null (null в renderer'е выглядит как выход из аккаунта).
+const ME_CACHE_KEY = 'gatewayMeCache'
+
+export function getCachedMe(): GatewayUser | null {
+  try {
+    const cached = store.get(ME_CACHE_KEY) as GatewayUser | undefined
+    return cached && typeof cached === 'object' && typeof cached.id === 'string' ? cached : null
+  } catch {
+    return null
+  }
+}
+
+function setCachedMe(user: GatewayUser): void {
+  try {
+    store.set(ME_CACHE_KEY, user)
+  } catch {
+    /* кэш профиля — не критично */
+  }
+}
+
+export function clearCachedMe(): void {
+  try {
+    store.delete(ME_CACHE_KEY)
+  } catch {
+    /* no-op */
+  }
 }
 
 export async function updateProfile(payload: {
@@ -255,7 +298,9 @@ export async function updateProfile(payload: {
   avatar_url?: string | null
   username?: string
 }): Promise<GatewayUser> {
-  return request<GatewayUser>('/api/user/auth/me', { method: 'PATCH', body: payload })
+  const user = await request<GatewayUser>('/api/user/auth/me', { method: 'PATCH', body: payload })
+  setCachedMe(user)
+  return user
 }
 
 export interface CheckUsernameResponse {

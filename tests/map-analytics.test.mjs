@@ -117,6 +117,28 @@ test('findPath — путь через цепочку и уверенность 
   assert.equal(res.confidence, 0.6)
 })
 
+test('findPath — прямой путь помечен directed, все шаги forward', () => {
+  const api = loadAnalytics(EDGES, [A, B, C, X, Y, PUSH, FILE, PKG])
+  const res = api.findPath(P, A.id, C.id)
+  assert.equal(res.directed, true, 'A действительно вызывает C через цепочку')
+  assert.deepEqual(res.hops.map(h => h.direction), ['forward', 'forward', 'forward'])
+  assert.equal(res.hops[1].edge.fromNode, A.id)
+  assert.equal(res.hops[1].edge.toNode, B.id)
+})
+
+test('findPath — обратный путь не выдаёт себя за вызов: reverse-шаги и реальные концы ребра', () => {
+  const api = loadAnalytics(EDGES, [A, B, C, X, Y, PUSH, FILE, PKG])
+  const back = api.findPath(P, C.id, A.id)
+  assert.equal(back.found, true, 'достижимость есть')
+  assert.equal(back.directed, false, 'но это НЕ цепочка вызовов C → A')
+  assert.deepEqual(back.hops.map(h => h.direction), ['forward', 'reverse', 'reverse'])
+  // Ребро hop'а описано в своём направлении: B вызывает C, а не наоборот.
+  assert.equal(back.hops[1].edge.fromNode, B.id)
+  assert.equal(back.hops[1].edge.toNode, C.id)
+  assert.equal(back.hops[2].edge.fromNode, A.id)
+  assert.equal(back.hops[2].edge.toNode, B.id)
+})
+
 test('findPath — нет пути при ограничении по типам рёбер', () => {
   const api = loadAnalytics(EDGES, [A, B, C, X, Y, PUSH, FILE, PKG])
   const res = api.findPath(P, A.id, C.id, { relations: ['references'] })
@@ -323,10 +345,12 @@ test('trimToBudget — режет по токенам и честно пишет
     '../logger': { log: () => {} },
   })
   const lines = Array.from({ length: 200 }, (_, i) => `line ${i} ${'x'.repeat(60)}`)
-  const out = api.trimToBudget(lines, 100) // 100 токенов ≈ 350 символов
-  assert.ok(out.length < lines.join('\n').length, 'ответ урезан')
+  const out = api.trimToBudget(lines, 100)
+  assert.ok(out.length <= 300, 'подвал входит в бюджет')
   assert.match(out, /trimmed \d+ lines by budget/, 'подвал говорит, сколько строк ушло')
 
   const small = api.trimToBudget(['a', 'b'], 2000)
   assert.equal(small, 'a\nb', 'маленький ответ не трогаем')
+  assert.ok(api.trimToBudget(lines, Number.MAX_VALUE).length <= 12_000, 'параметр не снимает защитный предел')
+  assert.equal(api.trimToBudget(lines, undefined), api.trimToBudget(lines, 900), 'некорректный бюджет получает дефолт')
 })

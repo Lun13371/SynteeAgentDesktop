@@ -185,6 +185,12 @@ export function runIncrementalMigrations(db: Database.Database): void {
     db.prepare(`ALTER TABLE chat_draft_attachments ADD COLUMN mcp_server_id TEXT`).run()
   }
 
+  // plugin_id — прикреплённый к сообщению плагин (kind='plugin'): id плагина из
+  // PluginManager; main инжектит его описание и тулы в контекст запроса.
+  if (!cdaCols.find(c => c.name === 'plugin_id')) {
+    db.prepare(`ALTER TABLE chat_draft_attachments ADD COLUMN plugin_id TEXT`).run()
+  }
+
   // ── Notes: фича удалена (UI-панель, IPC, manage_notes-тул) ────────────────
   // Таблица дропается идемпотентно: на новой БД — no-op, на старой —
   // освобождает данные, которые больше никто не читает.

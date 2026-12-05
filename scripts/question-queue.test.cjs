@@ -91,8 +91,12 @@ assert.doesNotMatch(source, /setPending\(/, 'один слот (setPending) не
 // 7. Main снимает висящие вопросы при Стопе — иначе панель висит с мёртвым
 //    вопросом, а ответ уходит в убитый воркер.
 const chatIpc = fs.readFileSync(path.join(__dirname, '../src/main/ipc/chat.ipc.ts'), 'utf8')
-assert.match(chatIpc, /function dismissPendingQuestions/)
-assert.match(chatIpc, /dismissPendingQuestions\(win, run\)/)
-assert.match(chatIpc, /agent:question:dismiss/)
+const runSupport = fs.readFileSync(path.join(__dirname, '../src/main/ipc/chatRunSupport.ts'), 'utf8')
+const sendEngine = fs.readFileSync(path.join(__dirname, '../src/main/ipc/chatSendEngine.ts'), 'utf8')
+assert.match(chatIpc, /dismissPendingInteractions\(win, run\)/)
+assert.match(sendEngine, /dismissPendingInteractions\(win, run\)/)
+assert.match(runSupport, /agent:question:dismiss/)
+assert.match(runSupport, /agent:confirm:dismiss/)
+assert.match(runSupport, /confirmCallbacks\.delete\(reqId\)/)
 
 console.log('QuestionPanel queue regressions passed')

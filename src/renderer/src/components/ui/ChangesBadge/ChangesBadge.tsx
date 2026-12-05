@@ -150,17 +150,13 @@ export default function ChangesBadge({ chatId, changes, live = false }: ChangesB
     }, HOVER_CLOSE_DELAY)
   }, [])
 
-  // ── Открытие правой панели «Сессия» ──
-  // Клик по бейджу / строке файла / кнопке «Открыть в панели».
-  // focusSessionChanges инкрементит nonce — SessionChangesPanel по нему
-  // перезагружает последний чекпоинт с правками и выделяет файл (если передан).
   const openChangesPanel = useCallback((filePath?: string) => {
     close()
-    useUIStore.getState().focusSessionChanges(filePath ?? null)
+    useUIStore.getState().setSessionFocus({ chatId, userMessageId: changes.userMessageId, filePath })
     useRightPanelTabsStore.getState().openPanel('session')
     useUIStore.getState().setAgentPanelTab('session')
     useUIStore.getState().setAgentPanelOpen(true)
-  }, [close])
+  }, [chatId, changes.userMessageId, close])
 
   const handleClick = useCallback(() => {
     openChangesPanel()

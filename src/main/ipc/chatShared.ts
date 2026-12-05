@@ -119,6 +119,7 @@ export interface ActiveRun {
   // чтобы при Стопе/краше снять висящий вопрос из QuestionPanel и удалить
   // ipcMain-листенер (иначе ответ пользователя уходил бы в мёртвый воркер).
   pendingQuestions?: Set<string>
+  pendingConfirms?: Set<string>
   // ── Единое зеркало ephemeral live-состояния ──────────────────────────
   // Накапливается параллельно с webContents.send в IPC-хендлерах событий
   // от worker'а (tool_progress, spawn_agent, и любые будущие ephemeral-блоки).
@@ -189,13 +190,6 @@ export interface QueuedSend {
   meta: QueueItemMeta
 }
 export const chatQueues = new Map<string, Array<QueuedSend>>()
-
-// Auto-recall dedup: chatId → Set ключей уже инжектированных результатов.
-// Предотвращает повторную инжекцию тех же memory/graph/message результатов
-// на follow-up сообщениях в том же топике — экономит ~60-80% токенов на
-// типичном диалоге. Сбрасывается при компакции (модель теряет старый контекст)
-// и при удалении чата.
-export const autoRecallInjectedKeys = new Map<string, Set<string>>()
 
 // Фаза 3: Idle-timer для memory extraction. После каждого chat:send
 // ставим setTimeout на 10 минут — если за это время не было нового

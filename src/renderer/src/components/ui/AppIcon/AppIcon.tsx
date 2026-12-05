@@ -20,6 +20,7 @@ Droplets,
   Radio,
   Flame,
   PaintBucket, Sun, MoonStar, CloudFog, Shell,
+  WifiOff,
   type LucideProps,
 } from 'lucide-react'
 import './AppIcon.css'
@@ -98,6 +99,7 @@ const ICONS = {
   sun: Sun,
   moonStar: MoonStar,
   cloudFog: CloudFog,
+  wifiOff: WifiOff,
   shell: Shell,
   // Статистика (Настройки → Статистика)
   chart: BarChart3,

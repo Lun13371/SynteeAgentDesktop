@@ -5,15 +5,14 @@
  * Использует js-tiktoken (cl100k_base) с кэшированным энкодером.
  *
  * Реальные usage-данные от провайдера имеют приоритет над tiktoken-оценкой.
- * Сессионная стоимость накапливается в памяти (живёт пока жив процесс).
  */
 
 import { getEncoding } from 'js-tiktoken'
-import { getCatalogModel } from './modelCatalog'
+import { getExactCatalogModel } from './modelCatalog'
 import { getGatewayModelsCache, GATEWAY_PROVIDER_ID } from './gatewayModelsCache'
 import { BUILTIN_MODELS } from '../../shared/data/builtinModels'
 import { IMAGE_TOKEN_COST } from '../../shared/imageFormat'
-import { getModelPrice as getModelPriceStatic, type ModelPrice } from './ModelPricing'
+import type { ModelPrice } from './ModelPricing'
 import { API_OVERHEAD_TOKENS, contextPct, contextStatus } from '../../shared/contextUsage'
 import type { ModelMeta } from '../../shared/types'
 
@@ -110,31 +109,6 @@ function countImageParts(content: MessageLike['content']): number {
 }
 
 /**
- * Полная оценка токенов массива сообщений с учётом структуры tool_calls.
- *
- * Раньше считался только `m.content + 4` — токены tool_calls (function.name,
- * JSON arguments), tool_call_id и name терялись. На длинных tool-раундах
- * это занижало оценку на сотни токенов и вызывало рассинхрон между
- * эмиттерами (live-оценка занижала, реальный usage от провайдера — нет).
- *
- * Теперь единая функция используется всеми эмиттерами context_usage.
- */
-function estimateMessageTokens(m: MessageLike): number {
-  const contentStr = typeof m.content === 'string' ? m.content : (Array.isArray(m.content) ? m.content.map(p => 'text' in p ? (p as { text: string }).text : '').join('') : '')
-  let n = estimateTokens(contentStr || '') + 4 // +4 служебных (role/разделители)
-  n += countImageParts(m.content) * IMAGE_TOKEN_COST
-  if (m.tool_calls && Array.isArray(m.tool_calls)) {
-    for (const tc of m.tool_calls as Array<Record<string, unknown>>) {
-      try { n += estimateTokens(JSON.stringify(tc)) } catch { /* ok */ }
-    }
-  }
-  if (m.tool_call_id) n += estimateTokens(m.tool_call_id)
-  if (m.name) n += estimateTokens(m.name)
-  n += thinkingTokens(m)
-  return n
-}
-
-/**
  * Reasoning одного сообщения — как список строк, которые РЕАЛЬНО попадают
  * в счёт провайдера.
  *
@@ -165,58 +139,24 @@ function reasoningParts(m: MessageLike): string[] {
   return []
 }
 
-function thinkingTokens(m: MessageLike): number {
-  let n = 0
-  for (const part of reasoningParts(m)) n += estimateTokens(part)
-  return n
-}
-
-/**
- * FNV-1a 32-bit: идентичность огромного base64 без материализации копии строки.
- * Раньше fingerprint содержал `JSON.stringify(image_url)` целиком — для 5 МБ
- * картинки это 5 МБ ключа в LRU-кэше на каждое сообщение.
- */
-function hashString(value: string): string {
-  let hash = 0x811c9dc5
-  for (let i = 0; i < value.length; i++) {
-    hash ^= value.charCodeAt(i)
-    hash = Math.imul(hash, 0x01000193) >>> 0
-  }
-  return `${value.length.toString(36)}:${hash.toString(36)}`
-}
-
-/** Stable message-level fingerprint; bounded cache avoids retaining message objects. */
-function messageTokenFingerprint(m: MessageLike): string {
-  let content = ''
-  if (typeof m.content === 'string') content = m.content
-  else if (Array.isArray(m.content)) {
-    content = m.content.map(p => {
-      let image = ''
-      if (p.image_url) {
-        const url = typeof p.image_url === 'object' && p.image_url !== null && 'url' in p.image_url
-          ? String((p.image_url as { url?: unknown }).url ?? '')
-          : String(p.image_url)
-        image = hashString(url)
-      }
-      return `${p.type}:${p.text ?? ''}:${image}`
-    }).join('|')
-  }
-  let toolCalls = ''
-  try { toolCalls = m.tool_calls ? JSON.stringify(m.tool_calls) : '' } catch { toolCalls = String(m.tool_calls) }
-  return JSON.stringify([2, m.role, content, toolCalls, m.tool_call_id ?? '', m.name ?? '', m.reasoning_content, m.thinking_blocks])
-}
-
-function getCachedMessageTokens(m: MessageLike): number {
-  const fingerprint = messageTokenFingerprint(m)
+function lookupMessageTokens(fingerprint: string): number | undefined {
   const cached = _messageTokenCache.get(fingerprint)
   if (cached) {
     _messageTokenCache.delete(fingerprint)
     _messageTokenCache.set(fingerprint, cached)
     return cached.tokens
   }
-  const tokens = estimateMessageTokens(m)
+  return undefined
+}
+
+function cacheMessageTokens(fingerprint: string, tokens: number): void {
   const bytes = _utf8Encoder.encode(fingerprint).byteLength
   if (bytes <= MESSAGE_TOKEN_CACHE_MAX_BYTES) {
+    const existing = _messageTokenCache.get(fingerprint)
+    if (existing) {
+      _messageTokenCache.delete(fingerprint)
+      _messageTokenCacheBytes -= existing.bytes
+    }
     while (_messageTokenCache.size >= MESSAGE_TOKEN_CACHE_MAX_ENTRIES || _messageTokenCacheBytes + bytes > MESSAGE_TOKEN_CACHE_MAX_BYTES) {
       const oldest = _messageTokenCache.keys().next().value
       if (oldest === undefined) break
@@ -227,11 +167,19 @@ function getCachedMessageTokens(m: MessageLike): number {
     _messageTokenCache.set(fingerprint, { tokens, bytes })
     _messageTokenCacheBytes += bytes
   }
+}
+
+function estimateMessageTokens(message: MessageLike): number {
+  const { parts, overhead, key } = messageTokenInputs(message)
+  const cached = lookupMessageTokens(key)
+  if (cached !== undefined) return cached
+  const tokens = parts.reduce((sum, text) => sum + estimateTokens(text), overhead)
+  cacheMessageTokens(key, tokens)
   return tokens
 }
 
 export function estimateMessagesTokensFull(messages: Array<MessageLike>): number {
-  return messages.reduce((sum, m) => sum + getCachedMessageTokens(m), 0)
+  return messages.reduce((total, message) => total + estimateMessageTokens(message), 0)
 }
 
 /** Тонкая обёртка над estimateMessagesTokensFull (обратная совместимость). */
@@ -279,13 +227,24 @@ function messageTokenParts(m: MessageLike): string[] {
   const parts: string[] = [contentStr || '']
   if (m.tool_calls && Array.isArray(m.tool_calls)) {
     for (const tc of m.tool_calls as Array<Record<string, unknown>>) {
-      try { parts.push(JSON.stringify(tc)) } catch { /* unserializable tool call — same as sync path */ }
+      try {
+        const encoded = JSON.stringify(tc)
+        if (encoded) parts.push(encoded)
+      } catch { /* Unserializable tool call. */ }
     }
   }
   if (m.tool_call_id) parts.push(m.tool_call_id)
   if (m.name) parts.push(m.name)
   parts.push(...reasoningParts(m))
   return parts
+}
+
+function messageTokenInputs(message: MessageLike): { parts: string[]; overhead: number; key: string } {
+  const parts = messageTokenParts(message)
+  const overhead = 4 + countImageParts(message.content) * IMAGE_TOKEN_COST
+  // Only fields contributing to the estimate belong in the key. In particular,
+  // image bytes and compatibility reasoning echoes can be several megabytes.
+  return { parts, overhead, key: JSON.stringify([overhead, parts]) }
 }
 
 /**
@@ -299,12 +258,25 @@ export async function estimateMessagesTokensAsync(messages: Array<MessageLike>):
   if (!counter) return estimateMessagesTokensFull(messages)
 
   const parts: string[] = []
-  const starts: number[] = []
+  const misses = new Map<string, { start: number; end: number; overhead: number; occurrences: number }>()
+  let total = 0
   for (const message of messages) {
-    starts.push(parts.length)
-    parts.push(...messageTokenParts(message))
+    const inputs = messageTokenInputs(message)
+    const cached = lookupMessageTokens(inputs.key)
+    if (cached !== undefined) {
+      total += cached
+      continue
+    }
+    const pending = misses.get(inputs.key)
+    if (pending) {
+      pending.occurrences++
+      continue
+    }
+    const start = parts.length
+    parts.push(...inputs.parts)
+    misses.set(inputs.key, { start, end: parts.length, overhead: inputs.overhead, occurrences: 1 })
   }
-  starts.push(parts.length)
+  if (parts.length === 0) return total
 
   let counts: number[] | null
   try {
@@ -312,14 +284,15 @@ export async function estimateMessagesTokensAsync(messages: Array<MessageLike>):
   } catch {
     counts = null
   }
-  if (!counts || counts.length !== parts.length) return estimateMessagesTokensFull(messages)
+  if (!counts || counts.length !== parts.length || counts.some(count => !Number.isSafeInteger(count) || count < 0)) {
+    return estimateMessagesTokensFull(messages)
+  }
 
-  let total = 0
-  for (let i = 0; i < messages.length; i++) {
-    let sum = 0
-    for (let j = starts[i]; j < starts[i + 1]; j++) sum += counts[j]
-    // Пиксели не проходят через BPE — у них фиксированная цена, как в синхронном пути.
-    total += sum + countImageParts(messages[i].content) * IMAGE_TOKEN_COST + 4 // +4 служебных (role/разделители)
+  for (const [key, { start, end, overhead, occurrences }] of misses) {
+    let tokens = overhead
+    for (let i = start; i < end; i++) tokens += counts[i]
+    cacheMessageTokens(key, tokens)
+    total += tokens * occurrences
   }
   return total
 }
@@ -392,6 +365,8 @@ export interface RealUsage {
 
 export interface UsageSnapshot {
   estimated: number
+  /** Uncalibrated token estimate for comparison with the same request's provider usage. */
+  calibrationBaseTokens?: number
   limit: number
   pct: number
   status: 'ok' | 'warn' | 'critical'
@@ -402,6 +377,7 @@ export interface UsageSnapshot {
     tools: number
     current: number
     toolResults?: number
+    protocol?: number
     completionTokens?: number
     // Prompt caching: токены, прочитанные из кэша (со скидкой) и записанные в кэш
     cacheReadTokens?: number
@@ -442,7 +418,7 @@ const CALIBRATION_ALPHA = 0.3
  * прошлый перекос и теперь занизили бы контекст. Входит в ключ, поэтому старые
  * записи просто перестают читаться и не требуют миграции стора.
  */
-const CALIBRATION_EPOCH = 'v2'
+const CALIBRATION_EPOCH = 'v3'
 const _calibration = new Map<string, number>()
 let _calibrationKey = ''
 let _calibrationListener: ((entries: Record<string, number>) => void) | null = null
@@ -476,7 +452,8 @@ export function exportCalibration(): Record<string, number> {
 export function importCalibration(entries: Record<string, number> | undefined | null): void {
   if (!entries) return
   for (const [key, value] of Object.entries(entries)) {
-    if (typeof value === 'number' && Number.isFinite(value) && value > 0) _calibration.set(key, value)
+    if (key.startsWith(CALIBRATION_EPOCH + ':') && typeof value === 'number' && Number.isFinite(value)
+      && value >= CALIBRATION_MIN && value <= CALIBRATION_MAX) _calibration.set(key, value)
   }
 }
 
@@ -493,7 +470,7 @@ export function recordEstimateCalibration(
   realTokens: number,
   key: string = _calibrationKey,
 ): void {
-  if (!key || !(estimated > 0) || !(realTokens > 0)) return
+  if (!key || !Number.isFinite(estimated) || estimated <= 0 || !Number.isFinite(realTokens) || realTokens <= 0) return
   const ratio = realTokens / estimated
   if (ratio < 0.3 || ratio > 3) return
   const previous = _calibration.get(key)
@@ -531,42 +508,24 @@ export function buildSnapshotFromReal(
   const pct = contextPct(real.promptTokens, limit)
   const status = contextStatus(pct)
 
-  // Раньше breakdown наследовался verbatim из последнего estimate-эмиттера —
-  // это показывало ЧУЖОЙ breakdown под видом 'real' (т.к. источники считали
-  // по разным формулам). Теперь масштабируем последний estimate-breakdown
-  // пропорционально реальному promptTokens, чтобы sum(breakdown)=promptTokens
-  // и пропорции System/History/Tools сохранялись. current=0 — реальный usage
-  // относится к уже отправленному запросу; live-typing для следующего сообщения
-  // добавится в renderer поверх (см. useContextCounter).
-  let breakdown: UsageSnapshot['breakdown']
-  if (prevBreakdown) {
-    const baseSum = (prevBreakdown.history || 0) + (prevBreakdown.system || 0) + (prevBreakdown.tools || 0) + (prevBreakdown.current || 0)
-    const scale = baseSum > 0 ? real.promptTokens / baseSum : 0
-    const history = Math.max(0, Math.round((prevBreakdown.history || 0) * scale))
-    const system = Math.max(0, Math.round((prevBreakdown.system || 0) * scale))
-    const tools = Math.max(0, Math.round((prevBreakdown.tools || 0) * scale))
-    // добиваем разницу округления в history
-    const fixed = history + system + tools
-    const drift = real.promptTokens - fixed
-    breakdown = {
-      history: drift !== 0 ? Math.max(0, history + drift) : history,
-      system,
-      tools,
-      current: 0,
-      toolResults: prevBreakdown.toolResults != null ? Math.max(0, Math.round(prevBreakdown.toolResults * scale)) : undefined,
-      completionTokens: real.completionTokens,
-      cacheReadTokens: real.cacheReadTokens,
-      cacheWriteTokens: real.cacheWriteTokens,
-    }
-  } else {
-    breakdown = {
-      history: real.promptTokens,
-      system: 0,
-      tools: 0,
-      current: 0,
-      completionTokens: real.completionTokens,
-      cacheReadTokens: real.cacheReadTokens,
-      cacheWriteTokens: real.cacheWriteTokens,
+  // Providers report a total, so category counts are apportioned estimates.
+  // Round cumulative totals to keep every share nonnegative and their sum exact.
+  const breakdown: UsageSnapshot['breakdown'] = {
+    history: 0, system: 0, tools: 0, current: 0,
+    completionTokens: real.completionTokens,
+    cacheReadTokens: real.cacheReadTokens,
+    cacheWriteTokens: real.cacheWriteTokens,
+  }
+  const categories = ['history', 'system', 'tools', 'current', 'toolResults', 'protocol'] as const
+  const baseSum = categories.reduce((sum, key) => sum + (prevBreakdown?.[key] ?? 0), 0)
+  if (baseSum > 0) {
+    let subtotal = 0
+    let allocated = 0
+    for (const key of categories) {
+      subtotal += prevBreakdown?.[key] ?? 0
+      const next = Math.round(subtotal / baseSum * real.promptTokens)
+      breakdown[key] = next - allocated
+      allocated = next
     }
   }
 
@@ -616,22 +575,33 @@ export function computeContextSnapshot(
   // чтобы сумма breakdown оставалась равной estimated.
   const factor = estimateCalibrationFactor(opts.calibrationKey)
   const scale = (value: number): number => Math.round(value * factor)
-  const historyTokens = scale(estimateMessagesTokensFull(messages))
-  const systemPromptTokens = opts.systemPrompt ? scale(estimateTokens(opts.systemPrompt) + 4) : 0
-  const toolSchemasTokens = opts.includeToolSchemas === true
+  let dialogTokens = 0
+  let resultsTokens = opts.toolResultTokens ?? 0
+  for (const message of messages) {
+    const tokens = estimateMessageTokens(message)
+    if (message.role === 'tool') resultsTokens += tokens
+    else dialogTokens += tokens
+  }
+  const systemTokens = opts.systemPrompt ? estimateTokens(opts.systemPrompt) + 4 : 0
+  const schemasTokens = opts.includeToolSchemas === true
     ? opts.toolSchemas !== undefined
-      ? scale(opts.toolSchemas.length ? estimateTokens(JSON.stringify(opts.toolSchemas)) : 0)
-      : scale(TOOL_SCHEMAS_OVERHEAD)
+      ? (opts.toolSchemas.length ? estimateTokens(JSON.stringify(opts.toolSchemas)) : 0)
+      : TOOL_SCHEMAS_OVERHEAD
     : 0
+  const historyTokens = scale(dialogTokens)
+  const systemPromptTokens = scale(systemTokens)
+  const toolSchemasTokens = scale(schemasTokens)
   const currentMsgTokens = scale(opts.currentMsgTokens ?? 0)
-  const toolResultTokens = scale(opts.toolResultTokens ?? 0)
+  const toolResultTokens = scale(resultsTokens)
+  const protocolTokens = scale(API_OVERHEAD)
 
-  const estimated = historyTokens + systemPromptTokens + toolSchemasTokens + currentMsgTokens + toolResultTokens + API_OVERHEAD
+  const estimated = historyTokens + systemPromptTokens + toolSchemasTokens + currentMsgTokens + toolResultTokens + protocolTokens
   const pct = contextPct(estimated, limit)
   const status = contextStatus(pct)
 
   return {
     estimated,
+    calibrationBaseTokens: dialogTokens + resultsTokens + systemTokens + schemasTokens + (opts.currentMsgTokens ?? 0) + API_OVERHEAD,
     limit,
     pct,
     status,
@@ -642,6 +612,7 @@ export function computeContextSnapshot(
       tools: toolSchemasTokens,
       current: currentMsgTokens,
       toolResults: toolResultTokens > 0 ? toolResultTokens : undefined,
+      protocol: protocolTokens,
     },
   }
 }
@@ -686,10 +657,6 @@ export function buildSnapshotFromEstimate(
   })
 }
 
-// ─── Сессионная стоимость ─────────────────────────────────────────────────────
-// Map<chatId, { totalCents, requests }> — живёт пока жив процесс
-const sessionCosts = new Map<string, { totalCents: number; requests: number }>()
-
 /** Tariff estimate from provider token usage, never an authoritative invoice.
  * Unknown cache rates use the ordinary input price rather than free tokens.
  */
@@ -709,49 +676,6 @@ export function calculateUsageCost(
   return ((inputTokens - read - write) * pricing.inputPerM + outputTokens * pricing.outputPerM
     + read * cacheRate(pricing.cacheReadPerM) + write * cacheRate(pricing.cacheWritePerM)) / 1_000_000
 }
-
-export function recordSessionCost(
-  chatId: string,
-  providerId: string,
-  modelId: string,
-  inputTokens: number,
-  outputTokens: number,
-  cacheReadTokens?: number,
-  cacheWriteTokens?: number,
-): { totalCents: number; requests: number } | null {
-  const pricing = getModelPriceInfo(providerId, modelId)
-  if (!pricing) return null
-
-  // Anthropic prompt caching тарификация:
-  //   - input_tokens (non-cached) — полная цена (inputPerM)
-  //   - cache_read_input_tokens   — цена со скидкой ~90% (cacheReadPerM)
-  //   - cache_creation_input_tokens — премия ~25% (cacheWritePerM)
-  //
-  // Семантика promptTokens в колбэке onUsage:
-  //   - OpenAI:   prompt_tokens = TOTAL (включая cached_tokens)
-  //   - Anthropic: promptTokens = total (input + cacheRead + cacheWrite), т.к.
-  //     AIClient нормализует: totalPrompt = input + cache_read + cache_creation
-  //
-  // Поэтому nonCachedInput = promptTokens - cacheRead - cacheWrite
-  const cents = calculateUsageCost(pricing, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens)
-  if (cents == null) return null
-
-  const entry = sessionCosts.get(chatId) ?? { totalCents: 0, requests: 0 }
-  entry.totalCents += cents
-  entry.requests += 1
-  sessionCosts.set(chatId, entry)
-  return { totalCents: entry.totalCents, requests: entry.requests }
-}
-
-export function getSessionCost(chatId: string): { totalCents: number; requests: number } | null {
-  return sessionCosts.get(chatId) ?? null
-}
-
-export function resetSessionCost(chatId: string): void {
-  sessionCosts.delete(chatId)
-}
-
-// ─── Цены моделей (catalog → builtin → static pricing table) ──────────────────
 
 export function getModelPriceInfo(providerId: string, modelId: string, customModels: ModelMeta[] = []): ModelPrice | null {
   if (!modelId) return null
@@ -780,8 +704,9 @@ export function getModelPriceInfo(providerId: string, modelId: string, customMod
   }
 
   // 2. Каталог models.dev
-  const fromCatalog = getCatalogModel(providerId, modelId)
-  if (fromCatalog && (fromCatalog.hasPricing || fromCatalog.inputPricePerM > 0 || fromCatalog.outputPricePerM > 0)) {
+  const fromCatalog = getExactCatalogModel(providerId, modelId)
+  if (fromCatalog && [fromCatalog.inputPricePerM, fromCatalog.outputPricePerM].every(rate => Number.isFinite(rate) && rate >= 0)
+    && (fromCatalog.hasCompleteTokenPricing || fromCatalog.inputPricePerM > 0 && fromCatalog.outputPricePerM > 0)) {
     return {
       inputPerM: fromCatalog.inputPricePerM,
       outputPerM: fromCatalog.outputPricePerM,
@@ -791,13 +716,12 @@ export function getModelPriceInfo(providerId: string, modelId: string, customMod
   }
 
   // 3. Builtin модели (цены в $ за 1M → переводим в центы ×100)
-  const builtin = BUILTIN_MODELS.find(m => m.id === modelId && (providerId ? m.providerId === providerId : true))
+  const builtin = BUILTIN_MODELS.find(m => m.id === modelId && m.providerId === providerId)
   if (builtin?.inputPrice != null && builtin?.outputPrice != null) {
     return { inputPerM: builtin.inputPrice * 100, outputPerM: builtin.outputPrice * 100 }
   }
 
-  // 4. Статичная таблица ModelPricing (substring fallback)
-  return getModelPriceStatic(modelId)
+  return null
 }
 
 export function estimateCost(
@@ -807,6 +731,5 @@ export function estimateCost(
   modelId: string,
 ): number | null {
   const price = getModelPriceInfo(providerId, modelId)
-  if (!price) return null
-  return (inputTokens / 1_000_000) * price.inputPerM + (outputTokens / 1_000_000) * price.outputPerM
+  return calculateUsageCost(price, inputTokens, outputTokens)
 }

@@ -25,14 +25,13 @@ export function registerAgentIPC(store: Store, getWindow: () => BrowserWindow | 
   // Получить дочерних агентов
   ipcMain.handle('agent:children', (_e, parentId: string) => agentManager.getChildren(parentId))
 
-  // Отменить агента (id опциональный — без id отменяем все running)
+  // Отменить агента (id опциональный — без id отменяем все живые, включая
+  // ожидающих в FIFO-очереди: иначе они стартовали бы после «Стоп»).
   ipcMain.handle('agent:cancel', (_e, id?: string) => {
     if (id) {
       agentManager.cancel(id)
     } else {
-      agentManager.getAll()
-        .filter(a => a.status === 'running')
-        .forEach(a => agentManager.cancel(a.id))
+      agentManager.cancelAll()
     }
     return { ok: true }
   })

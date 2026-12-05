@@ -1,975 +1,301 @@
-.session-panel {
+.session-review {
+  --review-add: #68ce9b;
+  --review-delete: #f08b96;
+  --review-warning: #e8b36a;
   display: flex;
-  flex-direction: row;
-  height: 100%;
-  width: 100%;
-  overflow: hidden;
-  background: var(--bg-primary);
-}
-
-.session-panel--empty {
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 32px 16px;
-  text-align: center;
-  color: var(--text-secondary);
-}
-
-.session-panel--empty p {
-  margin: 0;
-  font-size: 13px;
-}
-
-.session-panel__hint {
-  font-size: 11px !important;
-  color: var(--text-tertiary, #777);
-  max-width: 240px;
-  line-height: 1.4;
-}
-
-.session-panel__retry {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
-  background: var(--bg-tertiary);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  color: var(--text-primary);
-  font-size: 12px;
-  cursor: pointer;
-  margin-top: 8px;
-  transition: background var(--transition, 0.15s ease);
-}
-
-.session-panel__retry:hover {
-  background: var(--accent-bg);
-  color: white;
-}
-
-/* ── Таймлайн (левая колонка) ── */
-
-.session-panel__timeline {
-  flex-shrink: 0;
-  display: flex;
-  flex-direction: column;
-  border-right: 1px solid var(--border);
-  background: var(--bg-secondary);
-  overflow: hidden;
-}
-
-.session-panel__header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-secondary);
-}
-
-/* ── Redo-баннер: отмена отката ── */
-
-.session-panel__redo-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 12px;
-  background: rgba(245, 158, 11, 0.08);
-  border-bottom: 1px solid rgba(245, 158, 11, 0.25);
-  overflow: hidden;
-}
-
-.session-panel__redo-info {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  font-weight: 600;
-  color: #f59e0b;
-  white-space: nowrap;
-  overflow: hidden;
-}
-
-.session-panel__redo-btn {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 10px;
-  background: rgba(239, 68, 68, 0.12);
-  border: 1px solid rgba(239, 68, 68, 0.35);
-  border-radius: var(--radius-sm);
-  color: #ef4444;
-  font-size: 11px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: all var(--transition, 0.12s ease);
-}
-
-.session-panel__redo-btn:hover:not(:disabled) {
-  background: rgba(239, 68, 68, 0.2);
-  border-color: rgba(239, 68, 68, 0.5);
-}
-
-.session-panel__redo-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-/* ── Переключатель режимов ── */
-
-.session-panel__mode-switch {
-  display: flex;
-  gap: 2px;
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-secondary);
-}
-
-.session-panel__mode-btn {
   flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  padding: 6px 4px;
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm, 4px);
-  color: var(--text-secondary);
-  font-size: 10px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: all var(--transition, 0.12s ease);
-  white-space: nowrap;
-}
-
-.session-panel__mode-btn:hover {
-  background: var(--bg-tertiary);
-  color: var(--text-primary);
-}
-
-.session-panel__mode-btn--active {
-  background: var(--accent-subtle, var(--overlay-4));
-  color: var(--accent);
-  border-color: var(--accent);
-}
-
-/* ── Поиск ── */
-
-.session-panel__search {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px 6px;
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
-}
-
-.session-panel__search-input {
-  flex: 1;
-  background: var(--bg-tertiary);
-  border: 1px solid var(--overlay-3);
-  border-radius: var(--radius-sm);
-  color: var(--text-primary);
-  font-size: 12px;
-  font-family: var(--font-family);
-  padding: 3px 8px;
-  outline: none;
-  transition: border-color var(--transition, 0.15s ease);
+  flex-direction: column;
   min-width: 0;
-}
-
-.session-panel__search-input::placeholder {
-  color: var(--text-muted);
-}
-
-.session-panel__search-input:focus {
-  border-color: var(--accent);
-}
-
-.session-panel__search-clear {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  background: transparent;
-  border: none;
-  border-radius: var(--radius-sm);
-  color: var(--text-muted);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background var(--transition, 0.15s ease), color var(--transition, 0.15s ease);
-}
-
-.session-panel__search-clear:hover {
-  background: var(--overlay-3);
-  color: var(--text-primary);
-}
-
-/* ── Статистика ── */
-
-.session-panel__stats {
-  display: flex;
-  gap: 8px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-secondary);
-}
-
-.session-panel__stat {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  padding: 6px 4px;
-  background: var(--bg-tertiary);
-  border-radius: var(--radius-sm, 4px);
-}
-
-.session-panel__stat-value {
-  font-size: 16px;
-  font-weight: 700;
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
-  line-height: 1;
-}
-
-.session-panel__stat-label {
-  font-size: 9px;
-  color: var(--text-tertiary, #777);
-  text-align: center;
-  line-height: 1.2;
-}
-
-.session-panel__title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.session-panel__refresh {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  background: transparent;
-  border: none;
-  border-radius: var(--radius-sm);
-  color: var(--text-secondary);
-  cursor: pointer;
-  transition: background var(--transition, 0.15s ease), color var(--transition, 0.15s ease);
-}
-
-.session-panel__refresh:hover:not(:disabled) {
-  background: var(--bg-tertiary);
-  color: var(--text-primary);
-}
-
-.session-panel__refresh:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.session-panel__list {
-  flex: 1;
-  overflow-y: auto;
-  overflow-x: hidden;
-}
-
-.session-panel__list:focus {
-  outline: none;
-}
-
-.session-panel__loading,
-.session-panel__empty-list {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 32px 16px;
-  text-align: center;
-  color: var(--text-secondary);
-}
-
-.session-panel__empty-list p {
-  margin: 0;
-  font-size: 13px;
-}
-
-.session-panel__empty-list span {
-  font-size: 11px;
-  color: var(--text-tertiary, #777);
-  line-height: 1.4;
-  max-width: 220px;
-}
-
-.session-panel__items {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 8px 8px 16px;
-  position: relative;
-}
-
-/* VS Code-style timeline connector line */
-.session-panel__items::before {
-  content: '';
-  position: absolute;
-  left: 18px;
-  top: 16px;
-  bottom: 16px;
-  width: 2px;
-  background: var(--overlay-3);
-  border-radius: 1px;
-  pointer-events: none;
-}
-
-/* ── Чекпоинт в таймлайне ── */
-
-.session-checkpoint {
-  display: flex;
-  flex-direction: column;
-  border-radius: var(--radius-sm);
-  border: 1px solid transparent;
-  border-left: 2px solid var(--overlay-3);
-  transition: background var(--transition, 0.12s ease), border-color var(--transition, 0.12s ease);
-  position: relative;
-  margin-left: 12px;
-}
-
-/* Timeline dot */
-.session-checkpoint::before {
-  content: '';
-  position: absolute;
-  left: -18px;
-  top: 14px;
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: var(--bg-secondary);
-  border: 2px solid var(--overlay-4);
-  z-index: 1;
-  transition: border-color var(--transition, 0.12s ease), background var(--transition, 0.12s ease);
-}
-
-.session-checkpoint:hover {
-  background: var(--overlay-3);
-}
-
-.session-checkpoint:hover::before {
-  border-color: var(--overlay-5);
-}
-
-.session-checkpoint--selected {
-  background: var(--overlay-4);
-  border-left-color: var(--accent);
-}
-
-.session-checkpoint--selected::before {
-  border-color: var(--accent);
-  background: var(--accent);
-}
-
-.session-checkpoint--latest::before {
-  border-color: var(--accent);
-  background: var(--accent-subtle, var(--overlay-4));
-}
-
-.session-checkpoint__main {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  padding: 8px 10px;
-  background: transparent;
-  border: none;
-  cursor: pointer;
-  text-align: left;
+  min-height: 0;
   width: 100%;
-  position: relative;
-}
-
-.session-checkpoint__header-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-}
-
-.session-checkpoint__time {
-  font-size: 10px;
-  color: var(--text-tertiary, #777);
-  font-variant-numeric: tabular-nums;
-}
-
-.session-checkpoint__latest-tag {
-  margin-left: auto;
-  padding: 1px 6px;
-  background: var(--accent-subtle, var(--overlay-4));
-  color: var(--accent);
-  border-radius: var(--radius-pill, 999px);
-  font-size: 9px;
-  font-weight: 600;
-  text-transform: lowercase;
-}
-
-.session-checkpoint--latest {
-  border-left-color: var(--accent);
-}
-
-.session-checkpoint--latest:hover {
-  background: var(--overlay-3);
-}
-
-/* ── Mini diff-stat bar ── */
-.session-checkpoint__stat-bar {
-  display: flex;
-  height: 3px;
-  border-radius: 2px;
-  overflow: hidden;
-  width: 100%;
-  margin-top: 2px;
-  gap: 1px;
-}
-
-.session-checkpoint__stat-added {
-  background: #22c55e;
-  min-width: 2px;
-  border-radius: 1px;
-}
-
-.session-checkpoint__stat-deleted {
-  background: #ef4444;
-  min-width: 2px;
-  border-radius: 1px;
-}
-
-.session-checkpoint__files-summary {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 10px;
-  font-size: 10px;
-  color: var(--text-secondary);
-  font-weight: 500;
-}
-
-.session-checkpoint__files-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  background: var(--accent-subtle, var(--overlay-4));
-  color: var(--accent);
-  border-radius: var(--radius-pill, 999px);
-  font-size: 10px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
-
-.session-checkpoint__preview {
-  font-size: 12px;
-  color: var(--text-primary);
-  line-height: 1.35;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  word-break: break-word;
-  padding-right: 20px;
-}
-
-.session-checkpoint__paths {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  padding: 0 10px 4px;
-}
-
-.session-checkpoint__path {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 2px 6px;
-  background: var(--overlay-2);
-  border: 1px solid var(--overlay-3);
-  border-radius: var(--radius-sm, 4px);
-  font-size: 10px;
-  color: var(--text-secondary);
-  cursor: pointer;
-  max-width: 100%;
-  overflow: hidden;
-  transition: background var(--transition, 0.12s ease), border-color var(--transition, 0.12s ease);
-}
-
-.session-checkpoint__path:hover {
-  background: var(--overlay-4);
-  border-color: var(--overlay-5);
-}
-
-.session-checkpoint__path--active {
-  background: var(--accent-subtle, var(--overlay-4));
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-.session-checkpoint__path-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--font-mono, 'Cascadia Code', monospace);
-}
-
-.session-checkpoint__path-dir {
-  font-size: 9px;
-  color: var(--text-tertiary, #666);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 80px;
-  font-family: var(--font-mono, 'Cascadia Code', monospace);
-}
-
-/* +N -M stats в file chips таймлайна */
-.session-checkpoint__path-stats {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  font-size: 9px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-
-.session-checkpoint__path-added {
-  color: #22c55e;
-}
-
-.session-checkpoint__path-deleted {
-  color: #ef4444;
-}
-
-/* ── Кнопка «Откатить сюда» ── */
-
-.session-checkpoint__rewind {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  padding: 4px 10px;
-  margin: 0 10px 8px;
-  background: transparent;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  color: var(--text-secondary);
-  font-size: 11px;
-  cursor: pointer;
-  transition: all var(--transition, 0.12s ease);
-  opacity: 0.35;
-}
-
-.session-checkpoint:hover .session-checkpoint__rewind,
-.session-checkpoint--selected .session-checkpoint__rewind,
-.session-checkpoint--latest .session-checkpoint__rewind {
-  opacity: 1;
-}
-
-.session-checkpoint__rewind:hover:not(:disabled) {
-  background: rgba(239, 68, 68, 0.12);
-  border-color: rgba(239, 68, 68, 0.4);
-  color: #ef4444;
-}
-
-.session-checkpoint__rewind:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-/* ── Inline confirm для rewind ── */
-.session-checkpoint__confirm {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
-  margin: 0 10px 8px;
-  background: rgba(245, 158, 11, 0.08);
-  border: 1px solid rgba(245, 158, 11, 0.3);
-  border-radius: var(--radius-sm);
-  overflow: hidden;
-}
-
-.session-checkpoint__confirm span {
-  font-size: 11px;
-  color: var(--text-primary);
-  line-height: 1.3;
-}
-
-.session-checkpoint__confirm-actions {
-  display: flex;
-  gap: 6px;
-}
-
-.session-checkpoint__confirm-yes,
-.session-panel__confirm-yes {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 10px;
-  background: rgba(239, 68, 68, 0.15);
-  border: 1px solid rgba(239, 68, 68, 0.4);
-  border-radius: var(--radius-sm);
-  color: #ef4444;
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: all var(--transition, 0.12s ease);
-}
-
-.session-checkpoint__confirm-yes:hover:not(:disabled),
-.session-panel__confirm-yes:hover:not(:disabled) {
-  background: rgba(239, 68, 68, 0.25);
-  border-color: rgba(239, 68, 68, 0.6);
-}
-
-.session-checkpoint__confirm-no,
-.session-panel__confirm-no {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 10px;
-  background: var(--bg-tertiary);
-  border: 1px solid var(--overlay-3);
-  border-radius: var(--radius-sm);
-  color: var(--text-secondary);
-  font-size: 11px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: all var(--transition, 0.12s ease);
-}
-
-.session-checkpoint__confirm-no:hover,
-.session-panel__confirm-no:hover {
-  background: var(--overlay-4);
-  color: var(--text-primary);
-}
-
-/* ── Resize handle ── */
-.session-panel__resize-handle {
-  width: 4px;
-  flex-shrink: 0;
-  cursor: col-resize;
-  background: transparent;
-  transition: background var(--transition, 0.15s ease);
-  z-index: 5;
-}
-
-.session-panel__resize-handle:hover {
-  background: var(--accent);
-}
-
-/* ── Diff (правая колонка) ── */
-
-.session-panel__diff {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  background: var(--bg-primary);
-  min-width: 0;
-}
-
-.session-panel__diff-content {
-  display: flex;
-  flex-direction: column;
   height: 100%;
   overflow: hidden;
-}
-
-.session-panel__diff-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-secondary);
-  min-height: 34px;
-}
-
-.session-panel__diff-header-left {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  overflow: hidden;
-}
-
-.session-panel__diff-title {
-  font-size: 12px;
+  background: var(--bg-primary);
   color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: 12px;
 }
 
-/* «Отменить все» в diff-header */
-.session-panel__diff-undo-all {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 10px;
-  background: transparent;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  color: var(--text-secondary);
-  font-size: 11px;
+:where([data-theme="light"], [data-theme="paper"], [data-theme="latte"], [data-theme="sepia"], [data-theme="dawn"], [data-theme="mist"], [data-theme="mint"], [data-theme="sakura"], [data-theme="sunsetPaper"], [data-theme="porcelain"], [data-theme="citrus"]) .session-review {
+  --review-add: #167244;
+  --review-delete: #b02d48;
+  --review-warning: #8f4d15;
+}
+
+.session-review :where(button) {
+  font: inherit;
+  color: inherit;
+  border: 0;
+  background: none;
   cursor: pointer;
-  white-space: nowrap;
-  transition: all var(--transition, 0.12s ease);
+}
+
+.session-review :where(button:focus-visible, input:focus-visible, [tabindex]:focus-visible) {
+  outline: 1px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.session-review :where(button:disabled) { opacity: .42; cursor: default; }
+.session-review :where(.app-icon, svg) { flex-shrink: 0; }
+
+.session-review__top,
+.session-review__file-nav,
+.session-review__file-heading,
+.session-review__diff-tools,
+.session-review__notice,
+.session-review__progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex-shrink: 0;
 }
 
-.session-panel__diff-undo-all:hover:not(:disabled) {
-  background: rgba(239, 68, 68, 0.12);
-  border-color: rgba(239, 68, 68, 0.4);
-  color: #ef4444;
-}
-
-.session-panel__diff-undo-all:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-/* ── Inline confirm в diff header ── */
-.session-panel__confirm-inline {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  overflow: hidden;
-}
-
-.session-panel__confirm-inline span {
-  font-size: 11px;
-  color: var(--text-secondary);
-  white-space: nowrap;
-}
-
-/* ── File chips с undo-кнопками ── */
-/* Компактный список: max-height + скролл, чтобы diff-редактор получал больше места */
-
-.session-panel__file-chips {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 4px 12px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-secondary);
-  max-height: 140px;
-  overflow-y: auto;
-  flex-shrink: 0;
-}
-
-.session-file-chip {
-  display: flex;
-  align-items: center;
+.session-review__top {
   justify-content: space-between;
-  gap: 6px;
-  padding: 3px 6px;
-  background: var(--bg-tertiary);
-  border: 1px solid var(--overlay-3);
-  border-radius: var(--radius-sm, 4px);
-  transition: border-color var(--transition, 0.12s ease), background var(--transition, 0.12s ease);
-  cursor: pointer;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
 }
 
-.session-file-chip:hover {
-  border-color: var(--overlay-5);
+.session-review__switch {
+  display: flex;
+  min-width: 0;
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--radius-sm);
   background: var(--overlay-3);
 }
 
-.session-file-chip--selected {
-  background: var(--accent-subtle, var(--overlay-4));
-  border-color: var(--accent);
-}
-
-.session-file-chip--undone {
-  opacity: 0.5;
-  cursor: default;
-}
-
-.session-file-chip--undone .session-file-chip__name {
-  text-decoration: line-through;
-}
-
-.session-file-chip__info {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  overflow: hidden;
-  flex: 1;
-}
-
-.session-file-chip__name {
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--text-primary);
-  font-family: var(--font-mono, 'Cascadia Code', monospace);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.session-file-chip__dir {
-  font-size: 9px;
-  color: var(--text-tertiary, #666);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 120px;
-  font-family: var(--font-mono, 'Cascadia Code', monospace);
-}
-
-.session-file-chip__stats {
+.session-review__switch button,
+.session-review__back,
+.session-review__text-button,
+.session-review__icon-button {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  font-size: 10px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
-}
-
-.session-file-chip__added {
-  color: #22c55e;
-}
-
-.session-file-chip__deleted {
-  color: #ef4444;
-}
-
-.session-file-chip__undone-tag {
-  font-size: 9px;
-  color: var(--text-tertiary, #888);
-  background: var(--overlay-3);
-  padding: 1px 6px;
-  border-radius: var(--radius-pill, 999px);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.session-file-chip__undo {
-  display: flex;
-  align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
-  background: transparent;
-  border: 1px solid var(--overlay-3);
-  border-radius: var(--radius-sm);
+  gap: 6px;
+  min-height: 28px;
+  padding: 4px 8px;
+  border-radius: 6px;
   color: var(--text-secondary);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: all var(--transition, 0.12s ease);
+  white-space: nowrap;
 }
 
-.session-file-chip__undo:hover:not(:disabled) {
-  background: rgba(239, 68, 68, 0.12);
-  border-color: rgba(239, 68, 68, 0.4);
-  color: #ef4444;
+.session-review__switch button[aria-pressed="true"],
+.session-review__text-button[aria-pressed="true"] {
+  background: var(--overlay-5);
+  color: var(--text-primary);
 }
 
-.session-file-chip__undo:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
+.session-review__switch button[aria-pressed="true"] { box-shadow: inset 0 0 0 1px var(--overlay-3); }
+.session-review__icon-button { flex: 0 0 auto; width: 28px; padding: 0; }
+.session-review__text-button { border: 1px solid var(--border); }
+
+.session-review :is(.session-review__switch button, .session-review__back, .session-review__text-button, .session-review__icon-button):hover:not(:disabled),
+.session-review__icon-button[aria-expanded="true"] {
+  background: var(--overlay-5);
+  color: var(--text-primary);
 }
 
-/* Inline confirm для per-file undo */
-.session-file-chip__confirm {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  overflow: hidden;
-  flex-shrink: 0;
-}
-
-.session-panel__diff-body {
+.session-review__body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   flex: 1;
   min-height: 0;
+}
+
+.session-review--wide .session-review__body { grid-template-columns: clamp(230px, 28%, 320px) minmax(0, 1fr); }
+.session-review--file:not(.session-review--wide) .session-review__browser { display: none; }
+
+.session-review__browser,
+.session-review__preview {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.session-review--wide .session-review__preview { border-left: 1px solid var(--border); }
+.session-review__list { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.session-review__list ul { flex: 0 0 auto; margin: 0; padding: 5px 7px 10px; list-style: none; }
+
+.session-review__summary {
+  flex-shrink: 0;
+  padding: 12px 12px 11px;
+  border-bottom: 1px solid var(--border);
+  background: var(--overlay-1);
+}
+
+.session-review__summary-main { display: flex; align-items: flex-start; gap: 8px; }
+.session-review__summary-text { flex: 1; min-width: 0; }
+.session-review__summary h2 {
+  display: -webkit-box;
+  margin: 0 0 6px;
   overflow: hidden;
-}
-
-.session-panel__diff-loading,
-.session-panel__diff-empty-inner {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 32px 16px;
-  text-align: center;
-  color: var(--text-secondary);
-  height: 100%;
-}
-
-.session-panel__diff-loading p,
-.session-panel__diff-empty-inner p {
-  margin: 0;
-  font-size: 12px;
-}
-
-.session-panel__diff-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 32px 16px;
-  text-align: center;
-  color: var(--text-secondary);
-  height: 100%;
-}
-
-.session-panel__diff-empty p {
-  margin: 0;
-  font-size: 13px;
-}
-
-.session-panel__diff-empty-hint {
-  font-size: 11px;
-  color: var(--text-tertiary, #777);
-  max-width: 220px;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  font-weight: 650;
   line-height: 1.4;
 }
 
-/* ── Пометка состояния файла: «создан» / «удалён» / «создан и удалён» ──
-   Файл, созданный запросом и тут же удалённый (временный скрипт), иначе
-   выглядел бы как файл без изменений — его кумулятивный дифф пуст. */
-.session-file-chip__state,
-.session-checkpoint__path-state {
-  font-size: 9px;
-  line-height: 1;
-  color: #f59e0b;
-  background: rgba(245, 158, 11, 0.12);
-  padding: 2px 6px;
-  border-radius: var(--radius-pill, 999px);
-  white-space: nowrap;
-  flex-shrink: 0;
+.session-review__back { align-self: flex-start; padding-inline: 4px 7px; }
+.session-review__summary > .session-review__back { margin: -4px 0 7px -3px; }
+
+.session-review__meta {
+  display: flex;
+  align-items: center;
+  gap: 5px 8px;
+  flex-wrap: wrap;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
 }
 
-.session-checkpoint__path-state {
-  padding: 1px 5px;
+.session-review__meta > * { white-space: nowrap; }
+.session-review__meta > time + span::before { content: '·'; margin-inline-end: 8px; opacity: .6; }
+.session-review__counts { display: inline-grid; grid-auto-flow: column; gap: 5px; flex-shrink: 0; font: 600 11px/1.4 var(--font-mono); font-variant-numeric: tabular-nums; }
+.session-review__counts > :empty { display: none; }
+.session-review__added { color: var(--review-add); }
+.session-review__deleted { color: var(--review-delete); }
+.session-review__file-row .session-review__counts { grid-template-columns: minmax(23px, auto) minmax(23px, auto); text-align: end; }
+.session-review__file-row .session-review__counts > :empty { display: block; }
+
+.session-review__row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 9px;
+  min-height: 45px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  text-align: start;
 }
+
+.session-review__row:hover { background: var(--overlay-4); }
+.session-review__row[aria-current] { background: var(--accent-subtle); }
+.session-review__row[aria-current]::before { content: ''; position: absolute; inset: 9px auto 9px 0; width: 2px; border-radius: 2px; background: var(--accent); }
+.session-review__turn-row { min-height: 52px; }
+.session-review__row-content { flex: 1; min-width: 0; display: grid; align-content: center; gap: 3px; }
+.session-review__turn-name,
+.session-review__file-name,
+.session-review__path {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-review__file-name,
+.session-review__turn-name { font-weight: 630; }
+.session-review__file-meta { display: flex; align-items: center; gap: 5px; min-width: 0; font-size: 11px; color: var(--text-secondary); }
+.session-review__file-meta > span:not(.session-review__path) { flex: 0 0 auto; }
+.session-review__file-meta > span:not(.session-review__path) + .session-review__path:not(:empty)::before { content: '· '; }
+.session-review__path { opacity: .86; }
+
+.session-review__filters { padding: 10px 12px 8px; border-bottom: 1px solid var(--border); }
+.session-review__search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 0 5px 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--overlay-2);
+}
+.session-review__search:focus-within { border-color: var(--accent); }
+.session-review__search input { flex: 1; min-width: 0; border: 0; padding: 6px 0; color: inherit; background: transparent; font: inherit; outline: none; }
+.session-review__search input::-webkit-search-cancel-button { appearance: none; }
+.session-review__search input::placeholder { color: var(--text-secondary); }
+.session-review__filter { display: inline-flex; gap: 6px; align-items: center; margin-top: 9px; color: var(--text-secondary); font-size: 11px; cursor: pointer; }
+.session-review__filter input { margin: 0; accent-color: var(--accent); }
+
+.session-review__file-header { flex-shrink: 0; padding: 8px 12px 10px; }
+.session-review__file-nav { justify-content: space-between; margin-bottom: 5px; }
+.session-review__file-heading { min-height: 31px; }
+.session-review__file-heading .session-review__file-name { font-size: 13px; }
+.session-review__pager { display: flex; align-items: center; gap: 3px; margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; font-size: 11px; color: var(--text-secondary); }
+.session-review__pager .session-review__icon-button { width: 24px; min-height: 24px; }
+
+.session-review__diff-tools {
+  justify-content: space-between;
+  min-height: 34px;
+  padding: 3px 12px;
+  background: var(--overlay-2);
+  border-block: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.session-review__diff-jump { display: flex; align-items: center; gap: 4px; }
+.session-review__diff-jump .session-review__icon-button { width: 23px; min-height: 23px; }
+.session-review__diff-tools .session-review__text-button { min-height: 24px; }
+.session-review__block-count { margin-inline-start: 5px; font-variant-numeric: tabular-nums; }
+.session-review__diff-labels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); flex: 0 0 auto; border-bottom: 1px solid var(--border); background: var(--overlay-1); color: var(--text-secondary); font-size: 11px; }
+.session-review__diff-labels span { padding: 5px 12px; }
+.session-review__diff-labels span + span { border-left: 1px solid var(--border); }
+.session-review__editor { position: relative; flex: 1; min-height: 0; overflow: hidden; }
+
+.session-review__empty {
+  display: flex;
+  flex: 1;
+  min-height: min(100%, 160px);
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 20px 16px;
+  color: var(--text-secondary);
+  text-align: center;
+  line-height: 1.5;
+}
+.session-review__empty strong { color: var(--text-primary); font-size: 13px; font-weight: 620; }
+.session-review__empty-icon { display: grid; width: 36px; height: 36px; place-items: center; margin-bottom: 2px; border-radius: 10px; background: var(--overlay-3); }
+.session-review__empty-detail { display: grid; justify-items: center; gap: 9px; max-width: 30ch; overflow-wrap: anywhere; }
+
+.session-review__notice, .session-review__progress { padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--overlay-2); }
+.session-review__notice { justify-content: space-between; color: var(--review-warning); }
+.session-review__notice > span { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.session-review__notice .session-review__text-button { min-height: 24px; }
+.session-review__notice--error { color: var(--review-delete); overflow: auto; max-height: 26%; align-items: flex-start; overflow-wrap: anywhere; white-space: pre-wrap; }
+.session-review__progress { color: var(--text-secondary); font-size: 11px; }
+
+.session-review__actions { position: relative; flex: 0 0 auto; }
+.session-review__action-menu {
+  position: absolute;
+  z-index: 8;
+  top: calc(100% + 4px);
+  right: 0;
+  width: 206px;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+  background: color-mix(in srgb, var(--bg-secondary) 80%, var(--body-bg));
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(14px);
+}
+.session-review__action-menu button { display: flex; align-items: center; gap: 7px; width: 100%; min-height: 31px; padding: 5px 7px; border-radius: 5px; text-align: left; }
+.session-review__action-menu button:hover:not(:disabled) { background: var(--overlay-4); color: var(--review-delete); }
+
+.session-review__dialog {
+  width: min(420px, calc(100vw - 28px));
+  padding: 19px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-secondary);
+  background: color-mix(in srgb, var(--bg-secondary) 80%, var(--body-bg));
+  color: var(--text-primary);
+  box-shadow: var(--shadow-lg);
+}
+.session-review__dialog::backdrop { background: rgb(0 0 0 / 48%); }
+.session-review__dialog-icon { display: grid; width: 33px; height: 33px; place-items: center; border-radius: 8px; background: color-mix(in srgb, var(--review-warning) 12%, transparent); color: var(--review-warning); }
+.session-review__dialog h3 { margin: 9px 0 5px; font-size: 16px; }
+.session-review__dialog p { color: var(--text-secondary); margin: 5px 0; line-height: 1.5; }
+.session-review__dialog .session-review__dialog-target { color: var(--text-primary); overflow-wrap: anywhere; }
+.session-review__dialog-buttons { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 7px; margin-top: 14px; }
+.session-review__dialog-buttons .session-review__text-button { min-height: 31px; padding-inline: 10px; }
+.session-review__dialog-buttons .session-review__danger-button { color: var(--review-delete); background: color-mix(in srgb, var(--review-delete) 10%, transparent); }
+.session-review__dialog-buttons .session-review__danger-button:hover { color: var(--review-delete); background: color-mix(in srgb, var(--review-delete) 18%, transparent); }

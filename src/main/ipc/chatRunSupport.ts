@@ -1,7 +1,7 @@
 import { ipcMain, BrowserWindow } from 'electron'
 import { v4 as uuid } from 'uuid'
 import {
-  activeRuns, activeRunMeta, chatQueues, compactRuns, emitRunStatus, questionCallbacks,
+  activeRuns, activeRunMeta, chatQueues, compactRuns, emitRunStatus, questionCallbacks, confirmCallbacks,
   type ActiveRun,
 } from './chatShared'
 import { getTaskSummaryState, upsertTaskSummary } from '../../core/db'
@@ -250,14 +250,19 @@ export function setChatSendImpl(fn: NonNullable<typeof chatSendImpl>): void { ch
  * крахе воркера — отвечать на такие вопросы уже некому, иначе панель висит с
  * мёртвым вопросом, а листенер `agent:question:response:<reqId>` течёт.
  */
-export function dismissPendingQuestions(win: BrowserWindow | null, run: ActiveRun): void {
-  if (!run.pendingQuestions || run.pendingQuestions.size === 0) return
-  for (const reqId of run.pendingQuestions) {
+export function dismissPendingInteractions(win: BrowserWindow | null, run: ActiveRun): void {
+  for (const reqId of run.pendingQuestions ?? []) {
     questionCallbacks.delete(reqId)
     ipcMain.removeAllListeners(`agent:question:response:${reqId}`)
     try { win?.webContents.send('agent:question:dismiss', reqId) } catch { /* окно могло закрыться */ }
   }
-  run.pendingQuestions.clear()
+  for (const reqId of run.pendingConfirms ?? []) {
+    confirmCallbacks.delete(reqId)
+    ipcMain.removeAllListeners(`agent:confirm:response:${reqId}`)
+    try { win?.webContents.send('agent:confirm:dismiss', reqId) } catch { /* окно могло закрыться */ }
+  }
+  run.pendingQuestions?.clear()
+  run.pendingConfirms?.clear()
 }
 
 /**
@@ -296,7 +301,7 @@ export function failRunCleanup(
       if (cancelledRun.uiFlushTimer) clearTimeout(cancelledRun.uiFlushTimer)
       disposeBrowserWorkerBroker(cancelledRun.worker)
       void cancelledRun.worker?.terminate()
-      dismissPendingQuestions(win, cancelledRun)
+      dismissPendingInteractions(win, cancelledRun)
       activeRuns.delete(chatId)
       detachAssistants(chatId)
     }
@@ -326,7 +331,7 @@ export function failRunCleanup(
     disposeBrowserWorkerBroker(run.worker)
     try { run.worker.terminate() } catch { /* уже мёртв */ }
   }
-  if (run) dismissPendingQuestions(win, run)
+  if (run) dismissPendingInteractions(win, run)
   activeRuns.delete(chatId)
   detachAssistants(chatId)
   activeRunMeta.delete(chatId)

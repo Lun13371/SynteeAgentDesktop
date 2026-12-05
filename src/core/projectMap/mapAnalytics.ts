@@ -21,8 +21,13 @@ const MAX_NODES = 20_000
 
 export interface GraphSnapshot {
   nodes: Map<string, CodeMapNode>
-  /** Смежность в обе стороны (для path/communities). */
-  undirected: Map<string, Array<{ id: string; type: CodeEdgeType; precision: CodeEdgePrecision; w: number }>>
+  /**
+   * Смежность в обе стороны (для path/communities). `dir` — направление
+   * реального ребра относительно владельца списка: `forward` — ребро идёт от
+   * владельца к соседу, `reverse` — от соседа к владельцу. Без этого path
+   * рисовал стрелку вперёд на обратном ребре.
+   */
+  undirected: Map<string, Array<{ id: string; type: CodeEdgeType; precision: CodeEdgePrecision; w: number; dir: 'forward' | 'reverse' }>>
   /** Только входящие calls/references/imports (для affected/god). */
   incoming: Map<string, Array<{ id: string; type: CodeEdgeType; precision: CodeEdgePrecision }>>
   /** Только исходящие calls/references/imports (для god fan-out). */
@@ -62,6 +67,14 @@ export interface PathHop {
   edge: CodeMapEdge | null
   type: CodeEdgeType | null
   precision: CodeEdgePrecision | null
+  /**
+   * Направление реального ребра относительно обхода:
+   *  - forward — ребро идёт от предыдущего узла к этому (`A --calls--> B`);
+   *  - reverse — ребро идёт от этого узла к предыдущему (`A <--calls-- B`).
+   * Раньше BFS шёл по ненаправленному графу, а вывод всегда рисовал стрелку
+   * вперёд — `GoalRuntime.evaluate → Agent.run` выглядел как настоящий вызов.
+   */
+  direction: 'forward' | 'reverse'
 }
 
 const PRECISION_WEIGHT: Record<CodeEdgePrecision, number> = {
@@ -98,7 +111,7 @@ export function getSnapshot(projectId: string): GraphSnapshot {
   const edgesTruncated = edges.length > GRAPH_EDGE_LIMIT
   if (edgesTruncated) edges.pop()
 
-  const undirected = new Map<string, Array<{ id: string; type: CodeEdgeType; precision: CodeEdgePrecision; w: number }>>()
+  const undirected = new Map<string, Array<{ id: string; type: CodeEdgeType; precision: CodeEdgePrecision; w: number; dir: 'forward' | 'reverse' }>>()
   const incoming = new Map<string, Array<{ id: string; type: CodeEdgeType; precision: CodeEdgePrecision }>>()
   const outgoing = new Map<string, Array<{ id: string; type: CodeEdgeType; precision: CodeEdgePrecision }>>()
   const push = <T>(map: Map<string, T[]>, key: string, value: T): void => {
@@ -116,8 +129,8 @@ export function getSnapshot(projectId: string): GraphSnapshot {
     }
     if (e.precision === 'external') continue
     const w = PRECISION_WEIGHT[e.precision] ?? 0.5
-    push(undirected, e.fromNode, { id: e.toNode, type: e.type, precision: e.precision, w })
-    push(undirected, e.toNode, { id: e.fromNode, type: e.type, precision: e.precision, w })
+    push(undirected, e.fromNode, { id: e.toNode, type: e.type, precision: e.precision, w, dir: 'forward' })
+    push(undirected, e.toNode, { id: e.fromNode, type: e.type, precision: e.precision, w, dir: 'reverse' })
     push(incoming, e.toNode, { id: e.fromNode, type: e.type, precision: e.precision })
     push(outgoing, e.fromNode, { id: e.toNode, type: e.type, precision: e.precision })
   }
@@ -369,11 +382,21 @@ export interface PathResult {
   /** Уверенность пути = минимум по рёбрам. */
   confidence: number
   weakest: CodeEdgePrecision | null
+  /**
+   * true — путь целиком по направлению рёбер (A действительно вызывает B).
+   * false — часть шагов идёт против направления: это достижимость, а не вызов.
+   */
+  directed: boolean
 }
 
 /**
- * Кратчайший путь между двумя узлами (BFS по ненаправленным calls/references/
- * imports). Возвращает сам путь и «слабое звено» — где карта не уверена.
+ * Кратчайший путь между двумя узлами.
+ *
+ * Сначала ищется путь ТОЛЬКО по направлению рёбер (A действительно вызывает B).
+ * Если такого нет — обход по ненаправленному графу, и каждый шаг помечается
+ * `direction: 'reverse'`, если ребро на самом деле идёт в обратную сторону.
+ * Раньше обход всегда был ненаправленным, а вывод всегда рисовал стрелку
+ * вперёд: `GoalRuntime.evaluate → Agent.run` выглядел как настоящий вызов.
  */
 export function findPath(
   projectId: string,
@@ -384,10 +407,34 @@ export function findPath(
   const snap = getSnapshot(projectId)
   const maxDepth = Math.max(1, Math.min(opts.maxDepth ?? 6, 12))
   const types = opts.relations && opts.relations.length > 0 ? new Set(opts.relations) : new Set(ANALYTICS_TYPES)
-  if (!snap.nodes.has(fromId) || !snap.nodes.has(toId)) return { found: false, hops: [], confidence: 0, weakest: null }
-  if (fromId === toId) return { found: true, hops: [{ node: snap.nodes.get(fromId) ?? null, edge: null, type: null, precision: null }], confidence: 1, weakest: null }
+  if (!snap.nodes.has(fromId) || !snap.nodes.has(toId)) return { found: false, hops: [], confidence: 0, weakest: null, directed: false }
+  if (fromId === toId) {
+    return {
+      found: true,
+      hops: [{ node: snap.nodes.get(fromId) ?? null, edge: null, type: null, precision: null, direction: 'forward' }],
+      confidence: 1, weakest: null, directed: true,
+    }
+  }
 
-  const prev = new Map<string, { via: string; type: CodeEdgeType; precision: CodeEdgePrecision }>()
+  // Фаза 1 — только рёбра по направлению вызова.
+  const forward = bfsPath(snap, fromId, toId, maxDepth, types, true)
+  if (forward) return forward
+  // Фаза 2 — достижимость без учёта направления (шаги помечаются reverse).
+  const mixed = bfsPath(snap, fromId, toId, maxDepth, types, false)
+  return mixed ?? { found: false, hops: [], confidence: 0, weakest: null, directed: false }
+}
+
+type PathStep = { via: string; type: CodeEdgeType; precision: CodeEdgePrecision; direction: 'forward' | 'reverse' }
+
+function bfsPath(
+  snap: GraphSnapshot,
+  fromId: string,
+  toId: string,
+  maxDepth: number,
+  types: Set<CodeEdgeType>,
+  forwardOnly: boolean,
+): PathResult | null {
+  const prev = new Map<string, PathStep>()
   const visited = new Set<string>([fromId])
   let frontier: string[] = [fromId]
 
@@ -397,24 +444,23 @@ export function findPath(
       const links = snap.undirected.get(id) ?? []
       for (const link of links) {
         if (!types.has(link.type) || visited.has(link.id)) continue
+        if (forwardOnly && link.dir !== 'forward') continue
         visited.add(link.id)
-        prev.set(link.id, { via: id, type: link.type, precision: link.precision })
-        if (link.id === toId) {
-          return buildPath(snap, fromId, toId, prev)
-        }
+        prev.set(link.id, { via: id, type: link.type, precision: link.precision, direction: link.dir })
+        if (link.id === toId) return buildPath(snap, fromId, toId, prev)
         next.push(link.id)
       }
     }
     frontier = next
   }
-  return { found: false, hops: [], confidence: 0, weakest: null }
+  return null
 }
 
 function buildPath(
   snap: GraphSnapshot,
   fromId: string,
   toId: string,
-  prev: Map<string, { via: string; type: CodeEdgeType; precision: CodeEdgePrecision }>,
+  prev: Map<string, PathStep>,
 ): PathResult {
   const chain: string[] = [toId]
   let cursor = toId
@@ -430,23 +476,29 @@ function buildPath(
   const hops: PathHop[] = []
   let confidence = 1
   let weakest: CodeEdgePrecision | null = null
+  let directed = true
   for (let i = 0; i < chain.length; i++) {
     const node = snap.nodes.get(chain[i]) ?? null
     if (i === 0) {
-      hops.push({ node, edge: null, type: null, precision: null })
+      hops.push({ node, edge: null, type: null, precision: null, direction: 'forward' })
       continue
     }
     const step = prev.get(chain[i])
     if (!step) continue
+    if (step.direction === 'reverse') directed = false
     const w = PRECISION_WEIGHT[step.precision] ?? 0.5
     if (w < confidence) { confidence = w; weakest = step.precision }
+    // Ребро описывается в СВОЁМ направлении: при reverse оно идёт от текущего
+    // узла к предыдущему, иначе `fromNode/toNode` врали бы о вызове.
+    const realFrom = step.direction === 'forward' ? chain[i - 1] : chain[i]
+    const realTo = step.direction === 'forward' ? chain[i] : chain[i - 1]
     hops.push({
       node,
       edge: {
-        id: `${chain[i - 1]}|${step.type}|${chain[i]}|0`,
+        id: `${realFrom}|${step.type}|${realTo}|0`,
         projectId: '',
-        fromNode: chain[i - 1],
-        toNode: chain[i],
+        fromNode: realFrom,
+        toNode: realTo,
         type: step.type,
         precision: step.precision,
         filePath: node?.filePath ?? '',
@@ -454,9 +506,10 @@ function buildPath(
       },
       type: step.type,
       precision: step.precision,
+      direction: step.direction,
     })
   }
-  return { found: chain[0] === fromId, hops, confidence, weakest }
+  return { found: chain[0] === fromId, hops, confidence, weakest, directed }
 }
 
 // ─── Affected (impact) ───────────────────────────────────────────────────────
