@@ -14,8 +14,7 @@
   pointer-events: auto;
 }
 
-/* ОСНОВНОЙ БЛОК — бейджи + инпут. Todo-план вынесен в отдельный
-    компонент LiveTodoBar вверху чата. */
+/* ОСНОВНОЙ БЛОК — бейджи + инпут. */
 .chat-input-main {
   padding: 0 8px 10px;
   position: relative;

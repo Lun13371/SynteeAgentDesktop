@@ -13,7 +13,6 @@ import MessageBubble from '../MessageBubble/MessageBubble'
 import { ChatRemeasureContext } from '../MessageBubble/remeasure'
 import ChatInput from '../ChatInput/ChatInput'
 import ChatMinimap from '../ChatMinimap/ChatMinimap'
-import LiveTodoBar from '../LiveTodoBar/LiveTodoBar'
 import AppIcon from '../AppIcon/AppIcon'
 import Logo from '../Logo/Logo'
 import { useChatStore, EMPTY_LIVE, selectIsLargeChat } from '../../../store/chat.store'
@@ -564,18 +563,6 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
     return { count, totalTokensSaved }
   }, [messages])
 
-  const overlayTodo = useMemo(() => {
-    if (liveTodo.length > 0) return liveTodo
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i]
-      if (m.role !== 'assistant' || !m.todo?.length) continue
-      const unfinished = m.todo.some(it => it.status === 'pending' || it.status === 'in_progress')
-      return unfinished ? m.todo : []
-    }
-    return []
-  }, [liveTodo, messages])
-  const overlayActive = isTyping || overlayTodo.length > 0
-
   const hasLiveContent = hasLiveText || liveIsThinkingLive || liveSteps.length > 0 ||
     liveIters.length > 0 || Object.keys(liveToolProgress).length > 0
   const showLiveBubble = (hasLiveContent || isTyping) && !!liveMsgId
@@ -792,7 +779,6 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
           <AppIcon name="x" size="sm" />
         </button>
       </div>
-      <LiveTodoBar items={overlayTodo} active={overlayActive} />
 
       {/* ── Редактор чата: компактная плашка режима правки (общий хук
           useChatEditor — та же логика применения, что в ChatPage) ── */}

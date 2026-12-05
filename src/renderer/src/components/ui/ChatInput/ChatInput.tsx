@@ -1196,8 +1196,7 @@ function ChatInput({
 
   return (
     // Контейнер .chat-input-wrap абсолютно позиционирован (bottom:0).
-    // .chat-input-main — бейджи + инпут. Todo-план вынесен наверх чата
-    // в отдельный компонент LiveTodoBar (в ChatPage).
+    // .chat-input-main — бейджи + инпут.
     <div
       className={`chat-input-wrap ${isIncognito ? 'chat-input-wrap--incognito' : ''}`}>
 
