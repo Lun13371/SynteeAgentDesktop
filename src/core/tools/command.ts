@@ -67,12 +67,158 @@ interface ExecOutcome {
   cancelled: boolean
 }
 
+type ExecError = Error & {
+  code?: unknown
+  killed?: boolean
+  signal?: string
+  stdout?: string
+  stderr?: string
+}
+
+/** Ошибка в той же форме, что отдаёт exec, — вызывающий код читает её поля. */
+function makeExecError(cmd: string, fields: Partial<ExecError> & { message?: string }): ExecError {
+  const error = new Error(fields.message ?? `Command failed: ${cmd}`) as ExecError
+  return Object.assign(error, fields)
+}
+
+/**
+ * POSIX-путь: собственный spawn, а не exec.
+ *
+ * exec собирает строку `shell -c cmd` и жёстко обнуляет `detached`, поэтому
+ * дочерний процесс остаётся в группе родителя: `kill(-pid)` даёт ESRCH, гасится
+ * только сам bash, а внуки (node, gradle, npm) переживают остановку и держат
+ * пайпы открытыми — колбэк exec ждёт их выхода. Здесь ребёнок становится
+ * лидером своей группы, и SIGKILL по -pid снимает всё дерево сразу.
+ *
+ * Буферизация повторяет поведение exec: maxBuffer, timeout с killed/signal,
+ * числовой код выхода и прикреплённые stdout/stderr.
+ */
+function spawnTracked(cmd: string, opts: ExecOptions, signal?: AbortSignal): Promise<ExecOutcome> {
+  return new Promise<ExecOutcome>(resolve => {
+    const shellPath = typeof opts.shell === 'string' ? opts.shell : '/bin/sh'
+    const maxBuffer = typeof opts.maxBuffer === 'number' ? opts.maxBuffer : 1024 * 1024
+    const timeoutMs = typeof opts.timeout === 'number' ? opts.timeout : 0
+    let stdout = ''
+    let stderr = ''
+    let size = 0
+    let cancelled = false
+    let timedOut = false
+    let overflow = false
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let child: ReturnType<typeof spawn> | undefined
+
+    const finish = (outcome: ExecOutcome): void => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      resolve(outcome)
+    }
+    const stop = (): void => killProcessTree(child?.pid)
+    const onAbort = (): void => {
+      if (settled) return
+      cancelled = true
+      stop()
+    }
+
+    // Уже отменённый сигнал: команду не запускаем вовсе.
+    if (signal?.aborted) {
+      finish({ stdout: '', stderr: '', cancelled: true })
+      return
+    }
+
+    try {
+      child = spawn(shellPath, ['-c', cmd], {
+        cwd: typeof opts.cwd === 'string' ? opts.cwd : undefined,
+        env: (opts.env ?? undefined) as NodeJS.ProcessEnv | undefined,
+        // Своя группа процессов: kill(-pid) гасит всё дерево, а не только shell.
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    } catch (e) {
+      finish({ stdout: '', stderr: '', error: e as ExecError, cancelled: false })
+      return
+    }
+
+    child.stdout?.setEncoding('utf8')
+    child.stderr?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk: string) => {
+      size += Buffer.byteLength(chunk)
+      stdout += chunk
+      if (size > maxBuffer && !overflow) {
+        overflow = true
+        stop()
+      }
+    })
+    child.stderr?.on('data', (chunk: string) => {
+      size += Buffer.byteLength(chunk)
+      stderr += chunk
+      if (size > maxBuffer && !overflow) {
+        overflow = true
+        stop()
+      }
+    })
+
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true
+        stop()
+      }, timeoutMs)
+    }
+
+    child.on('error', (e: ExecError) => {
+      finish({ stdout, stderr, error: e, cancelled })
+    })
+
+    child.on('close', (code, sig) => {
+      if (overflow) {
+        finish({
+          stdout,
+          stderr,
+          error: makeExecError(cmd, {
+            code: 'ERR_CHILD_PROCESS_STDOUT_MAXBUFFER',
+            stdout,
+            stderr,
+            message: `Command failed: ${cmd}\nstdout maxBuffer length exceeded`,
+          }),
+          cancelled,
+        })
+        return
+      }
+      if (code === 0) {
+        finish({ stdout, stderr, cancelled })
+        return
+      }
+      finish({
+        stdout,
+        stderr,
+        error: makeExecError(cmd, {
+          code: typeof code === 'number' ? code : 1,
+          killed: timedOut,
+          signal: sig ?? undefined,
+          stdout,
+          stderr,
+          message: `Command failed: ${cmd}\n${stderr}`,
+        }),
+        cancelled,
+      })
+    })
+
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 /**
  * exec с ручкой отмены. promisify(exec) не отдаёт ChildProcess, поэтому
  * остановить команду извне было невозможно. Здесь держим ссылку на процесс и
  * по сигналу гасим всё дерево.
+ *
+ * Windows остаётся на exec: там дерево снимает `taskkill /T`, а ручная сборка
+ * аргументов ComSpec (`/d /s /c "…"`) повторяла бы внутренности Node.
  */
 function execTracked(cmd: string, opts: ExecOptions, signal?: AbortSignal): Promise<ExecOutcome> {
+  if (process.platform !== 'win32') return spawnTracked(cmd, opts, signal)
   return new Promise<ExecOutcome>(resolve => {
     let cancelled = false
     let settled = false

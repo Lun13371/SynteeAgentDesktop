@@ -44,6 +44,14 @@ test('run_command: AbortSignal останавливает команду и во
   assert.match(result.output, /\[stopped by user\]/)
 })
 
+test('run_command: на POSIX команда — лидер своей группы процессов', () => {
+  // Ловушка: exec() обнуляет detached, ребёнок остаётся в группе родителя, и
+  // kill(-pid) даёт ESRCH. Гасится только shell, а внуки (node, npm, gradle)
+  // переживают «Стоп» и держат пайпы открытыми — команда висит до своего конца.
+  assert.match(source, /detached: true/)
+  assert.match(source, /process\.platform !== 'win32'\) return spawnTracked/)
+})
+
 test('run_command: явный timeout продолжает работать', async () => {
   const started = Date.now()
   const result = await runCommand(HANGING, process.cwd(), shell, 1)
