@@ -10,6 +10,15 @@ import ChatContextMenu, { type ContextMenuPos } from '../../ui/ChatContextMenu/C
 import ExtensionsPopover from '../../ui/ExtensionsPopover/ExtensionsPopover'
 import { ProjectSettingsModal } from '../../ui/ProjectSettingsModal/ProjectSettingsModal'
 import ShareChatModal from '../../ui/ShareChatModal/ShareChatModal'
+import ChatImportDialog from '../../ui/ChatImportDialog/ChatImportDialog'
+import ChatExportDialog from '../../ui/ChatExportDialog/ChatExportDialog'
+import { useToast } from '../../ui/Toast/Toast'
+import {
+  chatTransferApi,
+  errorMessage,
+  type ChatImportPreview,
+  type ChatImportResult,
+} from '../../../utils/chatTransferApi'
 import Identicon from '../../ui/Identicon/Identicon'
 import UserCard, { fmtCost, fmtReset } from './UserCard'
 import { useChatStore, type RunStatus, type RunStatusInfo } from '../../../store/chat.store'
@@ -142,6 +151,10 @@ function dateGroup(ts: number): DateGroupKey {
 // переживает перезапуск приложения. По умолчанию — раскрытая форма.
 const RAIL_KEY = 'syntee:sidebarRail'
 
+// Персист галочки «включать вложения» для переносимого экспорта (.syntee-chat).
+// Значение по умолчанию — включено; '0' = пользователь выключил.
+const TRANSFER_ATTACHMENTS_KEY = 'syntee:chatTransferIncludeAttachments'
+
 // memo: ChatPage ре-рендерится ~20×/сек при стриминге и на каждый
 // scroll-range-change виртуализатора — без memo Sidebar (806 строк JSX,
 // весь список чатов) перерисовывался бы каждый раз. Пропсы стабилизированы
@@ -187,6 +200,14 @@ function Sidebar({
   const [extPopoverOpen, setExtPopoverOpen] = useState(false)
   const [settingsModalProject, setSettingsModalProject] = useState<Project | null>(null)
   const [shareTarget, setShareTarget] = useState<{ id: string; title: string } | null>(null)
+  // Перенос чата между установками (.syntee-chat): превью выбранного файла.
+  const [importPreview, setImportPreview] = useState<ChatImportPreview | null>(null)
+  const [exportTarget, setExportTarget] = useState<Chat | null>(null)
+  // Галочка в диалоге экспорта. По умолчанию включена,
+  // выбор запоминается между сессиями (как остальные rail-предпочтения).
+  const [includeAttachments, setIncludeAttachments] = useState<boolean>(() => {
+    try { return localStorage.getItem(TRANSFER_ATTACHMENTS_KEY) !== '0' } catch { return true }
+  })
   // Модалка удаления проекта: хранит проект + состояние чекбокса «удалить чаты».
   const [deleteProjectTarget, setDeleteProjectTarget] = useState<Project | null>(null)
   const [deleteProjectWithChats, setDeleteProjectWithChats] = useState(false)
@@ -666,6 +687,70 @@ function Sidebar({
     onChatsUpdate?.(chats.map(c => c.id === chat.id ? { ...c, color: color ?? undefined } : c))
   }
 
+  // ── Перенос чатов между установками (.syntee-chat) ──
+  // Экспорт: main сам открывает нативный диалог сохранения, в renderer
+  // возвращается только признак «сохранено/отменено».
+  const handleExportPortable = async (chat: Chat, includeAttachments: boolean) => {
+    try {
+      const saved = await chatTransferApi().exportPortable(chat.id, includeAttachments)
+      if (saved) useToast.getState().add(`Чат «${chat.title}» сохранён в .syntee-chat`, 'success')
+    } catch (e) {
+      useToast.getState().add(`Не удалось экспортировать чат: ${errorMessage(e, 'неизвестная ошибка')}`, 'error')
+    }
+  }
+
+  const rememberAttachmentsPref = (value: boolean) => {
+    setIncludeAttachments(value)
+    try { localStorage.setItem(TRANSFER_ATTACHMENTS_KEY, value ? '1' : '0') } catch { /* noop */ }
+  }
+
+  // Импорт: сначала выбор файла и разбор превью в main (null = отмена диалога).
+  const handlePickImport = async () => {
+    try {
+      const preview = await chatTransferApi().pickPortableImport()
+      if (!preview) return
+      setImportPreview(preview)
+    } catch (e) {
+      useToast.getState().add(`Не удалось прочитать файл чата: ${errorMessage(e, 'неизвестная ошибка')}`, 'error')
+    }
+  }
+
+  // Импорт завершён в main → перечитываем чаты/проекты, снимаем фильтры,
+  // которые могли бы спрятать новый чат, и открываем его обычным путём.
+  const handleImported = async (result: ChatImportResult) => {
+    try {
+      const [allProjects, allChats] = await Promise.all([
+        window.syntee.projects.getAll() as Promise<Project[]>,
+        window.syntee.chat.getAll() as Promise<Chat[]>,
+      ])
+      onProjectsUpdate?.(allProjects)
+      onChatsUpdate?.(allChats)
+      // Фильтры/поиск/скрытые проекты могли скрывать импортированный чат.
+      setSearch('')
+      setKbIndex(-1)
+      setChatFilter('all')
+      setHiddenProjects(new Set())
+      setSelectedIds(new Set())
+      // Импортированный чат мог попасть в свёрнутую группу проекта: раскрываем
+      // её явно. Авто-скролл по currentChatId (layout-effect выше) в этот же
+      // коммит ещё не видит новый чат — chatsRef обновляется в effect после
+      // отрисовки, — поэтому полагаться только на него нельзя: новый чат
+      // остался бы скрытым внутри «свёрнутой» папки.
+      const groupKey = result.projectId ?? '__noproject__'
+      setCollapsedProjects(prev => {
+        if (!prev.has(groupKey)) return prev
+        const next = new Set(prev)
+        next.delete(groupKey)
+        return next
+      })
+      if (result.projectId) onSelectProject?.(result.projectId)
+      onSelectChat?.(result.chatId)
+      useToast.getState().add('Чат импортирован', 'success')
+    } catch (e) {
+      useToast.getState().add(`Чат импортирован, но список не обновился: ${errorMessage(e, 'ошибка')}`, 'error')
+    }
+  }
+
   // ── Bulk actions (мультивыбор через Shift+клик) ──
   // Переиспользуем существующие single-chat IPC в цикле — chat:delete в main
   // делает критичную очистку (worker/queue/PTY/cost), не дублируем её.
@@ -1026,7 +1111,7 @@ function Sidebar({
           />
           <IconButton
             icon="plus"
-            label="Новый проект"
+            label="Создать или импортировать"
             data-new-project-btn
             onClick={(e) => {
               const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
@@ -1193,8 +1278,31 @@ function Sidebar({
         onDuplicate={handleDuplicate}
         onShare={handleShare}
         onExport={handleExport}
+        onExportPortable={setExportTarget}
         onDelete={handleDelete}
         onColor={handleColor}
+      />
+
+      {exportTarget && (
+        <ChatExportDialog
+          key={exportTarget.id}
+          title={exportTarget.title}
+          initialIncludeAttachments={includeAttachments}
+          onClose={() => setExportTarget(null)}
+          onConfirm={(value) => {
+            setExportTarget(null)
+            rememberAttachmentsPref(value)
+            void handleExportPortable(exportTarget, value)
+          }}
+        />
+      )}
+
+      {/* Импорт переносимого чата (.syntee-chat): превью + выбор проекта/папки. */}
+      <ChatImportDialog
+        preview={importPreview}
+        projects={projects}
+        onClose={() => setImportPreview(null)}
+        onImported={(result) => { void handleImported(result) }}
       />
 
       <ShareChatModal
@@ -1230,6 +1338,7 @@ function Sidebar({
           onClose: () => setNewProjectMenu(null),
           onEmpty: () => { onNewProject?.('empty'); setNewProjectMenu(null) },
           onExisting: () => { onNewProject?.('existing'); setNewProjectMenu(null) },
+          onImportChat: () => { setNewProjectMenu(null); void handlePickImport() },
           onNewChat: (projectId) => { onNewChat?.(projectId); setNewProjectMenu(null) },
         }}
       />
@@ -1570,6 +1679,7 @@ function Sidebar({
         onNewChat={(id) => { setRailCreateMenu(null); onNewChat?.(id) }}
         onNewChatWithoutProject={() => { setRailCreateMenu(null); onNewChatWithoutProject?.() }}
         onNewProjectMenu={(pos) => { setRailCreateMenu(null); setNewProjectMenu(pos) }}
+        onImportChat={() => { setRailCreateMenu(null); void handlePickImport() }}
         onKeepOpen={cancelRailHoverClose}
         onLeave={scheduleHoverClose}
       />
@@ -1674,6 +1784,7 @@ function NewProjectMenu({ pos, menuRef, projects, handlers }: {
     onClose: () => void
     onEmpty: () => void
     onExisting: () => void
+    onImportChat: () => void
     onNewChat: (projectId: string) => void
   }
 }) {
@@ -1705,6 +1816,11 @@ function NewProjectMenu({ pos, menuRef, projects, handlers }: {
           <button className="ctx-item" onClick={handlers.onExisting}>
             <AppIcon name="folder" size="sm" />
             <span>Выбрать существующую папку</span>
+          </button>
+          <div className="ctx-divider" />
+          <button type="button" className="ctx-item" onClick={handlers.onImportChat}>
+            <AppIcon name="download" size="sm" />
+            <span>Импорт чата…</span>
           </button>
           {projects.length > 0 && (
             <>
@@ -1969,7 +2085,7 @@ function RailProjectFlyout({
 // свёрнутым. «Новый проект» открывает существующее NewProjectMenu рядом —
 // data-new-project-btn exempts пункт от outside-close того меню.
 function RailCreateMenu({
-  state, projects, onNewChat, onNewChatWithoutProject, onNewProjectMenu,
+  state, projects, onNewChat, onNewChatWithoutProject, onNewProjectMenu, onImportChat,
   onKeepOpen, onLeave,
 }: {
   state: { top: number; maxHeight: number } | null
@@ -1977,6 +2093,7 @@ function RailCreateMenu({
   onNewChat: (projectId: string) => void
   onNewChatWithoutProject: () => void
   onNewProjectMenu: (pos: { x: number; y: number }) => void
+  onImportChat: () => void
   onKeepOpen: () => void
   onLeave: () => void
 }) {
@@ -2020,6 +2137,12 @@ function RailCreateMenu({
           >
             <AppIcon name="plus" size="sm" />
             <span className="srcm-item-text">Новый проект</span>
+          </button>
+          {/* Импорт .syntee-chat: в раскрытом сайдбаре это иконка в шапке,
+              в rail он недоступен — кладём пункт в это же меню. */}
+          <button className="srcm-item" onClick={onImportChat}>
+            <AppIcon name="download" size="sm" />
+            <span className="srcm-item-text">Импорт чата</span>
           </button>
         </motion.div>
       )}

@@ -84,6 +84,7 @@ import {
   type ActiveRun, type QueuedSend,
 } from './chatShared'
 import { registerProjectsIPC } from './projects.ipc'
+import { registerChatTransferIPC } from './chatTransfer.ipc'
 import { registerCheckpointIPC } from './chatCheckpoint.ipc'
 import { registerForkIPC } from './chatFork.ipc'
 import {} from './mentions.ipc'
@@ -157,6 +158,8 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
 
   // ── Проекты (рабочие директории) — вынесены в projects.ipc.ts ────────
   registerProjectsIPC(mainWindow)
+  // ── Портативный перенос чата (.syntee-chat) — chatTransfer.ipc.ts ────
+  registerChatTransferIPC(mainWindow)
 
   ipcMain.handle('chat:create', async (_, isIncognito = false, mode: ChatMode = 'code', projectId?: string, model?: { modelId?: string; modelProvider?: string; reasoningValue?: string }) => {
     return createChat(isIncognito, mode, projectId, model)

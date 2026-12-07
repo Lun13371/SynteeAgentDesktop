@@ -597,6 +597,10 @@ declare const synteeAPI: {
         setColor: (chatId: string, color: string | null) => Promise<any>;
         duplicate: (chatId: string) => Promise<any>;
         export: (chatId: string, format: "txt" | "md") => Promise<any>;
+        exportPortable: (chatId: string, includeAttachments: boolean) => Promise<boolean>;
+        pickPortableImport: () => Promise<import("../shared/chatTransfer").ChatImportPreview | null>;
+        importPortable: (token: string, target: import("../shared/chatTransfer").ChatImportTarget) => Promise<import("../shared/chatTransfer").ChatImportResult | null>;
+        discardPortableImport: (token: string) => Promise<void>;
         getQueue: (chatId: string) => Promise<any>;
         queueRemove: (chatId: string, queueId: string) => Promise<any>;
         queueReorder: (chatId: string, queueIds: string[]) => Promise<any>;

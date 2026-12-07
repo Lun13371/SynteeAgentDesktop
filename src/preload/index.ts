@@ -607,6 +607,21 @@ const synteeAPI = {
     setColor: (chatId: string, color: string | null) => ipcRenderer.invoke('chat:setColor', chatId, color),
     duplicate: (chatId: string) => ipcRenderer.invoke('chat:duplicate', chatId),
     export: (chatId: string, format: 'txt' | 'md') => ipcRenderer.invoke('chat:export', chatId, format),
+    // ── Портативный перенос чата (.syntee-chat) ──
+    // exportPortable: native save dialog в main → true; false = пользователь отменил.
+    // Инкогнито-чаты не экспортируются (промис реджектится с причиной).
+    exportPortable: (chatId: string, includeAttachments: boolean) =>
+      ipcRenderer.invoke('chat:exportPortable', chatId, includeAttachments) as Promise<boolean>,
+    // pickPortableImport: native open dialog → превью staged-импорта (без мутаций БД);
+    // null = диалог отменён. Ошибки валидации архива приходят реджектом.
+    pickPortableImport: () =>
+      ipcRenderer.invoke('chat:import:pick') as Promise<import('../shared/chatTransfer').ChatImportPreview | null>,
+    // importPortable: вливает staged-импорт в проект/папку; null = отменён выбор папки.
+    importPortable: (token: string, target: import('../shared/chatTransfer').ChatImportTarget) =>
+      ipcRenderer.invoke('chat:import:run', token, target) as Promise<import('../shared/chatTransfer').ChatImportResult | null>,
+    // discardPortableImport: выбросить staged-импорт (закрытие диалога в UI).
+    discardPortableImport: (token: string) =>
+      ipcRenderer.invoke('chat:import:discard', token) as Promise<void>,
     // ── Очередь запросов чата ──
     // getQueue возвращает meta ожидающих запросов (без активного).
     // queueRemove убирает запрос из очереди по queueId.
