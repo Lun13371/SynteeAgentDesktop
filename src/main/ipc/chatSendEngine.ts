@@ -68,8 +68,7 @@ import { log, withLogPrivacy } from '../../core/logger'
 import { perfMark, perfEvent, perfPhaseAsync } from '../../core/performanceDiagnostics'
 import { getMcpManager } from '../../core/mcp/McpManager'
 import { getPluginManager } from '../../core/plugins/pluginManager'
-import { getSkillManager } from '../../core/skills/skillManager'
-import { getSkillInstructions } from '../../core/skills/skillInstructions'
+
 import { resolveActive } from '../services/protectedVarsStore'
 import { secretPlaceholder } from '../../core/prompts/sections/secretsSection'
 import { classifyDiagnosticOutcome, isExplicitTaskContinuation, isVerificationCommand } from '../../shared/types/taskSummary'
@@ -85,7 +84,8 @@ import { executeManageChats } from '../services/delegatedChats'
 import { cleanupOrphanDraftFiles } from './mentions.ipc'
 // Разбитые модули chat.ipc (рефакторинг — код перенесён как есть).
 import { emitTaskSummary } from './taskSummary.ipc'
-import { buildExtensionsReport, getSystemPrompt } from './chatSystemPrompt'
+import { getSystemPrompt } from './chatSystemPrompt'
+import { extensionToolReply } from './extensionTools'
 import { processAttachmentsAndStream } from './chatAttachments'
 import { createCompactDivider, emitChatCompacted, getLiveMessages, persistTailToolTrim } from './chatCompaction'
 import { autoNameChat, isChatTitleDefault } from './chatAutoTitle'
@@ -2147,58 +2147,10 @@ async function runChatSendScoped(
           break
         }
 
-        case 'list_extensions': {
-          ;(async () => {
-            try {
-              const report = await buildExtensionsReport(params.chatId, msg.options as Parameters<typeof buildExtensionsReport>[1])
-              worker.postMessage({
-                type: 'list_extensions_reply',
-                replyId: msg.replyId,
-                report,
-              })
-            } catch (e) {
-              worker.postMessage({
-                type: 'list_extensions_reply',
-                replyId: msg.replyId,
-                report: `Ошибка получения расширений: ${(e as Error).message}`,
-              })
-            }
-          })()
+        case 'list_extensions':
+        case 'get_skill':
+          worker.postMessage(extensionToolReply(params.chatId, msg))
           break
-        }
-
-        case 'get_skill': {
-          ;(async () => {
-            try {
-              const skillName = msg.skillName as string
-              const wctx = (() => {
-                try { return getChatWorkdirContext(params.chatId) } catch { return {} as ReturnType<typeof getChatWorkdirContext> }
-              })()
-              const workdir = wctx.workdir
-              let skillProjectId: string | undefined
-              if (workdir) {
-                const found = getAllProjects().find(p => p.workdir === workdir)
-                skillProjectId = found?.id
-              }
-              const allSkills = getSkillManager().getAllWithState({
-                projectWorkdir: workdir,
-                projectId: skillProjectId,
-              })
-              worker.postMessage({
-                type: 'get_skill_reply',
-                replyId: msg.replyId,
-                instructions: getSkillInstructions(allSkills, skillName),
-              })
-            } catch (e) {
-              worker.postMessage({
-                type: 'get_skill_reply',
-                replyId: msg.replyId,
-                instructions: `Ошибка: ${(e as Error).message}`,
-              })
-            }
-          })()
-          break
-        }
 
         case 'rate_limit':
           run.bufferedRateLimitSec = msg.waitSec as number

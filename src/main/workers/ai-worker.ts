@@ -24,6 +24,7 @@ import { setGatewayModelsCache } from '../../core/tokens/gatewayModelsCache'
 import { getToolSchemas } from '../../core/tools/index'
 import { requestBrowserOperation } from '../../core/agent/browserWorkerBroker'
 import { requestMcpTool } from '../../core/mcp/mcpWorkerBroker'
+import { requestMainReply } from './requestMainReply'
 import { filterToolSchemas, getToolSettings } from '../../shared/toolSettings'
 import { teardownSidecar } from '../../core/sidecar/sidecarClient'
 import { log, setDefaultLogPrivacy, flushLogs } from '../../core/logger'
@@ -866,9 +867,10 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
             })
           },
           onQuestion: (questions) => {
-            return new Promise((resolve) => {
+            return new Promise((resolve, reject) => {
               const reqId = `question-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
               replyHandlers.set(`question-reply-${reqId}`, (reply) => {
+                if (typeof reply.error === 'string') { reject(new Error(reply.error)); return }
                 const answers = (reply.answers as import('../../shared/types').QuestionAnswer[]) ?? []
                 resolve(answers)
               })
@@ -1105,23 +1107,15 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
             // Fire-and-forget: событие tool:call для плагинов (main рассылает).
             send({ type: 'tool_call_event', chatId, msgId, toolName: name, args })
           },
-          onListExtensions: (options) => {
-            return new Promise((resolve) => {
-              const replyId = `list-ext-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-              replyHandlers.set(replyId, (reply) => {
-                resolve((reply.report as string) ?? 'Расширения недоступны')
-              })
-              send({ type: 'list_extensions', chatId, msgId, replyId, options })
-            })
+          onListExtensions: async (options, signal = runAbort.signal) => {
+            const reply = await requestMainReply({ type: 'list_extensions', chatId, msgId, options }, replyHandlers, send, signal, 20_000)
+            if (typeof reply.report !== 'string') throw new Error('list_extensions: invalid response from main')
+            return reply.report
           },
-          onGetSkill: (name) => {
-            return new Promise((resolve) => {
-              const replyId = `get-skill-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-              replyHandlers.set(replyId, (reply) => {
-                resolve((reply.instructions as string) ?? 'Скилл не найден')
-              })
-              send({ type: 'get_skill', chatId, msgId, replyId, skillName: name })
-            })
+          onGetSkill: async (name, signal = runAbort.signal) => {
+            const reply = await requestMainReply({ type: 'get_skill', chatId, msgId, skillName: name }, replyHandlers, send, signal, 20_000)
+            if (typeof reply.instructions !== 'string') throw new Error('get_skill: invalid response from main')
+            return reply.instructions
           },
           onSaveMemory: (params) => {
             return new Promise((resolve) => {

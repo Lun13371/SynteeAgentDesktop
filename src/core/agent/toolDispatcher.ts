@@ -693,7 +693,7 @@ export class ToolDispatcher {
           scope: typeof resolvedArgs.scope === 'string' ? resolvedArgs.scope : undefined,
           query: typeof resolvedArgs.query === 'string' ? resolvedArgs.query.slice(0, 200) : undefined,
           offset: typeof resolvedArgs.offset === 'number' ? resolvedArgs.offset : undefined,
-        })
+        }, signal)
         return { success: true, output: report }
       }
       case 'get_skill': {
@@ -702,7 +702,7 @@ export class ToolDispatcher {
         }
         const skillName = resolvedArgs.name as string
         if (!skillName) return { success: false, output: '', error: 'name обязательный параметр' }
-        const instructions = await callbacks.onGetSkill(skillName)
+        const instructions = await callbacks.onGetSkill(skillName, signal)
         return { success: true, output: instructions }
       }
       case 'manage_chats': {

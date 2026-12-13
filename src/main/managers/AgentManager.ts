@@ -33,6 +33,7 @@ import { getSubagentRole, buildSubagentSystemPrompt } from '../../shared/subagen
 import { buildSubagentMapGuidance } from '../../shared/codeNavigationGuidance'
 import { stripFinalMarkers } from '../../shared/finalAnswer'
 import { activeRuns, confirmCallbacks, questionCallbacks } from '../ipc/chatShared'
+import { extensionToolReply } from '../ipc/extensionTools'
 import { getNotificationManager } from './NotificationManager'
 import { searchAllSources, saveMemoryItem, type SaveMemoryInput } from '../../core/memory/MemoryStore'
 import { bumpMemoryHit } from '../../core/memory/store/utils'
@@ -695,15 +696,33 @@ class AgentManager {
       const workerPath = join(__dirname, 'ai-worker.js')
       let timeoutTimer: ReturnType<typeof setTimeout> | undefined
       const pendingRequests = new Map<string, 'confirm' | 'question'>()
+      const clearPendingRequest = (reqId: string, kind: 'confirm' | 'question') => {
+        pendingRequests.delete(reqId)
+        if (kind === 'confirm') confirmCallbacks.delete(reqId)
+        else questionCallbacks.delete(reqId)
+        ipcMain.removeAllListeners(`agent:${kind}:response:${reqId}`)
+      }
+      const sendPrompt = (channel: 'agent:confirm' | 'agent:question', payload: unknown): boolean => {
+        try {
+          const win = this.windowGetter?.()
+          const target = Array.isArray(win) ? win[0] : win
+          if (!target || target.isDestroyed()) return false
+          const contents = target.webContents
+          if (contents.isDestroyed() || contents.isCrashed()) return false
+          contents.send(channel, payload)
+          return true
+        } catch {
+          // The renderer can close between the liveness check and send().
+          return false
+        }
+      }
       const resolve = (result: { summary: string; error?: string }) => {
         if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = undefined }
         this.resolvers.delete(record.id)
         const hostWin = this.windowGetter?.()
         const targetWin = Array.isArray(hostWin) ? hostWin[0] : hostWin
         for (const [reqId, kind] of pendingRequests) {
-          if (kind === 'confirm') confirmCallbacks.delete(reqId)
-          else questionCallbacks.delete(reqId)
-          ipcMain.removeAllListeners(`agent:${kind}:response:${reqId}`)
+          clearPendingRequest(reqId, kind)
           // Суб-агент завершён/остановлен — его вопрос и диалог подтверждения
           // больше не актуальны, убираем их из глобальных оверлеев.
           if (kind === 'question') {
@@ -808,15 +827,14 @@ class AgentManager {
       agentSettings.maxSteps = Number.isFinite(configuredMaxSteps) && configuredMaxSteps > 0
         ? Math.min(1024, Math.floor(configuredMaxSteps))
         : 256
-      // §roles — tool filtering: отдаём только тулы из role allowlist.
-      // Пустой allowlist (implementer) = полный набор (обратная совместимость).
-      // MCP tools (префикс mcp__) всегда проходят.
-      // §no-nested-subagents — spawn_agent и get_agent_status ВСЕГДА вырезаются
-      // из тулов саб-агента, независимо от роли. Саб-агент не может спавнить
-      // вложенных саб-агентов — только основной агент имеет этот тул.
-      // manage_dots тоже: round-trip идёт через message-handler основного
-      // чат-воркера, которого у саб-агента нет — тул бы завис.
-      const NO_NESTED_TOOLS = new Set(['spawn_agent', 'get_agent_status', 'manage_dots', 'manage_chats', 'get_main_chat_messages'])
+      // Apply the role allowlist, then exclude tools that require a foreground
+      // chat worker even for the unrestricted implementer. Subagent runs have
+      // no working-memory or todo update handler; advertising those tools would
+      // report success without updating the intended state.
+      const foregroundOnlyTools = new Set([
+        'spawn_agent', 'get_agent_status', 'manage_dots', 'manage_chats', 'get_main_chat_messages',
+        'update_working_memory', 'update_todo',
+      ])
       const fullSchemas = getToolSchemas({
         mode: record.mode,
         browserMode,
@@ -830,7 +848,7 @@ class AgentManager {
             return roleDef.allowedTools.includes(name)
           })
         : fullSchemas
-      ).filter(s => !NO_NESTED_TOOLS.has(s.function.name)
+      ).filter(s => !foregroundOnlyTools.has(s.function.name)
         && (s.function.name !== 'project_map' || !!context?.projectId))
       // §roles — subagentRole для Agent.run() options (defense-in-depth в Agent.ts)
       const subagentRole = record.role
@@ -875,6 +893,11 @@ class AgentManager {
         }
         if (record.status !== 'running') return
         switch (msg.type) {
+          case 'list_extensions':
+          case 'get_skill':
+            worker.postMessage(extensionToolReply(record.chatId, msg))
+            break
+
           // Worker поймал 401 от gateway и просит свежий JWT (сам рефрешить
           // не может — electron-store в worker недоступен). Отвечаем токеном
           // (или null, если refresh-токен тоже мёртв).
@@ -1183,24 +1206,24 @@ resolve({ summary: record.summary, error: record.error })
             const { reqId, toolName, args } = msg as { reqId: string; toolName: string; args: Record<string, unknown>; dangerLevel?: string; dangerReason?: string; previewDiff?: string }
             pendingRequests.set(reqId, 'confirm')
             confirmCallbacks.set(reqId, (approved: boolean, always?: string, toolWide?: boolean) => {
-              const grant = this.store ? persistApprovalGrant(this.store, { toolName, args, chatId: record.chatId, approved, always, toolWide, role: 'subagent' }) : undefined
-              pendingRequests.delete(reqId)
-              ipcMain.removeAllListeners(`agent:confirm:response:${reqId}`)
+              clearPendingRequest(reqId, 'confirm')
               if (record.status !== 'running') return
+              const grant = this.store ? persistApprovalGrant(this.store, { toolName, args, chatId: record.chatId, approved, always, toolWide, role: 'subagent' }) : undefined
               worker.postMessage({ type: 'confirm_reply', replyId: `confirm-reply-${reqId}`, approved, always: grant?.scope, match: grant?.match })
             })
             ipcMain.once(`agent:confirm:response:${reqId}`, (_, approved: boolean, always?: string, toolWide?: boolean) => {
-              const cb = confirmCallbacks.get(reqId)
-              if (cb) { confirmCallbacks.delete(reqId); cb(approved, always, toolWide) }
+              confirmCallbacks.get(reqId)?.(approved, always, toolWide)
             })
-            const win = this.windowGetter?.()
-            const target = Array.isArray(win) ? win[0] : win
-            target?.webContents.send('agent:confirm', {
+            if (!sendPrompt('agent:confirm', {
               reqId, toolName, args,
               dangerLevel: msg.dangerLevel,
               dangerReason: msg.dangerReason,
               previewDiff: msg.previewDiff,
-            })
+            })) {
+              clearPendingRequest(reqId, 'confirm')
+              worker.postMessage({ type: 'confirm_reply', replyId: `confirm-reply-${reqId}`, approved: false })
+              break
+            }
             {
               const nm = getNotificationManager()
               const dangerLevel = (msg as { dangerLevel?: string }).dangerLevel
@@ -1228,21 +1251,22 @@ resolve({ summary: record.summary, error: record.error })
             const questions = msg.questions as import('../../shared/types').QuestionSpec[]
             pendingRequests.set(reqId, 'question')
             questionCallbacks.set(reqId, (answers: import('../../shared/types').QuestionAnswer[]) => {
-              pendingRequests.delete(reqId)
-              ipcMain.removeAllListeners(`agent:question:response:${reqId}`)
+              clearPendingRequest(reqId, 'question')
               if (record.status !== 'running') return
               worker.postMessage({ type: 'question_reply', replyId: `question-reply-${reqId}`, answers })
             })
             ipcMain.once(`agent:question:response:${reqId}`, (_e, answers: import('../../shared/types').QuestionAnswer[]) => {
-              const cb = questionCallbacks.get(reqId)
-              if (cb) { questionCallbacks.delete(reqId); cb(answers) }
+              questionCallbacks.get(reqId)?.(answers)
             })
-            {
-              const win = this.windowGetter?.()
-              const target = Array.isArray(win) ? win[0] : win
-              target?.webContents.send('agent:question', {
-                reqId, questions, chatId: record.chatId, msgId: msg.msgId,
+            if (!sendPrompt('agent:question', { reqId, questions, chatId: record.chatId, msgId: msg.msgId })) {
+              clearPendingRequest(reqId, 'question')
+              worker.postMessage({
+                type: 'question_reply', replyId: `question-reply-${reqId}`,
+                error: 'ask_user is unavailable: no live chat window could receive the question.',
               })
+              break
+            }
+            {
               const nm = getNotificationManager()
               const firstQ = questions[0]
               if (firstQ) {
@@ -1329,6 +1353,12 @@ resolve({ summary: record.summary, error: record.error })
           case 'browser_op_cancel':
             // Handled by the same scoped broker as ordinary chat workers.
             break
+          default:
+            if (typeof msg.replyId === 'string') {
+              const error = `Subagent worker request has no handler: ${String(msg.type)}`
+              log('[AgentManager] %s', error)
+              worker.postMessage({ type: 'worker_rpc_error', replyId: msg.replyId, success: false, error })
+            }
         }
       })
 

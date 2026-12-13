@@ -19,11 +19,11 @@ import { compactStoredProjectScan } from '../../core/projectMap/projectScan'
 import { readProjectContextFiles } from '../../core/prompts/projectInstructions'
 import { resolveActive } from '../services/protectedVarsStore'
 import { getSkillManager } from '../../core/skills/skillManager'
-import { getMcpManager } from '../../core/mcp/McpManager'
+
 import { getPluginManager } from '../../core/plugins/pluginManager'
 import { perfPhase, perfPhaseAsync } from '../../core/performanceDiagnostics'
 import { log } from '../../core/logger'
-import { formatSkillSearch } from '../../core/skills/skillSearch'
+
 import { DEFAULT_AGENT_SETTINGS } from '../../shared/types'
 import type { AgentSettings } from '../../shared/types'
 
@@ -288,138 +288,4 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
     }
     return systemPrompt
 
-}
-
-/**
- * Строит текстовый отчёт об установленных расширениях для агента
- * (тул list_extensions). Включает MCP-серверы (статус, тулы) и skills.
- */
-export async function buildExtensionsReport(chatId: string, options?: { scope?: string; query?: string; offset?: number }): Promise<string> {
-    if (options?.scope === 'skills') {
-      const { workdir } = getChatWorkdirContext(chatId)
-      const projectId = workdir ? getAllProjects().find(p => path.resolve(p.workdir) === path.resolve(workdir))?.id : undefined
-      const skills = getSkillManager().getAllWithState({ projectWorkdir: workdir, projectId })
-      return formatSkillSearch(skills, options.query, options.offset)
-    }
-    const lines: string[] = []
-
-    // MCP-серверы
-    try {
-      const mgr = getMcpManager()
-      const wctx = (() => {
-        try { return getChatWorkdirContext(chatId) } catch { return {} as ReturnType<typeof getChatWorkdirContext> }
-      })()
-      const mcpWorkdir = wctx.workdir
-      let mcpProjectId: string | undefined
-      if (mcpWorkdir) {
-        const found = getAllProjects().find(p => p.workdir === mcpWorkdir)
-        mcpProjectId = found?.id
-      }
-      const servers = mgr.getAllServers({ projectWorkdir: mcpWorkdir, projectId: mcpProjectId })
-        .filter(s => s.enabled && mgr.isScopeApplicable(s.scope, mcpProjectId))
-      lines.push('## MCP-серверы')
-      if (servers.length === 0) {
-        lines.push('MCP-серверы не установлены.')
-      } else {
-        for (const srv of servers) {
-          const statusIcon = srv.status === 'connected' ? '✓' : srv.status === 'connecting' ? '⏳' : srv.status === 'error' ? '✗' : '○'
-          lines.push(`- ${statusIcon} **${srv.name}** (${srv.status})${srv.enabled ? '' : ' [отключён]'}${srv.source === 'global' ? '' : ' [проект]'}`)
-          if (srv.error) lines.push(`  Ошибка: ${srv.error.slice(0, 200)}`)
-          if (srv.tools.length > 0) {
-            lines.push(`  Тулы: ${srv.tools.map(t => t.shortName).join(', ')}`)
-          } else if (srv.status === 'connected') {
-            lines.push('  Тулы: (нет)')
-          }
-        }
-      }
-    } catch (e) {
-      const msg = (e as Error).message
-      log('[list_extensions] MCP error:', msg)
-      lines.push('## MCP-серверы')
-      lines.push(`MCP недоступен: ${msg}`)
-    }
-
-    // Skills
-    lines.push('')
-    lines.push('## Skills')
-    lines.push('Skills — инструкции для подходящих задач. Сначала вызови get_skill(name или точный id), затем следуй инструкциям. Папки содержат вложенные скиллы и связанные материалы; get_skill возвращает базовую папку для относительных ссылок.')
-    try {
-      const wctx = (() => {
-        try { return getChatWorkdirContext(chatId) } catch { return {} as ReturnType<typeof getChatWorkdirContext> }
-      })()
-      const workdir = wctx.workdir
-      let skillProjectId: string | undefined
-      if (workdir) {
-        const found = getAllProjects().find(p => p.workdir === workdir)
-        skillProjectId = found?.id
-      }
-      // Показываем ВСЕ skills с состоянием — не только активные.
-      const allSkills = getSkillManager().getAllWithState({
-        projectWorkdir: workdir,
-        projectId: skillProjectId,
-      })
-      if (allSkills.length === 0) {
-        lines.push('Скиллы не установлены. Создайте .md-файл в .syntee/skills/ проекта или userData/skills/.')
-      } else {
-        const active = allSkills.filter(s => s.state.enabled)
-        const inactive = allSkills.filter(s => !s.state.enabled)
-        if (active.length > 0) {
-          lines.push(`Активные (${active.length}):`)
-          for (const s of active) {
-            lines.push(`- **${s.name}** [${s.source}] (id: ${s.id}; путь: ${s.relativePath ?? s.filePath}): ${s.description || '(без описания)'}`)
-          }
-        }
-        if (inactive.length > 0) {
-          lines.push(`Неактивные (${inactive.length}, можно включить в Настройки → Расширения):`)
-          for (const s of inactive) {
-            lines.push(`- ${s.name} [${s.source}] (id: ${s.id}; путь: ${s.relativePath ?? s.filePath}): ${s.description || '(без описания)'}`)
-          }
-        }
-      }
-    } catch (e) {
-      const msg = (e as Error).message
-      log('[list_extensions] Skills error:', msg)
-      lines.push(`Ошибка загрузки скиллов: ${msg}`)
-    }
-
-    // Plugins
-    lines.push('')
-    lines.push('## Плагины')
-    lines.push('Плагины — локальные расширения с кодом (utilityProcess). Их тулы имеют формат plugin__{pluginId}__{toolName} и вызываются как обычные тулы.')
-    try {
-      const wctx = (() => {
-        try { return getChatWorkdirContext(chatId) } catch { return {} as ReturnType<typeof getChatWorkdirContext> }
-      })()
-      const workdir = wctx.workdir
-      let pluginProjectId: string | undefined
-      if (workdir) {
-        pluginProjectId = getAllProjects().find(p => p.workdir === workdir)?.id
-      }
-      const allPlugins = getPluginManager().getAllWithState({
-        projectWorkdir: workdir,
-        projectId: pluginProjectId,
-      })
-      if (allPlugins.length === 0) {
-        lines.push('Плагины не установлены. Папка плагина: plugin.json + entry (см. секцию Where to install extensions).')
-      } else {
-        for (const p of allPlugins) {
-          const statusIcon = p.status === 'running' ? '✓' : p.status === 'error' ? '✗' : '○'
-          lines.push(`- ${statusIcon} **${p.manifest.name}** (id: ${p.id}, v${p.manifest.version}, ${p.status})${p.state.enabled ? '' : ' [отключён]'}${p.source === 'global' ? '' : ' [проект]'}`)
-          if (p.error) lines.push(`  Ошибка: ${p.error.slice(0, 200)}`)
-          if (p.manifest.description) lines.push(`  ${p.manifest.description}`)
-          if (p.tools.length > 0) {
-            lines.push(`  Тулы: ${p.tools.map(t => t.shortName).join(', ')}`)
-          }
-          if (p.manifest.permissions?.length) {
-            lines.push(`  Права: ${p.manifest.permissions.join(', ')}`)
-          }
-        }
-      }
-    } catch (e) {
-      const msg = (e as Error).message
-      log('[list_extensions] Plugins error:', msg)
-      lines.push(`Ошибка загрузки плагинов: ${msg}`)
-    }
-
-    return lines.join('\n')
 }
