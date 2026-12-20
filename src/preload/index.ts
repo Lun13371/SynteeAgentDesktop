@@ -686,6 +686,13 @@ const synteeAPI = {
     // БЕЗ применения частичного результата к чату (summary/divider не
     // пишутся). Возвращает { cancelled: boolean }.
     compactCancel: (chatId: string) => ipcRenderer.invoke('chat:compact:cancel', chatId),
+    // Умное автосжатие: { chatId, active } — фоновое сжатие началось/закончилось.
+    // Нужно для прогресса и кнопки «Отменить» (отмена — через compactCancel).
+    onSmartCompact: (cb: (data: { chatId: string; active: boolean }) => void) => {
+      const handler = (_: unknown, data: unknown) => cb(data as { chatId: string; active: boolean })
+      ipcRenderer.on('chat:smart-compact', handler)
+      return () => ipcRenderer.removeListener('chat:smart-compact', handler)
+    },
     // ── /fork — дублировать чат с этого места ──
     // Создаёт новый чат, копируя сообщения+working memory+summary+project.
     // Возвращает { chatId, messages, title } нового чата или { error }.

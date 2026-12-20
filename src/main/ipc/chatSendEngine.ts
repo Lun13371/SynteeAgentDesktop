@@ -63,6 +63,7 @@ import { getMessagesAfterLatestCompactCached } from './historyCache'
 import { buildContextHistory, countToolCalls, formatReplyQuote } from './chatContextHelpers'
 import { buildContextUsagePayload, type ContextUsageBreakdown, type ContextUsagePayload } from '../../shared/contextUsage'
 import { rememberContextUsage } from './contextUsageCache'
+import { scheduleSmartCompact } from './chatCompactRun'
 import { slimMessageForUI } from './slimMessages'
 import { log, withLogPrivacy } from '../../core/logger'
 import { perfMark, perfEvent, perfPhaseAsync } from '../../core/performanceDiagnostics'
@@ -935,6 +936,15 @@ async function runChatSendScoped(
       // drainQueue сам эмитит CHAT_QUEUE_UPDATED (очередь стала короче,
       // а следующий элемент переехал в activeRunMeta).
       drainQueue(win, params.chatId)
+
+      // Умное автосжатие: ход завершён, чат свободен — если контекст
+      // перевалил за рабочий порог, фоном сожмём историю (см. chatCompactRun).
+      // Проверка отложенная: если пользователь сразу пишет дальше, сжатие
+      // отменится по guard'ам (активный ран / очередь).
+      scheduleSmartCompact(store, params.chatId, win, {
+        incognito: params.incognito,
+        finishReason,
+      })
     }
     run.sendDone = sendDone
 

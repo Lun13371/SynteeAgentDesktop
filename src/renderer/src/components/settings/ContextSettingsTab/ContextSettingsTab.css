@@ -78,3 +78,41 @@
   border-radius: 4px;
   color: var(--accent);
 }
+
+/* ── Умное сжатие контекста ────────────────────────────────────────
+   Предупреждение о цене/потере деталей: тонкая акцентная полоса слева,
+   чтобы текст читался как «важно», но не выглядел ошибкой. */
+.ctx-intro-warn {
+  border-left: 2px solid var(--border-strong);
+  padding-left: 10px;
+  margin-left: 2px;
+}
+
+/* Блок порогов: адаптивный переключатель + ручные слайдеры под ним */
+.ctx-threshold {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  padding: 2px 0 4px;
+}
+
+.ctx-threshold-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* Подсказки внутри .ctx-field уже с отступом от label — в блоке порогов
+   и вложенных полях лишний padding-left не нужен. */
+.ctx-hint--inline {
+  padding: 0;
+}
+
+/* Segmented control в поле режима — по левому краю, не на всю ширину */
+.ctx-field .ui-segmented {
+  align-self: flex-start;
+}

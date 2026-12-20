@@ -45,6 +45,19 @@ test('billing panel shows incomplete totals even when every accepted request lac
     '../ContextManager/ContextManager': { default: () => null, __esModule: true },
     '../../../store/auth.store': { useAuthStore: selector => selector({ user: null }) },
     '../../../utils/popupAnchor': {},
+    // Пороги/настройки сжатия: кольцо читает их для блока рекомендации.
+    // Здесь не предмет теста (проверяется биллинг), поэтому — заглушки;
+    // пороги 0 отключают блок рекомендации, не влияя на суммы.
+    '../../../utils/compactThresholds': {
+      readCompactPrefs: () => ({ smartAutoCompact: true, compactReminders: true, showCompactResult: true, compactRelevance: true, compactRecommendTokens: 0, compactAutoTokens: 0 }),
+      getCompactThresholds: () => ({ recommendAt: 0, repeatAt: 0, autoAt: 0 }),
+    },
+    '../../../store/settings.store': {
+      useSettingsStore: Object.assign(
+        selector => selector({ settings: { contextSettings: {} } }),
+        { getState: () => ({ settings: { contextSettings: {} }, set: () => {} }) },
+      ),
+    },
     './ContextRing.css': {},
   }, { document: { body: {} } })
   const markup = renderToStaticMarkup(React.createElement(ContextRing, { info: {

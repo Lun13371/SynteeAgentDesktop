@@ -26,6 +26,13 @@ export function createCompactDivider(chatId: string, opts: {
   createdAt?: number
   /** Пометка ручного /compact: 'last' | 'full', при фокусе — 'last + фокус'. */
   modeLabel?: string
+  /**
+   * Значение slashCommand.args у divider'а. Пустая строка — ручной /compact.
+   * 'smart' — умное автосжатие: renderer по этому признаку скрывает
+   * разделитель, когда пользователь выключил показ результата
+   * (showCompactResult), не ломая при этом границу live-истории.
+   */
+  modeArgs?: string
 }): Message {
   const tokensSaved = Math.max(0, opts.tokensBefore - opts.tokensAfter)
   const modeSuffix = opts.modeLabel ? ` (${opts.modeLabel})` : ''
@@ -37,7 +44,7 @@ export function createCompactDivider(chatId: string, opts: {
     content,
     createdAt: opts.createdAt ?? Date.now(),
     isPinned: 0,
-    slashCommand: { name: 'compact', args: '' },
+    slashCommand: { name: 'compact', args: opts.modeArgs ?? '' },
     compactSummary: opts.summaryContent,
     compactStats: {
       removedCount: opts.removedCount,

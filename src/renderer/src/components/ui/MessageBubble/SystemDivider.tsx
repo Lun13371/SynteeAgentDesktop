@@ -8,6 +8,8 @@ import type { Message } from '../../../../../shared/types'
 import { normalizeMathDelimiters } from '@shared/mathNormalize'
 import AppIcon from '../AppIcon/AppIcon'
 import { useChatRemeasure } from './remeasure'
+import { useSettingsStore } from '../../../store/settings.store'
+import { readCompactPrefs } from '../../../utils/compactThresholds'
 
 // Module-level кэш redo-статуса. Виртуализатор монтирует/демонтирует
 // разделители при скролле — без кэша каждый remount дёргал IPC canRedo.
@@ -17,6 +19,14 @@ const redoStatusCache = new Map<string, boolean>()
 // Компактный формат кол-ва символов live-резюме: 850 → «850», 12340 → «12.3k».
 function fmtChars(n: number): string {
   return n >= 1000 ? (Math.round(n / 100) / 10).toLocaleString('ru') + 'k' : String(n)
+}
+
+// Токены для чипа статистики сжатия: 123456 → «123.5k».
+function fmtTok(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0'
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M'
+  if (n >= 1000) return (n / 1000).toFixed(1) + 'k'
+  return String(Math.round(n))
 }
 
 // System-разделитель — полоса поперёк чата для system-сообщений (откаты,
@@ -34,6 +44,14 @@ export function SystemDivider({ message, isRewind, isCompact, isCompacting, time
   const [canRedo, setCanRedo] = useState(false)
   const [redoing, setRedoing] = useState(false)
   const [expanded, setExpanded] = useState(false)
+  // showCompactResult=false скрывает ТОЛЬКО результат автоматического сжатия
+  // (smart/auto). Ручной /compact остаётся видимым всегда, а из БД ничего не
+  // удаляется: разделитель — граница middle|tail, без него лента «рвётся».
+  const contextSettingsRaw = useSettingsStore(s => s.settings.contextSettings)
+  const showCompactResult = readCompactPrefs(contextSettingsRaw).showCompactResult
+  const autoCompactResult = message.slashCommand?.name === 'compact'
+    && (message.slashCommand?.args === 'smart' || message.slashCommand?.args === 'auto')
+  const hideCompactResult = autoCompactResult && !showCompactResult
   // Перемер ряда виртуализатора после settle. Анимация height:0→'auto' ниже
   // может оставить в кэше промежуточную высоту → следующий ряд налезает на этот.
   // onAnimationComplete форсит resizeItem с финальной высотой. Вне провайдера
@@ -97,6 +115,18 @@ export function SystemDivider({ message, isRewind, isCompact, isCompacting, time
     window.syntee.chat.compactCancel(message.chatId).catch(() => {})
   }, [message.chatId])
 
+  // Скрываем результат автоматического сжатия целиком (не «свернуть»):
+  // пользователь отключил показ, но boundary в БД остаётся.
+  if (hideCompactResult) return null
+
+  // % экономии — только из реальной статистики разделителя (compactStats).
+  // Если main уже вписал before→after в текст — не дублируем.
+  const stats = message.compactStats
+  const savedPct = stats && stats.tokensBefore > 0 && stats.tokensSaved > 0
+    ? Math.round((stats.tokensSaved / stats.tokensBefore) * 100)
+    : null
+  const showStatsChip = isCompact && !!stats && savedPct != null && !message.content.includes('→')
+
   const variantClass = isRewind ? 'message-system-divider--rewind'
     : isCompact ? 'message-system-divider--compact'
     : isCompacting ? 'message-system-divider--compact message-system-divider--compacting'
@@ -122,6 +152,14 @@ export function SystemDivider({ message, isRewind, isCompact, isCompacting, time
         {isCompacting && liveSummary && (
           <span className="message-system-divider__stats" title="Символов в резюме">
             {fmtChars(liveSummary.length)} симв
+          </span>
+        )}
+        {showStatsChip && stats && (
+          <span
+            className="message-system-divider__stats"
+            title={`Сжатие: ${stats.tokensBefore} → ${stats.tokensAfter} токенов, удалено ${stats.removedCount} сообщ.`}
+          >
+            {fmtTok(stats.tokensBefore)}→{fmtTok(stats.tokensAfter)} tok · −{savedPct}%
           </span>
         )}
         {timeEl}

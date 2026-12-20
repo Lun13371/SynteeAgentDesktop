@@ -88,6 +88,12 @@ interface ChatInputProps {
   workdir?: string
   /** Статистика сжатий сессии для ContextRing (кол-во + сэкономлено токенов). */
   compactSessionStats?: { count: number; totalTokensSaved: number }
+  /** Слот над инпут-блоком (напоминание о сжатии контекста). Рендерится
+   *  внутри .chat-input-wrap — контейнер абсолютный, снаружи карточка
+   *  не встала бы над полем. */
+  aboveInput?: React.ReactNode
+  /** Запуск существующего /compact из панели кольца контекста. */
+  onCompact?: (args?: string) => void | Promise<void>
   goal?: import('../../../../../shared/types/goal').ChatGoal | null
   onGoalChange?: (goal: import('../../../../../shared/types/goal').ChatGoal | null) => void
   /** Кастомные slash-команды (из .md-файлов). Загружаются в ChatPage и
@@ -160,6 +166,7 @@ function ChatInput({
   replyTo, onCancelReply,
   isGenerating, onStop,
   contextInfo, showContextRing = true,
+  aboveInput, onCompact,
   value, onChangeValue,
   inputHistory = [],
   mainModelId = '',
@@ -1200,6 +1207,10 @@ function ChatInput({
     <div
       className={`chat-input-wrap ${isIncognito ? 'chat-input-wrap--incognito' : ''}`}>
 
+      {/* Слот над инпут-блоком: напоминание о сжатии контекста (ChatPage).
+          Внутри wrap — потому что .chat-input-wrap абсолютно позиционирован. */}
+      {aboveInput}
+
       {/* ОСНОВНОЙ БЛОК — бейджи + инпут. */}
       <div className="chat-input-main">
         {/* Слеш-меню / @mention-меню / пикер аргументов команды */}
@@ -1406,7 +1417,7 @@ function ChatInput({
           )}
 
           {showContextRing && !isIncognito && (
-            <ContextRing info={contextInfo ?? null} compactSessionStats={compactSessionStats} chatId={chatId} goal={goal} onGoalChange={onGoalChange} />
+            <ContextRing info={contextInfo ?? null} compactSessionStats={compactSessionStats} chatId={chatId} goal={goal} onGoalChange={onGoalChange} onCompact={onCompact} />
           )}
 
           <ChatInputActionButton

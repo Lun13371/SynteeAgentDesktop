@@ -3,17 +3,85 @@ import { useSettingsStore } from '../../../store/settings.store'
 import { DEFAULT_CONTEXT_SETTINGS, type ContextSettings } from '../../../../../core/context/contextManager'
 import Toggle from '../../ui/Toggle/Toggle'
 import ResetButton from '../../ui/ResetButton/ResetButton'
+import SegmentedControl from '../../ui/SegmentedControl/SegmentedControl'
 import { SectionTitle, Group, Field } from '../SettingsPrimitives'
 import './ContextSettingsTab.css'
+
+// ── Умное сжатие контекста ───────────────────────────────────────────
+// Ключи объявлены в ContextSettings (contextManager.ts). Локальная копия
+// типа + дефолтов: таб остаётся типобезопасным и не падает, даже если
+// общая модель настроек ещё не содержит поля (значения совпадают с
+// DEFAULT_CONTEXT_SETTINGS).
+interface CompactOptimization {
+  smartAutoCompact: boolean
+  compactReminders: boolean
+  showCompactResult: boolean
+  compactRelevance: boolean
+  /** 0 = адаптивно (от окна модели) */
+  compactRecommendTokens: number
+  /** 0 = адаптивно (от окна модели) */
+  compactAutoTokens: number
+}
+
+const OPT_DEFAULTS: CompactOptimization = {
+  smartAutoCompact: true,
+  compactReminders: true,
+  showCompactResult: true,
+  compactRelevance: true,
+  compactRecommendTokens: 0,
+  compactAutoTokens: 0,
+}
+
+// Ручные пороги, когда адаптивные выключены (окно 200k → 60% / 90%).
+const MANUAL_THRESHOLD_DEFAULTS = { compactRecommendTokens: 120_000, compactAutoTokens: 180_000 }
+
+type CompactMode = 'manual' | 'recommendations' | 'automatic'
+
+const MODE_LABEL: Record<CompactMode, string> = {
+  manual: 'Вручную',
+  recommendations: 'Подсказки',
+  automatic: 'Авто',
+}
+
+const MODE_HINT: Record<CompactMode, string> = {
+  manual: 'Ни подсказок, ни авто-сжатия: историю сжимает только команда /compact.',
+  recommendations: 'Сжатие только вручную (/compact), но агент заранее предупредит, что контекст пора чистить.',
+  automatic: 'Агент сам сжимает историю при заполнении контекста. По умолчанию — не нужно помнить про /compact.',
+}
+
+const fmtTokens = (n: number) => n >= 1000 ? `${Math.round(n / 1000)}k` : String(n)
 
 export default function ContextSettingsTab() {
   const { get, set } = useSettingsStore()
   const saved = get<Partial<ContextSettings>>('contextSettings', {})
-  const s: ContextSettings = { ...DEFAULT_CONTEXT_SETTINGS, ...saved }
+  const s: ContextSettings & CompactOptimization = {
+    ...DEFAULT_CONTEXT_SETTINGS,
+    ...OPT_DEFAULTS,
+    ...saved,
+  }
 
-  const upd = (patch: Partial<ContextSettings>) => {
+  const upd = (patch: Partial<ContextSettings & CompactOptimization>) => {
     set('contextSettings', { ...s, ...patch })
   }
+
+  // Режим выводится из двух независимых флагов: авто-сжатие главнее,
+  // напоминания включаются отдельно (в т.ч. при включённом авто).
+  const mode: CompactMode = s.smartAutoCompact
+    ? 'automatic'
+    : s.compactReminders ? 'recommendations' : 'manual'
+
+  const setMode = (m: string) => {
+    if (m === 'automatic') upd({ smartAutoCompact: true })
+    else if (m === 'recommendations') upd({ smartAutoCompact: false, compactReminders: true })
+    else upd({ smartAutoCompact: false, compactReminders: false })
+  }
+
+  const adaptiveThresholds = s.compactRecommendTokens === 0 && s.compactAutoTokens === 0
+  const setAdaptive = (on: boolean) => upd(
+    on
+      ? { compactRecommendTokens: 0, compactAutoTokens: 0 }
+      : { ...MANUAL_THRESHOLD_DEFAULTS },
+  )
 
   // Агентные настройки — через agent.getSettings/setSettings
   const [agentS, setAgentS] = useState<{
@@ -92,6 +160,129 @@ export default function ContextSettingsTab() {
         </div>
       </Group>
 
+      {/* ── Умное сжатие контекста ── */}
+      <Group
+        id="ctx-optimization"
+        icon="sparkles"
+        title="Умное сжатие контекста"
+        note={MODE_LABEL[mode]}
+        right={
+          <ResetButton
+            current={[s.smartAutoCompact, s.compactReminders, s.showCompactResult, s.compactRelevance, s.compactRecommendTokens, s.compactAutoTokens]}
+            defaultValue={[OPT_DEFAULTS.smartAutoCompact, OPT_DEFAULTS.compactReminders, OPT_DEFAULTS.showCompactResult, OPT_DEFAULTS.compactRelevance, OPT_DEFAULTS.compactRecommendTokens, OPT_DEFAULTS.compactAutoTokens]}
+            onReset={() => upd({ ...OPT_DEFAULTS })}
+          />
+        }
+      >
+        <p className="settings-card-intro">
+          Большое окно модели (500k–1M) не значит «можно всё хранить»: старые версии файлов,
+          уже исправленные ошибки и логи сборок только мешают модели и стоят денег.
+          Агент следит за заполнением контекста и предлагает — или сам делает — сжатие:
+          старая история превращается в резюме.
+        </p>
+        <p className="settings-card-intro ctx-intro-warn">
+          Сжатие — это отдельный платный вызов модели, а детали в резюме теряются: точные фрагменты кода,
+          номера строк и вывод команд не сохраняются — остаются факты и решения.
+        </p>
+
+        <div className="ctx-fields">
+          <div className="ctx-field" data-field-id="ctx-compactMode">
+            <label>Режим</label>
+            <SegmentedControl
+              layoutKey="ctx-compact-mode"
+              value={mode}
+              onChange={setMode}
+              options={[
+                { value: 'manual', label: 'Вручную' },
+                { value: 'recommendations', label: 'Подсказки' },
+                { value: 'automatic', label: 'Авто' },
+              ]}
+            />
+            <span className="ctx-hint">{MODE_HINT[mode]}</span>
+          </div>
+        </div>
+
+        <Field
+          id="ctx-compactReminders"
+          label="Напоминать о сжатии"
+          description="Подсказка в чате, когда контекст пора чистить. Переключатель независим от режима — работает и при авто-сжатии."
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <Toggle value={s.compactReminders} onChange={v => upd({ compactReminders: v })} />
+            <ResetButton current={s.compactReminders} defaultValue={OPT_DEFAULTS.compactReminders} onReset={() => upd({ compactReminders: OPT_DEFAULTS.compactReminders })} />
+          </div>
+        </Field>
+
+        <Field
+          id="ctx-compactThresholds"
+          label="Пороги сжатия"
+          block
+          description="Адаптивно — считается от окна активной модели: рекомендация появляется на половине заполнения (но не позже 150k), авто-сжатие — на 70% (но не позже 250k). Ручные пороги — фиксированные значения в токенах."
+        >
+          <div className="ctx-threshold">
+            <div className="ctx-threshold-head">
+              <span>Адаптивные пороги</span>
+              <Toggle value={adaptiveThresholds} onChange={setAdaptive} />
+            </div>
+            {adaptiveThresholds ? (
+              <span className="ctx-hint ctx-hint--inline">
+                По умолчанию. Для больших окон (500k–1M) проценты ниже: держать в контексте сотни тысяч
+                токенов «мусора» дороже и хуже для качества ответов.
+              </span>
+            ) : (
+              <>
+                <div className="ctx-field" data-field-id="ctx-compactRecommendTokens">
+                  <label>Рекомендация при</label>
+                  <div className="ctx-slider-row">
+                    <input type="range" min={20_000} max={900_000} step={10_000}
+                      value={s.compactRecommendTokens || MANUAL_THRESHOLD_DEFAULTS.compactRecommendTokens}
+                      onChange={e => upd({ compactRecommendTokens: +e.target.value })}
+                    />
+                    <span className="ctx-slider-val">{fmtTokens(s.compactRecommendTokens || MANUAL_THRESHOLD_DEFAULTS.compactRecommendTokens)}</span>
+                    <ResetButton current={s.compactRecommendTokens} defaultValue={MANUAL_THRESHOLD_DEFAULTS.compactRecommendTokens} onReset={() => upd({ compactRecommendTokens: MANUAL_THRESHOLD_DEFAULTS.compactRecommendTokens })} />
+                  </div>
+                  <span className="ctx-hint ctx-hint--inline">Выше — раньше подсказка, ниже — реже шум.</span>
+                </div>
+                <div className="ctx-field" data-field-id="ctx-compactAutoTokens">
+                  <label>Авто-сжатие при</label>
+                  <div className="ctx-slider-row">
+                    <input type="range" min={20_000} max={900_000} step={10_000}
+                      value={s.compactAutoTokens || MANUAL_THRESHOLD_DEFAULTS.compactAutoTokens}
+                      onChange={e => upd({ compactAutoTokens: +e.target.value })}
+                    />
+                    <span className="ctx-slider-val">{fmtTokens(s.compactAutoTokens || MANUAL_THRESHOLD_DEFAULTS.compactAutoTokens)}</span>
+                    <ResetButton current={s.compactAutoTokens} defaultValue={MANUAL_THRESHOLD_DEFAULTS.compactAutoTokens} onReset={() => upd({ compactAutoTokens: MANUAL_THRESHOLD_DEFAULTS.compactAutoTokens })} />
+                  </div>
+                  <span className="ctx-hint ctx-hint--inline">Должно быть выше порога рекомендации.</span>
+                </div>
+              </>
+            )}
+          </div>
+        </Field>
+
+        <Field
+          id="ctx-showCompactResult"
+          label="Показывать результат сжатия"
+          description="Разделитель и резюме в чате — видно, что именно ушло в сжатие. Выключи, если не нужен визуальный шум."
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <Toggle value={s.showCompactResult} onChange={v => upd({ showCompactResult: v })} />
+            <ResetButton current={s.showCompactResult} defaultValue={OPT_DEFAULTS.showCompactResult} onReset={() => upd({ showCompactResult: OPT_DEFAULTS.showCompactResult })} />
+          </div>
+        </Field>
+
+        <Field
+          id="ctx-compactRelevance"
+          label="Учитывать релевантность"
+          description="При сжатии приоритет сообщениям, связанным с текущей задачей: нерелевантное уходит в резюме первым."
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <Toggle value={s.compactRelevance} onChange={v => upd({ compactRelevance: v })} />
+            <ResetButton current={s.compactRelevance} defaultValue={OPT_DEFAULTS.compactRelevance} onReset={() => upd({ compactRelevance: OPT_DEFAULTS.compactRelevance })} />
+          </div>
+        </Field>
+      </Group>
+
       {/* ── Rolling window ── */}
       <Group
         id="ctx-rolling"
@@ -107,8 +298,8 @@ export default function ContextSettingsTab() {
       >
         <p className="settings-card-intro">
           Когда история чата заполняет контекст выше порога — старые сообщения сжимаются в резюме.
-          Первые и последние сообщения всегда сохраняются полностью.
-          Лимит токенов берётся автоматически от активной модели провайдера.
+          Это последний рубеж защиты от переполнения окна модели: срабатывает независимо от режима
+          «Умного сжатия контекста». Лимит токенов берётся автоматически от активной модели провайдера.
         </p>
         <div className={`ctx-fields${!s.rollingEnabled ? ' ctx-field--disabled' : ''}`}>
           <div className="ctx-field" data-field-id="ctx-rollingTriggerPct">
@@ -123,34 +314,6 @@ export default function ContextSettingsTab() {
               <ResetButton current={s.rollingTriggerPct} defaultValue={DEFAULT_CONTEXT_SETTINGS.rollingTriggerPct} onReset={() => upd({ rollingTriggerPct: DEFAULT_CONTEXT_SETTINGS.rollingTriggerPct })} />
             </div>
             <span className="ctx-hint">При заполнении на этот % — запустится сжатие. По умолчанию: 85%</span>
-          </div>
-          <div className="ctx-row2">
-            <div className="ctx-field" data-field-id="ctx-rollingKeepFirst">
-              <label>Сохранять первых сообщений</label>
-              <div className="ctx-slider-row">
-                <input type="range" min={1} max={6} step={1}
-                  value={s.rollingKeepFirst}
-                  disabled={!s.rollingEnabled}
-                  onChange={e => upd({ rollingKeepFirst: +e.target.value })}
-                />
-                <span className="ctx-slider-val">{s.rollingKeepFirst}</span>
-                <ResetButton current={s.rollingKeepFirst} defaultValue={DEFAULT_CONTEXT_SETTINGS.rollingKeepFirst} onReset={() => upd({ rollingKeepFirst: DEFAULT_CONTEXT_SETTINGS.rollingKeepFirst })} />
-              </div>
-              <span className="ctx-hint">По умолчанию: 2</span>
-            </div>
-            <div className="ctx-field" data-field-id="ctx-rollingKeepLast">
-              <label>Сохранять последних сообщений</label>
-              <div className="ctx-slider-row">
-                <input type="range" min={4} max={30} step={2}
-                  value={s.rollingKeepLast}
-                  disabled={!s.rollingEnabled}
-                  onChange={e => upd({ rollingKeepLast: +e.target.value })}
-                />
-                <span className="ctx-slider-val">{s.rollingKeepLast}</span>
-                <ResetButton current={s.rollingKeepLast} defaultValue={DEFAULT_CONTEXT_SETTINGS.rollingKeepLast} onReset={() => upd({ rollingKeepLast: DEFAULT_CONTEXT_SETTINGS.rollingKeepLast })} />
-              </div>
-              <span className="ctx-hint">По умолчанию: 20</span>
-            </div>
           </div>
         </div>
       </Group>

@@ -1,0 +1,284 @@
+/**
+ * Smart-компакция и пороги (getCompactThresholds).
+ *
+ * Семантика smart-режима:
+ *   • tail — свежий связный хвост из ЦЕЛЫХ недавних обменов (user → ответы);
+ *     новейший обмен берётся всегда, старшие — пока влезают в бюджет;
+ *   • tail НЕ мутируется и НЕ тримится (БД перезагрузит историю);
+ *   • relevance-гейт отказывается сжимать, когда пользы нет;
+ *   • сбой/пустое/неправдоподобное резюме или отсутствие реального выигрыша —
+ *     compressed=false, без fallback-резюме и без коммита.
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import vm from 'node:vm'
+import ts from 'typescript'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+function loadContextManager() {
+  const source = fs.readFileSync(path.join(root, 'src/core/context/contextManager.ts'), 'utf8')
+  const js = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  const module = { exports: {} }
+  const requireShim = (spec) => {
+    const resolved = path.join('src/core/context', spec).replace(/\\/g, '/')
+    if (resolved.endsWith('tokens/usageTracker')) {
+      return {
+        estimateTokens: t => Math.ceil((t ?? '').length / 4),
+        estimateMessagesTokens: msgs => msgs.reduce((n, m) => n + Math.ceil((m.content ?? '').length / 4), 0),
+        estimateMessagesTokensAsync: async msgs => msgs.reduce((n, m) => n + Math.ceil((m.content ?? '').length / 4), 0),
+        truncateToTokensAsync: async (text, _max) => ({ text, tokens: Math.ceil(text.length / 4), truncated: false }),
+        TOOL_SCHEMAS_OVERHEAD: 0,
+        getHardLimitTokens: () => 200000,
+        getHardLimitTargetTokens: () => 160000,
+        ROLLING_TRIGGER_PCT: 85,
+      }
+    }
+    if (resolved.endsWith('tokens/modelCatalog')) return { getCatalogModel: () => undefined }
+    if (resolved.endsWith('tokens/ModelContextLimits')) return { getContextLimit: () => 200000 }
+    if (resolved.endsWith('shared/data/builtinModels')) return { BUILTIN_MODELS: [] }
+    if (resolved.endsWith('tokens/gatewayModelsCache')) return { getGatewayModelsCache: () => [], GATEWAY_PROVIDER_ID: 'gateway' }
+    return {}
+  }
+  vm.runInNewContext(js, { module, exports: module.exports, require: requireShim })
+  return module.exports
+}
+
+const cm = loadContextManager()
+const { applyRollingWindowAsync, getCompactThresholds, DEFAULT_CONTEXT_SETTINGS, buildSummaryPrompt } = cm
+
+// ── Фикстуры ────────────────────────────────────────────────────────────────
+let seq = 0
+const u = (text) => [{ role: 'user', content: text, messageId: `m${seq++}` }]
+const aText = (text) => [{ role: 'assistant', content: text, messageId: `m${seq++}` }]
+const aAgent = (text, nTools, resultChars = 50) => {
+  const id = `m${seq++}`
+  const out = [{
+    role: 'assistant',
+    content: text,
+    tool_calls: Array.from({ length: nTools }, (_, i) => ({
+      id: `call_${id}_${i}`, type: 'function', function: { name: 'read_file', arguments: '{}' },
+    })),
+    messageId: id,
+  }]
+  for (let i = 0; i < nTools; i++) {
+    out.push({
+      role: 'tool',
+      content: `tool result ${i}: ${'x'.repeat(resultChars)}`,
+      tool_call_id: `call_${id}_${i}`,
+      name: 'read_file',
+      messageId: id,
+    })
+  }
+  return out
+}
+
+// Окно 20k → бюджет хвоста = max(3000, 10%) = 3000 токенов (12000 символов).
+const SETTINGS = { rollingKeepFirst: 2, rollingKeepLast: 20, rollingTriggerPct: 85, contextLimitTokens: 20000 }
+const SUMMARY = '## Active Task — ## Goal — ## Completed — ## Remaining Work —'
+const smart = (messages, settings, summaryFn, prevSummary) =>
+  applyRollingWindowAsync(messages, settings ?? SETTINGS, summaryFn, prevSummary, true, 'smart')
+
+// ── getCompactThresholds ────────────────────────────────────────────────────
+
+test('пороги: min(50%,150k) / min(65%,200k) / min(70%,250k)', () => {
+  const j = (t) => JSON.stringify(t)
+  assert.equal(j(getCompactThresholds(1_000_000, {})), j({ recommendAt: 150000, repeatAt: 200000, autoAt: 250000 }))
+  assert.equal(j(getCompactThresholds(200_000, {})), j({ recommendAt: 100000, repeatAt: 130000, autoAt: 140000 }))
+  assert.equal(j(getCompactThresholds(128_000, {})), j({ recommendAt: 64000, repeatAt: 83200, autoAt: 89600 }))
+})
+
+test('пороги: валидные переопределения учитываются', () => {
+  const t = getCompactThresholds(200_000, { compactRecommendTokens: 90_000, compactAutoTokens: 180_000 })
+  assert.equal(t.recommendAt, 90000)
+  assert.equal(t.autoAt, 180000)
+  assert.ok(t.recommendAt < t.repeatAt && t.repeatAt < t.autoAt)
+})
+
+test('пороги: мусорные переопределения (0/NaN/отрицательные) → авто', () => {
+  for (const bad of [0, -1, NaN, undefined, null, 'x']) {
+    assert.equal(
+      JSON.stringify(getCompactThresholds(200_000, { compactRecommendTokens: bad, compactAutoTokens: bad })),
+      JSON.stringify({ recommendAt: 100000, repeatAt: 130000, autoAt: 140000 }),
+      `override=${String(bad)}`,
+    )
+  }
+})
+
+test('пороги: переопределения сверх окна клампятся, порядок сохраняется', () => {
+  const big = getCompactThresholds(200_000, { compactRecommendTokens: 900_000, compactAutoTokens: 900_000 })
+  assert.ok(big.recommendAt <= 200_000 && big.autoAt <= 200_000)
+  assert.ok(big.recommendAt < big.repeatAt && big.repeatAt < big.autoAt)
+
+  const reversed = getCompactThresholds(200_000, { compactRecommendTokens: 190_000, compactAutoTokens: 100_000 })
+  assert.ok(reversed.recommendAt < reversed.repeatAt, `${reversed.recommendAt} < ${reversed.repeatAt}`)
+  assert.ok(reversed.repeatAt < reversed.autoAt, `${reversed.repeatAt} < ${reversed.autoAt}`)
+  assert.ok(reversed.autoAt <= 200_000)
+})
+
+test('настройки smart-компакции по умолчанию', () => {
+  assert.equal(DEFAULT_CONTEXT_SETTINGS.smartAutoCompact, true)
+  assert.equal(DEFAULT_CONTEXT_SETTINGS.compactReminders, true)
+  assert.equal(DEFAULT_CONTEXT_SETTINGS.showCompactResult, true)
+  assert.equal(DEFAULT_CONTEXT_SETTINGS.compactRelevance, true)
+  assert.equal(DEFAULT_CONTEXT_SETTINGS.compactRecommendTokens, 0)
+  assert.equal(DEFAULT_CONTEXT_SETTINGS.compactAutoTokens, 0)
+})
+
+// ── Smart: выбор хвоста ─────────────────────────────────────────────────────
+
+test('smart: хвост — целые свежие обмены, всё старшее уходит в summary', async () => {
+  const e1 = [...u('старый вопрос ' + 'a'.repeat(11000)), ...aText('старый ответ')]     // ~3000 ток
+  const e2 = [...u('вопрос 2 ' + 'b'.repeat(3000)), ...aText('ответ 2 ' + 'c'.repeat(500))] // ~1000 ток
+  const e3 = [...u('вопрос 3 ' + 'd'.repeat(3000)), ...aText('ответ 3 ' + 'e'.repeat(500))] // ~1000 ток
+  const history = [...e1, ...e2, ...e3]
+
+  let captured = ''
+  const result = await smart(history, SETTINGS, async (_sys, user) => { captured = user; return SUMMARY })
+
+  assert.equal(result.compressed, true)
+  // tail = e2 + e3 (целые обмены), e1 — в summary
+  assert.equal(JSON.stringify(result.messages.map(m => m.messageId)), JSON.stringify([...e2, ...e3].map(m => m.messageId)))
+  assert.equal(result.removedCount, 2, 'removedCount — реальные Message, не ChatMessage')
+  assert.equal(result.summaryAdded, true)
+  assert.match(captured, /старый вопрос/)
+  assert.doesNotMatch(captured, /вопрос 3/, 'свежий обмен не суммаризуется')
+})
+
+test('smart: tail не мутируется и не тримится (БД перезагрузит историю)', async () => {
+  // Два старых обмена (~4000 ток каждый) + свежий мега-ход (~15000 ток):
+  // middle — заметная доля контекста, поэтому гейты пропускают сжатие.
+  const stale = [
+    ...u('старый вопрос ' + 'a'.repeat(11800)), ...aText('старый ответ ' + 'b'.repeat(3900)),
+    ...u('ещё вопрос ' + 'a'.repeat(11800)), ...aText('ещё ответ ' + 'b'.repeat(3900)),
+  ]
+  // Мега-ход: 10 tool-результатов по 6000 символов — обычный режим их бы ужал.
+  const fresh = [...u('сделай задачу'), ...aAgent('поехали', 10, 6000)]
+  const history = [...stale, ...fresh]
+  const before = history.map(m => m.content)
+
+  const result = await smart(history, SETTINGS, async () => SUMMARY)
+
+  assert.equal(result.compressed, true)
+  assert.equal(result.trimmedToolResults, 0)
+  assert.equal(JSON.stringify(result.messages.map(m => m.content)), JSON.stringify(fresh.map(m => m.content)))
+  assert.equal(JSON.stringify(history.map(m => m.content)), JSON.stringify(before), 'вход не мутирован')
+})
+
+// ── Smart: relevance-гейт ───────────────────────────────────────────────────
+
+test('smart: мало истории — отказ (insufficient-history)', async () => {
+  const history = [...u('привет'), ...aText('привет!')]
+  let called = false
+  const result = await smart(history, SETTINGS, async () => { called = true; return SUMMARY })
+  assert.equal(result.compressed, false)
+  assert.equal(called, false, 'суммаризатор не вызывается')
+  assert.equal(result.skipReason, 'nothing-to-compact')
+})
+
+test('smart: свежая большая задача — отказ (fresh-single-task)', async () => {
+  const small = [...u('короткий вопрос'), ...aText('короткий ответ')]
+  const big = [...u('огромная задача ' + 'z'.repeat(20000)), ...aText('ответ ' + 'y'.repeat(20000))]
+  const result = await smart([...small, ...big], SETTINGS, async () => SUMMARY)
+  assert.equal(result.compressed, false)
+  assert.ok(['fresh-single-task', 'little-benefit'].includes(result.skipReason), result.skipReason)
+})
+
+test('smart: крошечный middle — отказ (little-benefit)', async () => {
+  // middle ~950 ток < 1000 (абсолютный минимум пользы), при этом хвост
+  // (~2100 ток) не влезает в бюджет вместе с middle → middle существует.
+  const e1 = [...u('a'.repeat(3000)), ...aText('b'.repeat(800))]
+  const e2 = [...u('c'.repeat(4000)), ...aText('d'.repeat(4400))]
+  const result = await smart([...e1, ...e2], SETTINGS, async () => SUMMARY)
+  assert.equal(result.compressed, false)
+  assert.equal(result.skipReason, 'little-benefit')
+})
+
+test('smart: relevance выключена — сжимает и оставляет свежий обмен', async () => {
+  const e1 = [...u('a'.repeat(4000)), ...aText('b'.repeat(4000))]
+  const e2 = [...u('c'.repeat(3000)), ...aText('d'.repeat(3000))]
+  // relevance off: гейт не срабатывает, свежий обмен всё равно остаётся
+  const result = await smart([...e1, ...e2], { ...SETTINGS, compactRelevance: false }, async () => SUMMARY)
+  assert.equal(result.compressed, true)
+  assert.equal(JSON.stringify(result.messages.map(m => m.messageId)), JSON.stringify(e2.map(m => m.messageId)))
+})
+
+// ── Smart: отказ от коммита при плохом резюме ───────────────────────────────
+
+const twoExchanges = () => [
+  ...u('старый вопрос ' + 'a'.repeat(11000)), ...aText('старый ответ'),
+  ...u('новый вопрос ' + 'b'.repeat(3000)), ...aText('новый ответ ' + 'c'.repeat(500)),
+]
+
+test('smart: сбой суммаризации → compressed=false, история как была', async () => {
+  const history = twoExchanges()
+  const result = await smart(history, SETTINGS, async () => { throw new Error('boom') })
+  assert.equal(result.compressed, false)
+  assert.equal(result.skipReason, 'summary-failed')
+  assert.equal(result.messages, history, 'возвращается исходный массив')
+  assert.equal(result.summaryContent, undefined, 'никакого fallback-резюме')
+})
+
+test('smart: пустое/заглушечное резюме → отказ', async () => {
+  const history = twoExchanges()
+  const result = await smart(history, SETTINGS, async () => '  ok  ')
+  assert.equal(result.compressed, false)
+  assert.equal(result.skipReason, 'summary-empty')
+  assert.equal(result.summaryContent, undefined)
+})
+
+test('smart: неправдоподобное резюме (регургитация) → отказ', async () => {
+  const history = twoExchanges()
+  // middle ~3000 токенов; резюме почти того же размера — это не сжатие.
+  const result = await smart(history, SETTINGS, async () => 'x'.repeat(11000))
+  assert.equal(result.compressed, false)
+  assert.equal(result.skipReason, 'summary-implausible')
+})
+
+test('smart: нет реального выигрыша → отказ', async () => {
+  const history = twoExchanges()
+  // relevance off, чтобы дойти именно до проверки выигрыша
+  const result = await smart(history, { ...SETTINGS, compactRelevance: false }, async () => SUMMARY)
+  // middle тут весомый — выигрыш есть; строим обратный случай: middle крошечный
+  assert.equal(result.compressed, true)
+
+  const tinyMiddle = [
+    ...u('a'.repeat(100)), ...aText('b'.repeat(100)),
+    ...u('c'.repeat(9000)), ...aText('d'.repeat(9000)),
+  ]
+  const noGain = await smart(tinyMiddle, { ...SETTINGS, compactRelevance: false }, async () => SUMMARY)
+  assert.equal(noGain.compressed, false)
+  assert.equal(noGain.skipReason, 'no-real-gain')
+})
+
+// ── Smart: pending tasks в промпте резюме ───────────────────────────────────
+
+test('smart: резюме просит сохранить незавершённую работу', async () => {
+  const history = twoExchanges()
+  let captured = ''
+  await smart(history, SETTINGS, async (_sys, user) => { captured = user; return SUMMARY })
+  assert.match(captured, /PENDING WORK IS LIVE/)
+  assert.match(captured, /Active Task/)
+
+  // обычный режим (без smart) этот блок не добавляет
+  const plain = buildSummaryPrompt([{ role: 'user', content: 'hi' }], undefined, undefined)
+  assert.doesNotMatch(plain.userContent, /PENDING WORK IS LIVE/)
+})
+
+// ── Обычные режимы не изменились ────────────────────────────────────────────
+
+test('full/last по-прежнему работают рядом со smart', async () => {
+  const history = twoExchanges()
+  const full = await applyRollingWindowAsync(history, SETTINGS, async () => SUMMARY, undefined, true, 'full')
+  assert.equal(full.compressed, true)
+  assert.equal(full.messages.length, 0, 'full — пустой tail')
+  const last = await applyRollingWindowAsync(history, SETTINGS, async () => SUMMARY, undefined, true, 'last')
+  assert.equal(last.compressed, true)
+  assert.equal(last.messages.length, 1, 'last — последнее сообщение')
+})
+

@@ -177,6 +177,61 @@
   color: #ef4444;
 }
 
+/* Рекомендация/статус сжатия контекста */
+.ctx-compact-advice {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  margin-bottom: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.ctx-compact-advice--crit {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.1);
+}
+.ctx-compact-advice-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+}
+.ctx-compact-advice-sub {
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.ctx-compact-advice-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+.ctx-compact-advice-btn {
+  margin-bottom: 0;
+  flex: 0 1 auto;
+}
+.ctx-compact-advice-btn:disabled { opacity: .55; cursor: not-allowed; }
+.ctx-compact-advice-toggle {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 4px 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+  transition: background .16s ease, color .16s ease;
+}
+.ctx-compact-advice-toggle:hover {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--text-primary);
+}
+
 /* Статистика сжатий сессии */
 .ctx-compact-stats {
   display: flex;

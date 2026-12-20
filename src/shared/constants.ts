@@ -253,6 +253,8 @@ export const IPC_EVENTS = {
   CHAT_FILES_RESTORED: 'chat:files:restored',
   CHAT_COMPACTED: 'chat:compacted',
   CHAT_COMPACT_STREAM: 'chat:compact-stream',
+  /** Умное автосжатие: { chatId, active } — начало/конец фонового сжатия. */
+  CHAT_SMART_COMPACT: 'chat:smart-compact',
   CONTEXT_USAGE: 'context:usage',
   MEMORY_MEMORIZED: 'memory:memorized',
   AGENT_ACTION: 'agent:action',

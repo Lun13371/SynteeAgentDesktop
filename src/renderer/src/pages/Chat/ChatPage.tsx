@@ -8,6 +8,8 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { useShallow } from 'zustand/react/shallow'
 import { v4 as uuid } from 'uuid'
 import { useContextCounter } from '../../hooks/useContextCounter'
+import { useCompactReminder } from '../../hooks/useCompactReminder'
+import { clearCompactSnooze } from '../../utils/compactThresholds'
 import { useChatAutoscroll } from '../../hooks/useChatAutoscroll'
 import { useBackgroundLoadFullChat } from '../../hooks/useBackgroundLoadFullChat'
 import { initChatSend, hydrateFromMain, enqueuePendingUserMsg, appendPendingSteer, removePendingSteer } from '../../hooks/useChatRunSubscription'
@@ -20,6 +22,7 @@ import ChatInput from '../../components/ui/ChatInput/ChatInput'
 import { useChatEditor } from '../../hooks/useChatEditor'
 import GitTools from '../../components/ui/GitTools/GitTools'
 import GoalCard from '../../components/ui/GoalCard/GoalCard'
+import CompactReminderCard from '../../components/ui/CompactReminderCard/CompactReminderCard'
 import ChatFilesPopover from '../../components/ui/ChatFilesPopover/ChatFilesPopover'
 import AnimatedBackground from '../../components/ui/AnimatedBackground/AnimatedBackground'
 import AppIcon from '../../components/ui/AppIcon/AppIcon'
@@ -543,6 +546,26 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   // Сжатие идёт ИМЕННО в открытом сейчас чате — для индикатора/инпута.
   const isCompactingHere = compactingChatId !== null && compactingChatId === currentChatId
 
+  // ── Фоновое «умное» сжатие (main, после успешной отправки) ──────────────
+  // onSmartCompact приходит ТОЛЬКО когда main реально пишет резюме: проверка
+  // права на сжатие (eligibility) не подсвечивается. Пока active — карточка
+  // показывает прогресс и отмену (compactCancel), а кнопка запуска блокируется.
+  const [smartCompactChatId, setSmartCompactChatId] = useState<string | null>(null)
+  useEffect(() => {
+    const api = window.syntee?.chat as unknown as {
+      onSmartCompact?: (cb: (event: { chatId: string; active: boolean }) => void) => (() => void) | void
+    } | undefined
+    if (!api?.onSmartCompact) return
+    const off = api.onSmartCompact(event => {
+      if (!event?.chatId) return
+      setSmartCompactChatId(event.active ? event.chatId : null)
+      // Сжатие завершилось — напоминание в этом чате больше не нужно.
+      if (!event.active) clearCompactSnooze(event.chatId)
+    })
+    return () => { if (typeof off === 'function') off() }
+  }, [])
+  const isSmartCompactingHere = smartCompactChatId !== null && smartCompactChatId === currentChatId
+
   // ── Кастомные slash-команды (из .md-файлов через CommandManager) ──
   // Загружаются при mount и при смене workdir (проектные команды).
   const [customCommands, setCustomCommands] = useState<SlashCommand[]>([])
@@ -716,6 +739,9 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
     const off = window.syntee.on('chat:compacted', (data: unknown) => {
       const d = data as { chatId: string; trigger: 'auto' | 'manual' }
       if (d.chatId !== currentChatId) return
+      // Сжатие состоялось (ручное или авто) — «молчание» напоминания в этом
+      // чате снимаем: следующий раз покажем только по новому порогу.
+      clearCompactSnooze(d.chatId)
       // Manual /compact: invoke уже сделал setMessages(allMessages) — в ленте
       // есть новый divider (createdAt = граница middle|tail, поэтому он стоит
       // ПЕРЕД сохранённым tail'ом, а не в конце). НЕ дублируем getMessagesPage —
@@ -822,6 +848,30 @@ const chatId = compactingCurrentChatIdRef.current
     messageCount: messages.length,
     isRunning: isTyping,
   })
+
+  // ── Напоминание о сжатии контекста (карточка над инпутом) ────────────────
+  // Пороги — getCompactThresholds (зеркало core), «не спамить» — snooze per
+  // chat. Показываем только на простое: во время хода, при непустой очереди
+  // и при уже идущем сжатии карточка молчит (кроме прогресса smart-сжатия).
+  const contextSettingsRaw = useSettingsStore(s => s.settings.contextSettings)
+  const queueLength = useChatStore(s => (currentChatId ? s.queueByChat[currentChatId]?.length ?? 0 : 0))
+  const compactReminder = useCompactReminder({
+    chatId: currentChatId,
+    info: contextInfo,
+    isIncognito,
+    running: isTyping || runStatusBusy,
+    queueLength,
+    compacting: isCompactingHere,
+    smartActive: isSmartCompactingHere,
+    settingsRaw: contextSettingsRaw,
+  })
+  const enableSmartAutoCompact = useCallback(() => {
+    const store = useSettingsStore.getState()
+    const raw = (store.settings.contextSettings && typeof store.settings.contextSettings === 'object')
+      ? store.settings.contextSettings as Record<string, unknown>
+      : {}
+    void store.set('contextSettings', { ...raw, smartAutoCompact: true })
+  }, [])
 
   // ── Wrapper'ы режимов инпут-бара ──
   // Каждый тумблер сохраняет ТОЛЬКО свой режим в БД (chats.planning_mode /
@@ -1712,6 +1762,60 @@ const chatId = compactingCurrentChatIdRef.current
     return () => { tabActions.selectChat = null; tabActions.createInContext = null }
   }, [selectChat, createNewChat, createChatWithoutProject])
 
+  // ── /compact — ручное сжатие контекста чата ─────────────────────────────
+  // Вынесено из handleSend: та же операция нужна карточке-напоминанию над
+  // инпутом и панели кольца контекста. Черновик НЕ трогается — сжатие не
+  // отправляет сообщение и не чистит поле; инпут блокируется отдельно
+  // (isCompactingHere), а прогресс/отмена — существующий механизм
+  // (chat:compact-stream + chat.compactCancel).
+  const runCompact = useCallback(async (args?: string) => {
+    if (!currentChatId) { toast('Создай чат перед /compact', 'info'); return }
+    // Фиксируем chatId запуска: finally может сработать уже после
+    // переключения на другой чат — чистим состояние именно этого чата.
+    const compactChatId = currentChatId
+    setCompactingChatId(compactChatId)
+    pinAutoscroll()
+    // Guard выставляем ДО invoke. Main эмитит CHAT_COMPACTED ещё во время
+    // хендлера (event.sender.send до return), invoke резолвится после.
+    // Guard НЕ гасим в finally — только в listener (по приходу CHAT_COMPACTED).
+    // Timeout 10s — safety net.
+    manualCompactJustDoneRef.current = true
+    const compactGuardTimer = setTimeout(() => { manualCompactJustDoneRef.current = false }, 10000)
+    try {
+      const result = await window.syntee.chat.compact(compactChatId, args || undefined) as {
+        messages?: Message[]
+        stats?: { removedCount: number; tokensBefore: number; tokensAfter: number; tokensSaved: number; dividerMessageId: string; mode?: 'full' | 'last'; focus?: string }
+        error?: string
+        cancelled?: boolean
+      }
+      // User-initiated cancel (Stop-кнопка) — чат остался без изменений.
+      if (result.cancelled) {
+        toast('Сжатие отменено — контекст не изменён', 'info')
+        return
+      }
+      if (result.error) {
+        toast(result.error, 'error')
+        return
+      }
+      // Применяем ленту ТОЛЬКО если пользователь всё ещё в этом чате.
+      if (result.messages && useChatStore.getState().currentChatId === compactChatId) setMessages(result.messages)
+      if (result.stats) {
+        const tk = (n: number) => n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n)
+        const modeLabel = result.stats.mode ? ` (${result.stats.mode}${result.stats.focus ? ' + фокус' : ''})` : ''
+        toast(`Контекст сжат${modeLabel}: удалено ${result.stats.removedCount} сообщ. · ${tk(result.stats.tokensBefore)}→${tk(result.stats.tokensAfter)} tok · сэкономлено ~${tk(result.stats.tokensSaved)}`, 'success')
+      }
+      // Сжатие состоялось — напоминание в этом чате больше не нужно.
+      clearCompactSnooze(compactChatId)
+    } catch (e) {
+      toast('Ошибка сжатия: ' + String((e as Error)?.message ?? e), 'error')
+    } finally {
+      clearTimeout(compactGuardTimer)
+      setCompactingChatId(null)
+      compactingSummariesRef.current.delete(compactChatId)
+      setCompactingSummary('')
+    }
+  }, [currentChatId, pinAutoscroll, setMessages, toast])
+
   const handleSend = useCallback(async (text: string, override?: { orchestration?: OrchestrationSelection | null; orchestrationResume?: OrchestrationResume | null }) => {
     const raw = text.trim()
     const slash = parseSlashCommandWithCustom(raw, customCommands)
@@ -1965,58 +2069,10 @@ const chatId = compactingCurrentChatIdRef.current
     // и эмитит chat:compacted. Возвращённый messages — обновлённая лента
     // с этим разделителем.
     //
-    // Во время сжатия (AI-суммаризация занимает несколько секунд) показываем
-    // compacting-индикатор внизу чата — без него пользователь видит тишину
-    // и не понимает что команда вообще сработала. Инпут блокируется.
+    // Сама операция живёт в runCompact (её же зовут карточка-напоминание и
+    // панель кольца контекста) — здесь только разбор аргументов команды.
     if (slash?.command.name === 'compact') {
-      if (!currentChatId) { toast('Создай чат перед /compact', 'info'); return }
-      // Фиксируем chatId запуска: finally может сработать уже после
-      // переключения на другой чат — чистим состояние именно этого чата.
-      const compactChatId = currentChatId
-      setCompactingChatId(compactChatId)
-      pinAutoscroll()
-      // Guard выставляем ДО invoke. Main эмитит CHAT_COMPACTED ещё во время
-      // хендлера (event.sender.send до return), invoke резолвится после.
-      // Guard НЕ гасим в finally — только в listener (по приходу CHAT_COMPACTED).
-      // Если погасить в finally раньше CHAT_COMPACTED → setMessagesWindow(20)
-      // перетрёт setMessages(allMessages) и divider (на границе middle|tail)
-      // может потеряться. Timeout 10s — safety net.
-      manualCompactJustDoneRef.current = true
-      const compactGuardTimer = setTimeout(() => { manualCompactJustDoneRef.current = false }, 10000)
-      try {
-        const result = await window.syntee.chat.compact(currentChatId, slash.args || undefined) as {
-          messages?: Message[]
-          stats?: { removedCount: number; tokensBefore: number; tokensAfter: number; tokensSaved: number; dividerMessageId: string; mode?: 'full' | 'last'; focus?: string }
-          error?: string
-          cancelled?: boolean
-        }
-        // User-initiated cancel (Stop-кнопка) — чат остался без изменений,
-        // summary/divider не применялись. Мягкий info-toast, не error.
-        if (result.cancelled) {
-          toast('Сжатие отменено — контекст не изменён', 'info')
-          return
-        }
-        if (result.error) {
-          toast(result.error, 'error')
-          return
-        }
-        // Применяем ленту ТОЛЬКО если пользователь всё ещё в этом чате:
-        // иначе сообщения сжимаемого чата затёрли бы ленту чужого открытого
-        // чата (при возврате selectChat сам перечитает из БД с divider'ом).
-        if (result.messages && useChatStore.getState().currentChatId === compactChatId) setMessages(result.messages)
-        if (result.stats) {
-          const tk = (n: number) => n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n)
-          const modeLabel = result.stats.mode ? ` (${result.stats.mode}${result.stats.focus ? ' + фокус' : ''})` : ''
-          toast(`Контекст сжат${modeLabel}: удалено ${result.stats.removedCount} сообщ. · ${tk(result.stats.tokensBefore)}→${tk(result.stats.tokensAfter)} tok · сэкономлено ~${tk(result.stats.tokensSaved)}`, 'success')
-        }
-      } catch (e) {
-        toast('Ошибка сжатия: ' + String((e as Error)?.message ?? e), 'error')
-      } finally {
-        clearTimeout(compactGuardTimer)
-        setCompactingChatId(null)
-        compactingSummariesRef.current.delete(compactChatId)
-        setCompactingSummary('')
-      }
+      await runCompact(slash.args || undefined)
       return
     }
 
@@ -2341,7 +2397,7 @@ const chatId = compactingCurrentChatIdRef.current
       if (isGoalCommand) toast('Не удалось запустить цель: ' + String(e), 'error')
       else throw e
     } finally { if (isGoalCommand) goalActionRef.current = false }
-  }, [customCommands, currentChatId, activeProjectId, isIncognito, activeMode, planningMode, askMode, imageMode, replyTo, toast, setMessages, setChats, setCurrentChat, setProjects, setActiveProject, addMessage, pinAutoscroll, handleDraftChange, applyGoal, stopChatRun, orchestration, handleOrchestrationActivate])
+  }, [customCommands, currentChatId, activeProjectId, isIncognito, activeMode, planningMode, askMode, imageMode, replyTo, toast, setMessages, setChats, setCurrentChat, setProjects, setActiveProject, addMessage, pinAutoscroll, handleDraftChange, applyGoal, stopChatRun, orchestration, handleOrchestrationActivate, runCompact])
 
   /**
    * «Продолжить» с карточки прерванного рана.
@@ -2581,6 +2637,10 @@ const chatId = compactingCurrentChatIdRef.current
       // срабатывал (controller лежит в compactRuns под другим chatId).
       window.syntee.chat.compactCancel(compactingChatId)
       manualCompactJustDoneRef.current = false
+    } else if (smartCompactChatId) {
+      // Фоновое smart-сжатие после отправки: Stop отменяет и его — иначе
+      // пользователь не понимает, почему индикатор продолжает крутиться.
+      window.syntee.chat.compactCancel(smartCompactChatId)
     } else {
       // Оптимально сбрасываем live-state, чтобы UI мгновенно отразил стоп
       // (stop-кнопка → send, live-пузырь схлопывается, "формулирую" гаснет).
@@ -2588,7 +2648,7 @@ const chatId = compactingCurrentChatIdRef.current
       // clearLiveState идемпотентна (no-op если уже очищено).
       void stopChatRun(currentChatId)
     }
-  }, [currentChatId, compactingChatId, stopChatRun])
+  }, [currentChatId, compactingChatId, smartCompactChatId, stopChatRun])
 
   const handleRewind = useCallback(async (userMessageId: string) => {
     if (!currentChatId) return
@@ -3217,6 +3277,25 @@ const chatId = compactingCurrentChatIdRef.current
               chatId={currentChatId ?? undefined}
               onSend={handleSend}
               onSteer={steerToContext}
+              aboveInput={compactReminder.visible ? (
+                <CompactReminderCard
+                  tokens={compactReminder.tokens}
+                  limit={compactReminder.limit}
+                  percent={compactReminder.percent}
+                  thresholds={compactReminder.thresholds}
+                  autoEnabled={compactReminder.prefs.smartAutoCompact}
+                  smartActive={isSmartCompactingHere}
+                  compacting={isCompactingHere}
+                  canRun={compactReminder.canRun}
+                  blockedReason={compactReminder.blockedReason}
+                  onCompact={() => { void runCompact() }}
+                  onCancel={() => { if (currentChatId) window.syntee.chat.compactCancel(currentChatId).catch(() => {}) }}
+                  onEnableAuto={enableSmartAutoCompact}
+                  onSnooze={compactReminder.snoozeRepeat}
+                  onClose={compactReminder.close}
+                />
+              ) : null}
+              onCompact={runCompact}
               goal={chatGoal}
               onGoalChange={handleGoalChange}
               disabled={isTyping || runStatusBusy || isCompactingHere || editorMode}

@@ -84,9 +84,17 @@ test('regression: Date.now() divider silently drops the preserved tail', () => {
 })
 
 test('manual chat:compact handler places the divider through the boundary helper', () => {
-  const start = chatSource.indexOf("ipcMain.handle('chat:compact'")
-  assert.ok(start >= 0, 'chat:compact handler not found')
-  const handler = chatSource.slice(start, chatSource.indexOf('ipcMain.handle(', start + 10))
-  assert.match(handler, /createdAt: compactDividerCreatedAt\(result\.messages, liveMessages\)/)
-  assert.doesNotMatch(handler, /createdAt: Date\.now\(\)/)
+  // Тело /compact живёт в chatCompactRun.ts (его же зовёт умное автосжатие);
+  // хендлер в chat.ipc.ts — тонкая делегация.
+  const runSource = fs.readFileSync(path.join(root, 'src/main/ipc/chatCompactRun.ts'), 'utf8')
+  const start = runSource.indexOf('const divider = createCompactDivider(')
+  assert.ok(start >= 0, 'createCompactDivider call not found in chatCompactRun.ts')
+  const slice = runSource.slice(start, runSource.indexOf('const db = getDB()', start))
+  assert.match(slice, /createdAt: compactDividerCreatedAt\(result\.messages, liveMessages\)/)
+  assert.doesNotMatch(slice, /createdAt: Date\.now\(\)/)
+  // И хендлер обязан делегировать в общую реализацию.
+  const handlerStart = chatSource.indexOf("ipcMain.handle('chat:compact'")
+  assert.ok(handlerStart >= 0, 'chat:compact handler not found')
+  const handler = chatSource.slice(handlerStart, chatSource.indexOf('ipcMain.handle(', handlerStart + 10))
+  assert.match(handler, /runChatCompact\(/)
 })

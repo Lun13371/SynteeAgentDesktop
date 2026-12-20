@@ -86,10 +86,11 @@ test('фокус доходит до промпта суммаризации', (
   const cm = fs.readFileSync(path.join(root, 'src/core/context/contextManager.ts'), 'utf8')
   assert.match(cm, /buildSummaryPrompt\(middleMessages, prevSummary, focus\)/)
   assert.match(cm, /USER FOCUS FOR THIS COMPACTION/)
-  const chat = fs.readFileSync(path.join(root, 'src/main/ipc/chat.ipc.ts'), 'utf8')
+  // Тело /compact переехало в chatCompactRun.ts (его же зовёт автосжатие).
+  const run = fs.readFileSync(path.join(root, 'src/main/ipc/chatCompactRun.ts'), 'utf8')
   assert.match(
-    chat,
-    /applyRollingWindowAsync\(rawHistory, rollingSettings, summaryFn, storedSummary \|\| undefined, true, compactMode, focus \|\| undefined\)/,
+    run,
+    /applyRollingWindowAsync\(\s*rawHistory, rollingSettings, summaryFn, storedSummary \|\| undefined,\s*true, compactMode, focus \|\| undefined,/,
     'manual /compact must pass the parsed focus through',
   )
 })

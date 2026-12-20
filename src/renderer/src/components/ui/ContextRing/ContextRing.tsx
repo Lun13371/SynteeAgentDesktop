@@ -5,6 +5,8 @@ import type { ContextInfo } from '../../../hooks/useContextCounter'
 import AppIcon from '../AppIcon/AppIcon'
 import ContextManager from '../ContextManager/ContextManager'
 import { chatColumnRight } from '../../../utils/popupAnchor'
+import { useSettingsStore } from '../../../store/settings.store'
+import { getCompactThresholds, readCompactPrefs } from '../../../utils/compactThresholds'
 import './ContextRing.css'
 
 interface ContextRingProps {
@@ -13,6 +15,8 @@ interface ContextRingProps {
   chatId?: string
   goal?: import('../../../../../shared/types/goal').ChatGoal | null
   onGoalChange?: (goal: import('../../../../../shared/types/goal').ChatGoal | null) => void
+  /** Запуск существующего /compact из панели (черновик не трогается). */
+  onCompact?: (args?: string) => void | Promise<void>
 }
 
 
@@ -32,7 +36,7 @@ function formatCost(cents: number): string {
 
 const PANEL_WIDTH = 300
 
-export default function ContextRing({ info, compactSessionStats, chatId, goal }: ContextRingProps) {
+export default function ContextRing({ info, compactSessionStats, chatId, goal, onCompact }: ContextRingProps) {
   const [panelOpen, setPanelOpen] = useState(false)
   const [managerChatId, setManagerChatId] = useState<string | null>(null)
   const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(null)
@@ -41,6 +45,23 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal }:
   const [accountCost, setAccountCost] = useState<number | null>(null)
   const [accountLoading, setAccountLoading] = useState(false)
   const lastAccountFetch = useRef(0)
+
+  // Настройки сжатия — единственный источник порогов рекомендации/авто.
+  const contextSettingsRaw = useSettingsStore(s => s.settings.contextSettings)
+  const compactPrefs = readCompactPrefs(contextSettingsRaw)
+  const thresholds = getCompactThresholds(info?.limit ?? 0, compactPrefs)
+  const totalTokens = info?.total ?? 0
+  const compactRecommended = thresholds.recommendAt > 0 && totalTokens >= thresholds.recommendAt
+  const compactCritical = thresholds.autoAt > 0 && totalTokens >= thresholds.autoAt
+  const tokensToRecommend = Math.max(0, thresholds.recommendAt - totalTokens)
+
+  const enableAutoCompact = () => {
+    const store = useSettingsStore.getState()
+    const raw = (store.settings.contextSettings && typeof store.settings.contextSettings === 'object')
+      ? store.settings.contextSettings as Record<string, unknown>
+      : {}
+    void store.set('contextSettings', { ...raw, smartAutoCompact: true })
+  }
 
   useEffect(() => {
     if (!panelOpen || Date.now() - lastAccountFetch.current < 30_000) return
@@ -194,6 +215,21 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal }:
                     </span>
                   </div>
                 )}
+                {/* Реальная детализация из main (breakdown) — только если
+                    значение действительно пришло: нули и undefined не рисуем,
+                    чтобы не показывать выдуманные цифры. */}
+                {info.breakdown?.toolResults != null && info.breakdown.toolResults > 0 && (
+                  <div className="ctx-row ctx-row-indent">
+                    <span className="ctx-row-label">↳ Результаты инструментов</span>
+                    <span className="ctx-row-val">{formatNum(info.breakdown.toolResults)} tok</span>
+                  </div>
+                )}
+                {info.breakdown?.protocol != null && info.breakdown.protocol > 0 && (
+                  <div className="ctx-row ctx-row-indent">
+                    <span className="ctx-row-label">↳ Протокол запроса</span>
+                    <span className="ctx-row-val">{formatNum(info.breakdown.protocol)} tok</span>
+                  </div>
+                )}
                 <div className="ctx-row">
                     <span className="ctx-row-label">Черновик</span>
                   <span className="ctx-row-val">{formatNum(info.currentInput)} tok</span>
@@ -232,6 +268,49 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal }:
                   <small>Управление целью — в карточке над полем ввода. Условие проверяет отдельная модель после каждого хода.</small>
                 </section>
               )}
+              {/* Рекомендация/статус сжатия — по тем же порогам, что и main
+                  (getCompactThresholds). Числа реальные: total из push-события
+                  context:usage, пороги — из настроек/окна модели. */}
+              {thresholds.recommendAt > 0 && (
+                <section className={`ctx-compact-advice${compactCritical ? ' ctx-compact-advice--crit' : ''}`}>
+                  <div className="ctx-compact-advice-head">
+                    <AppIcon name="layers" size="xs" tone={compactCritical ? 'warning' : 'accent'} />
+                    <span>
+                      {compactCritical
+                        ? 'Порог авто-сжатия достигнут'
+                        : compactRecommended
+                          ? 'Рекомендуем сжать контекст'
+                          : `До рекомендации ${formatNum(tokensToRecommend)} tok`}
+                    </span>
+                  </div>
+                  <div className="ctx-compact-advice-sub">
+                    Рекомендация — {formatNum(thresholds.recommendAt)} tok · авто — {formatNum(thresholds.autoAt)} tok
+                    {compactPrefs.smartAutoCompact ? ' · авто включено' : ' · авто выключено'}
+                  </div>
+                  <div className="ctx-compact-advice-actions">
+                    <button
+                      type="button"
+                      className="context-manager-launch ctx-compact-advice-btn"
+                      onClick={() => { setPanelOpen(false); void onCompact?.() }}
+                      disabled={!onCompact}
+                      title={onCompact ? 'Сжать контекст (/compact) — черновик сохранится' : 'Сжатие недоступно в этом окне'}
+                    >
+                      Сжать сейчас
+                    </button>
+                    {!compactPrefs.smartAutoCompact && (
+                      <button
+                        type="button"
+                        className="ctx-compact-advice-toggle"
+                        onClick={enableAutoCompact}
+                        title="Включить авто-сжатие контекста"
+                      >
+                        Включить авто
+                      </button>
+                    )}
+                  </div>
+                </section>
+              )}
+
               {chatId && <button type="button" className="context-manager-launch" onClick={() => {
                 setPanelOpen(false)
                 setManagerChatId(chatId)
