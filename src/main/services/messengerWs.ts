@@ -64,8 +64,10 @@ function maybeNotify(envelope: Envelope): void {
       : 'Новое сообщение'
   const title = envelope.type === 'global.message' ? `Общий чат — ${senderName}` : senderName
 
-  // ── Overlay-уведомление (iOS-style droplet) ──
-  // Заменяет нативные Windows notifications для красивого UI.
+  const bodyPreview = body.length > 120 ? body.slice(0, 117) + '…' : body
+
+  // Единый путь: NotificationManager решает, показать системный тост
+  // (нативный режим, дефолт) или overlay-карточку Syntee.
   try {
     const { getNotificationManager } = require('../managers/NotificationManager')
     const nm = getNotificationManager()
@@ -73,7 +75,7 @@ function maybeNotify(envelope: Envelope): void {
       nm.push({
         type: 'messenger',
         title,
-        body: body.length > 120 ? body.slice(0, 117) + '…' : body,
+        body: bodyPreview,
         priority: 'info',
         actions: [{ id: 'open', label: 'Открыть' }],
       })
@@ -81,10 +83,11 @@ function maybeNotify(envelope: Envelope): void {
     }
   } catch { /* fallthrough to native */ }
 
-  // Fallback: нативные Windows notifications (если overlay недоступен)
+  // Менеджер ещё не инициализирован (очень ранний старт WS) — прямой тост ОС.
+  if (!Notification.isSupported()) return
   const notif = new Notification({
     title,
-    body: body.length > 120 ? body.slice(0, 117) + '…' : body,
+    body: bodyPreview,
     silent: false,
   })
   notif.on('click', () => {

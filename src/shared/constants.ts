@@ -207,13 +207,17 @@ export const DEFAULT_SETTINGS = {
   // ─── Skills ──
   // Per-skill состояние по id скилла. Само тело скилла читается из .md-файла.
   skillsState: {} as Record<string, import('./types').SkillState>,
-  // ─── Уведомления (overlay) ──
-  // Глобальный вкл/выкл + per-type конфиг: enabled + showWhen
+  // ─── Уведомления ──
+  // Глобальный вкл/выкл + способ показа + per-type конфиг: enabled + showWhen
+  // mode: 'native'  — системные уведомления ОС (Windows Action Center,
+  //                   Linux libnotify). ДЕФОЛТ для обеих платформ.
+  //       'overlay' — собственный overlay-хаб Syntee (Windows-only).
   // showWhen: 'inactive' — только когда главное окно свёрнуто/неактивно,
   //          'always' — показывать всегда (даже поверх активного окна),
   //          'minimized' — только когда окно явно свёрнуто.
   notifications: {
     enabled: true,
+    mode: 'native' as 'native' | 'overlay',
     types: {
       ai_response: { enabled: true, showWhen: 'inactive' as const },
       agent_done: { enabled: true, showWhen: 'inactive' as const },

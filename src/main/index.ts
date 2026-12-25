@@ -291,7 +291,16 @@ app.whenReady().then(async () => {
   configurePerformanceDiagnostics(join(app.getPath('userData'), 'logs'))
   const stopPerformanceSampling = startPerformanceSampling()
   app.once('before-quit', stopPerformanceSampling)
-  electronApp.setAppUserModelId('com.synteehelper.app')
+  // AppUserModelID — идентификатор приложения для оболочки Windows: к нему
+  // привязаны тосты в Action Center, группировка на панели задач и ярлыки.
+  // На Windows он ОБЯЗАН совпадать с appId установщика
+  // (electron-builder.windows.yml: com.synteehelper.desktop), иначе система
+  // не находит приложение для уведомления и тост молча не показывается.
+  // Linux использует desktop-файл (app.setDesktopName выше) — значение
+  // здесь игнорируется.
+  electronApp.setAppUserModelId(
+    process.platform === 'win32' ? 'com.synteehelper.desktop' : 'com.synteehelper.app',
+  )
 
   // ── syntee-plugin:// — файлы UI плагинов (iframe-панели) ──
   protocol.handle('syntee-plugin', handlePluginProtocol)
@@ -479,9 +488,7 @@ app.whenReady().then(async () => {
   // NotificationManager решает показывать ли уведомление (по состоянию окна
   // и настройкам), затем отправляет в overlay-хаб через OverlayManager.
   notificationManager = initNotificationManager(store, mainWindow, overlayManager)
-  registerNotificationIPC(overlayManager, mainWindow, (payload) => {
-    notificationManager.handleAction(payload)
-  })
+  registerNotificationIPC(overlayManager, mainWindow, notificationManager)
 
   // ── Git Sync Monitor ───────────────────────────────────────────────
   // Фоновый fetch работает независимо от видимости Git-панели.
@@ -568,7 +575,15 @@ app.whenReady().then(async () => {
   // в фоне. НЕ лагает курсор: create() ставит setIgnoreMouseEvents(true) без
   // forward:true (forward включается только в show() когда есть уведомление).
   // Без warmup первое уведомление пропускается (пока окно грузится — loading screen).
-  overlayManager.warmupHub()
+  //
+  // Прогрев нужен ТОЛЬКО когда hub реально показывается: уведомления в
+  // overlay-режиме или информер активности ИИ. В нативном режиме (дефолт)
+  // полноэкранное прозрачное окно не создаётся вовсе — минус renderer-процесс
+  // и минус DXGI-захват экрана для блюра фона карточек.
+  const activityWidgetEnabled = (store.get('activityMonitor') as { enabled?: boolean } | undefined)?.enabled === true
+  if (notificationManager.usesOverlayNotifications() || activityWidgetEnabled) {
+    overlayManager.warmupHub()
+  }
 
   // Трей
   trayManager = new TrayManager({

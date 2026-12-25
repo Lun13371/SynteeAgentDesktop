@@ -294,6 +294,8 @@ declare const synteeAPI: {
         }) => void;
         setInteractive: (v: boolean) => void;
         captureScreen: () => Promise<string | null>;
+        getState: () => Promise<import("../shared/types").NotificationModeState>;
+        test: () => Promise<import("../shared/types").NotificationModeState>;
         onPush: (cb: (payload: import("../shared/types").NotificationPayload) => void) => () => Electron.IpcRenderer;
         onDismissAll: (cb: () => void) => () => Electron.IpcRenderer;
     };

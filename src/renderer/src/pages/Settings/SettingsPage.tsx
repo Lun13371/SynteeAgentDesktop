@@ -186,6 +186,7 @@ const FIELD_INDEX: { section: Section; id: string; label: string; keywords?: str
   { section: 'data', id: 'clearMemory', label: 'Очистить память Syntee', keywords: ['память', 'сброс'] },
   // Уведомления
   { section: 'notifications', id: 'notifEnabled', label: 'Показывать уведомления', keywords: ['уведомления', 'нотификации'] },
+  { section: 'notifications', id: 'notifMode', label: 'Способ отображения уведомлений', keywords: ['уведомления', 'системные', 'оверлей', 'тост'] },
   { section: 'notifications', id: 'activityMonitor', label: 'Показывать активность ИИ', keywords: ['активность', 'информер'] },
   // Хоткеи
   { section: 'hotkeys', id: 'hk-mainWindow', label: 'Открыть/скрыть окно', keywords: ['окно', 'показать'] },
@@ -2900,10 +2901,30 @@ const SHOW_WHEN_LABELS: Record<string, string> = {
 const NotificationsSection = memo(function NotificationsSection({ settings, onSet }: { settings: Record<string, unknown>; onSet: (k: string, v: unknown) => void }) {
   const notifConfig = (settings['notifications'] as {
     enabled: boolean
+    mode?: 'native' | 'overlay'
     types: Record<string, { enabled: boolean; showWhen: string }>
   }) || { enabled: true, types: {} }
 
   const activityConfig = (settings['activityMonitor'] as { enabled: boolean }) || { enabled: false }
+
+  // Способ показа: состояние приходит из main — там же решение, доступен ли
+  // overlay на этой платформе (Linux всегда системные уведомления).
+  const [modeState, setModeState] = useState<import('../../../../shared/types').NotificationModeState | null>(null)
+  const { add: toast } = useToast()
+
+  useEffect(() => {
+    let cancelled = false
+    window.syntee.notification?.getState?.()
+      .then((state) => { if (!cancelled) setModeState(state) })
+      .catch(() => { /* браузерный режим / старый preload */ })
+    return () => { cancelled = true }
+  }, [])
+
+  // До ответа main не показываем переключатель: на Linux он не имеет смысла,
+  // а мигать «оверлей → системные» при открытии настроек незачем.
+  const overlayAvailable = modeState?.overlayAvailable ?? false
+  const nativeSupported = modeState?.nativeSupported ?? true
+  const mode = notifConfig.mode === 'overlay' ? 'overlay' : 'native'
 
   const updateType = (typeId: string, field: 'enabled' | 'showWhen', value: unknown) => {
     const types = { ...(notifConfig.types ?? {}) }
@@ -2915,20 +2936,77 @@ const NotificationsSection = memo(function NotificationsSection({ settings, onSe
     onSet('notifications', { ...notifConfig, enabled: !notifConfig.enabled })
   }
 
+  const updateMode = (value: string) => {
+    onSet('notifications', { ...notifConfig, mode: value === 'overlay' ? 'overlay' : 'native' })
+  }
+
   const toggleActivity = () => {
     onSet('activityMonitor', { enabled: !activityConfig.enabled })
   }
 
+  const sendTestNotification = () => {
+    window.syntee.notification?.test?.()
+      .then((state) => {
+        setModeState(state)
+        toast(
+          state.effectiveMode === 'native'
+            ? 'Отправлено системное уведомление'
+            : 'Отправлено уведомление в оверлее',
+          'success',
+        )
+      })
+      .catch(() => toast('Не удалось отправить уведомление', 'error'))
+  }
+
   return (
     <>
-      <SectionTitle description="Overlay-уведомления и информер активности агента">
+      <SectionTitle description="Системные (Windows / Linux) или оверлей Syntee, информер активности агента">
         Уведомления
       </SectionTitle>
 
       <Group id="notifications-general" icon="bell" title="Общие">
-        <Field id="notifEnabled" label="Показывать уведомления" description="Глобальный вкл/выкл overlay-уведомлений">
+        <Field id="notifEnabled" label="Показывать уведомления" description="Глобальный вкл/выкл уведомлений агента">
           <Toggle value={notifConfig.enabled} onChange={toggleGlobal} />
         </Field>
+
+        {overlayAvailable ? (
+          <Field
+            id="notifMode"
+            label="Способ отображения"
+            description={
+              mode === 'native'
+                ? 'Стандартные уведомления ОС: Action Center в Windows, libnotify в Linux'
+                : 'Оверлей Syntee поверх всех окон: карточки с кнопками действий'
+            }
+          >
+            <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+              <Select
+                value={mode}
+                onChange={updateMode}
+                options={[
+                  { value: 'native', label: 'Системные (рекомендуется)' },
+                  { value: 'overlay', label: 'Оверлей Syntee' },
+                ]}
+                minWidth={240}
+              />
+              <button type="button" className="settings-btn" onClick={sendTestNotification}>
+                Проверить
+              </button>
+            </div>
+          </Field>
+        ) : (
+          <Field
+            id="notifModeNative"
+            label="Способ отображения"
+            description={
+              nativeSupported
+                ? 'Системные уведомления рабочего стола (libnotify). Оверлей доступен только в Windows'
+                : 'Системные уведомления недоступны в этом окружении — уведомления показывает только приложение'
+            }
+          >
+            <span style={{ opacity: 0.6, fontSize: 13 }}>Системные</span>
+          </Field>
+        )}
       </Group>
 
       {notifConfig.enabled && (

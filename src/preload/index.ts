@@ -327,6 +327,11 @@ const synteeAPI = {
     setInteractive: (v: boolean) =>
       ipcRenderer.send('overlay:setInteractive', v),
     captureScreen: () => ipcRenderer.invoke('notification:captureScreen') as Promise<string | null>,
+    // Способ показа уведомлений: 'native' — системные тосты ОС (дефолт),
+    // 'overlay' — хаб Syntee (только Windows). test — показать тестовое
+    // уведомление выбранным способом (кнопка в настройках).
+    getState: () => ipcRenderer.invoke('notification:state') as Promise<import('../shared/types').NotificationModeState>,
+    test: () => ipcRenderer.invoke('notification:test') as Promise<import('../shared/types').NotificationModeState>,
     onPush: (cb: (payload: import('../shared/types').NotificationPayload) => void) => {
       const handler = (_: unknown, payload: unknown) =>
         cb(payload as import('../shared/types').NotificationPayload)

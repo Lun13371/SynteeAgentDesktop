@@ -3,7 +3,14 @@ import type { MainWindow } from '../windows/MainWindow'
 import type { OverlayManager } from '../overlay/OverlayManager'
 import { pushNotification } from '../ipc/notification.ipc'
 import { resolveConfirm } from '../ipc/chatShared'
-import type { NotificationPayload, NotificationType, NotificationPriority } from '../../shared/types'
+import { NativeNotificationManager } from './NativeNotificationManager'
+import type {
+  NotificationPayload,
+  NotificationType,
+  NotificationPriority,
+  NotificationMode,
+  NotificationModeState,
+} from '../../shared/types'
 
 interface NotificationTypeConfig {
   enabled: boolean
@@ -12,6 +19,8 @@ interface NotificationTypeConfig {
 
 interface NotificationsConfig {
   enabled: boolean
+  /** 'native' (дефолт) — системные тосты ОС, 'overlay' — хаб Syntee (Windows). */
+  mode: NotificationMode
   types: Record<NotificationType, NotificationTypeConfig>
 }
 
@@ -32,8 +41,10 @@ let notificationCounter = 0
  *  2. Per-type конфига (enabled + showWhen)
  *  3. Состояния главного окна (активно/свёрнуто/неактивно)
  *
- * Если решение положительное — показывает overlay-окно и отправляет
- * NOTIFICATION_PUSH event в renderer.
+ * Если решение положительное — отдаёт уведомление выбранным способом:
+ *  - mode 'native'  → системный тост (NativeNotificationManager) для Windows
+ *    и Linux. Дефолт: стандартные уведомления рабочего стола.
+ *  - mode 'overlay' → полноэкранный overlay-хаб Syntee (только Windows).
  *
  * Дебаунс: если 5+ уведомлений за 2 сек — показывает только первое
  * + "ещё N уведомлений".
@@ -41,6 +52,7 @@ let notificationCounter = 0
 export class NotificationManager {
   private recentTimestamps: number[] = []
   private listenersAttached = false
+  private native = new NativeNotificationManager()
 
   constructor(
     private store: Store,
@@ -48,13 +60,78 @@ export class NotificationManager {
     private overlay: OverlayManager,
   ) {}
 
+  // ── Способ показа ────────────────────────────────────────────────────
+
   /**
-   * Прикрепить listeners на главное окно. Вызывается ПОСЛЕ создания окна
+   * Реально используемый способ с учётом платформы и поддержки ОС.
+   *
+   * Overlay — self-made поверхность на прозрачном always-on-top окне,
+   * работает только на Windows. На Linux (X11/Wayland) click-through окно
+   * поверх всех рабочих столов и захват экрана для блюра нестабильны,
+   * поэтому там всегда стандартные системные уведомления.
+   */
+  getEffectiveMode(config?: NotificationsConfig): NotificationMode {
+    if (process.platform !== 'win32') return 'native'
+    if (config?.mode !== 'overlay') return 'native'
+    // Windows без поддержки тостов (редко: урезанные сборки) — overlay,
+    // чтобы уведомления не терялись совсем.
+    return this.native.isSupported() ? 'overlay' : 'native'
+  }
+
+  /** Показываются ли уведомления через overlay-хаб (нужен прогрев окна). */
+  usesOverlayNotifications(): boolean {
+    return this.getEffectiveMode(this.getConfig()) === 'overlay'
+  }
+
+  /** Состояние для страницы настроек. */
+  getState(): NotificationModeState {
+    const config = this.getConfig()
+    const effectiveMode = this.getEffectiveMode(config)
+    return {
+      platform: process.platform,
+      configuredMode: config.mode,
+      // На не-Windows настройка игнорируется — в UI это подписано.
+      effectiveMode: process.platform === 'win32' ? effectiveMode : 'native',
+      overlayAvailable: process.platform === 'win32',
+      nativeSupported: this.native.isSupported(),
+    }
+  }
+
+  /**
+   * Применить смену режима без перезапуска приложения.
+   * Вызывается из settings:set. Переход на overlay требует прогретого
+   * hub-окна (первое уведомление не должно теряться, пока оно грузится),
+   * переход на native — закрыть уже показанные overlay-тосты.
+   */
+  refreshMode(): void {
+    if (this.getEffectiveMode(this.getConfig()) === 'overlay') {
+      this.overlay.warmupHub()
+      return
+    }
+    // Ушли с оверлея на системные уведомления: карточки больше не нужны,
+    // закрываем их. Информер активности живёт отдельной настройкой и остаётся.
+    this.overlay.sendHub('notification:dismissAll', {})
+  }
+
+  /** Тестовое уведомление из настроек: показывает выбранным способом. */
+  test(): NotificationModeState {
+    this.deliver({
+      type: 'system',
+      title: 'Уведомления Syntee',
+      body: 'Так будет выглядеть уведомление агента.',
+      priority: 'info',
+      actions: [{ id: 'open', label: 'Открыть' }],
+    })
+    return this.getState()
+  }
+
+  /** Прикрепить listeners на главное окно. Вызывается ПОСЛЕ создания окна
    * (mainWindow.create()), т.к. в конструкторе окно ещё не создано.
    *
    * Фокус/restore/show главного окна → OverlayManager.hideAll() —
    * координированное скрытие ВСЕХ overlay-поверхностей (уведомления,
-   * activity, plugin overlay, внешние окна).
+   * activity, plugin overlay, внешние окна). Нативные тосты не трогаем:
+   * их закрывает пользователь или система (история в Action Center).
    */
   attachWindowListeners(): void {
     if (this.listenersAttached) return
@@ -79,6 +156,8 @@ export class NotificationManager {
     // они требуют ответа и не должны исчезать при фокусе главного окна.
     // (showWhen: 'always' означает они показываются даже когда окно активно)
     this.overlay.sendHub('notification:dismissAll', {})
+    // Нативные тосты не авто-скрываем: их история живёт в системном центре
+    // уведомлений, пользователь сам решает когда её чистить.
   }
 
   /**
@@ -94,7 +173,18 @@ export class NotificationManager {
     // Проверка состояния окна
     if (!this.shouldShow(typeConfig.showWhen)) return
 
-    // Дебаунс/агрегация
+    this.deliver(payload, config)
+  }
+
+  /**
+   * Дебаунс/агрегация + выбор способа показа.
+   * Отделено от push(), потому что тестовое уведомление из настроек
+   * показывается всегда — минуя гейты enabled/showWhen.
+   */
+  private deliver(
+    payload: Omit<NotificationPayload, 'id'> & { id?: string },
+    config: NotificationsConfig = this.getConfig(),
+  ): void {
     const now = Date.now()
     this.recentTimestamps = this.recentTimestamps.filter(ts => now - ts < 2000)
     this.recentTimestamps.push(now)
@@ -102,7 +192,7 @@ export class NotificationManager {
     if (this.recentTimestamps.length > 5) {
       // Спам — показываем агрегированное
       const count = this.recentTimestamps.length - 1
-      pushNotification(this.overlay, {
+      this.send({
         id: `notif-${++notificationCounter}`,
         type: payload.type,
         title: payload.title,
@@ -110,22 +200,43 @@ export class NotificationManager {
         priority: 'info',
         actions: [{ id: 'open', label: 'Открыть' }],
         duration: 6000,
-      })
+      }, config)
       return
     }
 
     const id = payload.id ?? `notif-${++notificationCounter}`
     const duration = payload.duration ?? DEFAULT_DURATION[payload.priority]
 
-    pushNotification(this.overlay, {
+    this.send({
       ...payload,
       id,
       duration,
+    }, config)
+  }
+
+  /** Отдать готовое уведомление выбранному транспорту. */
+  private send(payload: NotificationPayload, config: NotificationsConfig): void {
+    if (this.getEffectiveMode(config) === 'overlay') {
+      pushNotification(this.overlay, payload)
+      return
+    }
+
+    const shown = this.native.show(payload, (actionId) => {
+      this.handleAction({
+        id: payload.id,
+        actionId,
+        type: payload.type,
+        chatId: payload.chatId,
+        reqId: payload.reqId,
+      })
     })
+    // ОС не поддерживает тосты — не теряем уведомление, показываем в overlay.
+    if (!shown) pushNotification(this.overlay, payload)
   }
 
   /**
-   * Обработка action клика по уведомлению (из notification.ipc.ts).
+   * Обработка action клика по уведомлению (из notification.ipc.ts —
+   * кнопки overlay-карточки; из NativeNotificationManager — клик по тосту).
    */
   handleAction(payload: { id: string; actionId: string; type: string; chatId?: string; reqId?: string }): void {
     switch (payload.type) {
@@ -141,6 +252,14 @@ export class NotificationManager {
         }
         break
       case 'permission': {
+        // Клик по системному тосту приходит как 'open': показываем диалог
+        // подтверждения, но НЕ решаем за пользователя. Раньше любое действие
+        // кроме 'approve' уходило в resolveConfirm(reqId, false), т.е. клик
+        // по плашке молча ОТКЛОНЯЛ запрос агента.
+        if (payload.actionId !== 'approve' && payload.actionId !== 'deny') {
+          this.mainWindow.show()
+          break
+        }
         const approved = payload.actionId === 'approve'
         if (payload.reqId) {
           resolveConfirm(payload.reqId, approved)
@@ -166,6 +285,9 @@ export class NotificationManager {
         this.mainWindow.getWindow()?.webContents.send('nav:openSettings', 'updates')
         break
       case 'git_sync':
+        // Клик по тосту тоже должен приводить в приложение: у Git Sync
+        // действия ('apply'/'later'/'open-git') выполняются в UI.
+        this.mainWindow.show()
         void import('./GitSyncManager').then(({ getGitSyncManager }) => {
           void getGitSyncManager()?.handleNotificationAction(payload.id, payload.actionId)
         })
@@ -221,7 +343,7 @@ export class NotificationManager {
   }
 
   private getConfig(): NotificationsConfig {
-    const raw = this.store.get('notifications') as NotificationsConfig | undefined
+    const raw = this.store.get('notifications') as Partial<NotificationsConfig> | undefined
     // Дефолты для каждого типа — если в сохранённых настройках нет какого-то
     // типа (добавлен позже), он получает дефолтное значение.
     const DEFAULT_TYPES: Record<NotificationType, NotificationTypeConfig> = {
@@ -236,7 +358,7 @@ export class NotificationManager {
       git_sync: { enabled: true, showWhen: 'always' },
     }
     if (!raw || typeof raw !== 'object') {
-      return { enabled: true, types: DEFAULT_TYPES }
+      return { enabled: true, mode: 'native', types: DEFAULT_TYPES }
     }
     // Мержим: для каждого типа берём сохранённое значение или дефолт
     const merged: Record<NotificationType, NotificationTypeConfig> = { ...DEFAULT_TYPES }
@@ -245,7 +367,13 @@ export class NotificationManager {
         merged[key] = raw.types[key] as NotificationTypeConfig
       }
     }
-    return { enabled: raw.enabled ?? true, types: merged }
+    // У существующих пользователей поля mode нет — им достаются системные
+    // уведомления (дефолт), остальные настройки не сбрасываются.
+    return {
+      enabled: raw.enabled ?? true,
+      mode: raw.mode === 'overlay' ? 'overlay' : 'native',
+      types: merged,
+    }
   }
 }
 

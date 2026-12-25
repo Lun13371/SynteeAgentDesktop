@@ -1847,9 +1847,10 @@ export class PluginManager {
         case 'notification.show': {
           const title = String(params.title ?? 'Плагин')
           const body = String(params.body ?? '')
-          // Кнопки-действия: через кастомный notification overlay
-          // (type 'system'); клик выполняет слэш-команду плагина или
-          // открывает его панель (action.panel).
+          // Все уведомления идут через NotificationManager — только он знает,
+          // выбран ли нативный режим или overlay (настройка пользователя).
+          // actions: в нативном режиме клик по тосту = «Открыть»; в overlay —
+          // кнопки выполняют слэш-команду плагина или открывают его панель.
           const rawActions = (params.actions as Array<{ label?: string; command?: string; panel?: string }>) ?? []
           const actions = rawActions
             .filter(a => a && a.label && (a.command || a.panel))
@@ -1862,13 +1863,12 @@ export class PluginManager {
                 : `plugin:${pluginId}:${String(a.command)}`,
               label: String(a.label),
             }))
-          if (actions.length > 0) {
-            const nm = getNotificationManager()
-            if (nm) {
-              nm.push({ type: 'system', title, body, priority: 'info', actions, duration: 10_000 })
-              return { ok: true }
-            }
+          const nm = getNotificationManager()
+          if (nm) {
+            nm.push({ type: 'system', title, body, priority: 'info', actions, duration: 10_000 })
+            return { ok: true }
           }
+          // Менеджер ещё не инициализирован (ранний старт) — прямой тост ОС.
           if (Notification.isSupported()) {
             new Notification({ title, body }).show()
           }

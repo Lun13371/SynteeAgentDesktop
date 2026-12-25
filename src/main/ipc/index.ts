@@ -106,6 +106,13 @@ function registerSettingsIPC({ store, hotkeyManager }: IPCContext): void {
     if (key === 'activityMonitor') {
       getActivityManager()?.refreshConfig()
     }
+    // Смена способа показа уведомлений (системные ↔ оверлей) применяется
+    // без перезапуска: менеджер прогревает hub или закрывает нативные тосты.
+    if (key === 'notifications') {
+      void import('../managers/NotificationManager').then(({ getNotificationManager }) => {
+        getNotificationManager()?.refreshMode()
+      })
+    }
     if (key === 'gitSyncEnabled') {
       void import('../managers/GitSyncManager').then(({ getGitSyncManager }) => {
         getGitSyncManager()?.setEnabled(value === true)
