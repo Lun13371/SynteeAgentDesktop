@@ -1,21 +1,21 @@
-// ── Agent/ask_user tool schemas ──────────────────────────────────────────
+// ── Agent / ask_user / delegation tool schemas ───────────────────────────
 
 export const AGENT_TOOL_SCHEMAS = [
   {
     type: 'function' as const,
     function: {
       name: 'spawn_agent',
-      description: 'Launch a sub-agent for a subtask with a clean context. Blocks the turn until completion, returns a full summary (what was done, changed files, diffs, executed commands — NOT truncated). For 2+ genuinely independent areas, prefer 2+ spawn_agent calls in the SAME assistant response so they run in parallel; for large multi-module tasks normally launch 2-3 specialized agents. maxParallelSubAgents is only a concurrency ceiling, not a target. Use your own tools for small local or strictly sequential tasks. The sub-agent already gets the parent context, so do not duplicate it. The task must be self-contained. The concurrency limit is global across chats. If all slots are taken, the call returns an immediate error; it does not queue.',
+      description: 'Delegate an independent task to a specialised sub-agent. Blocks the turn and returns its full report (what was done, files changed, diffs, commands run). Launch one call per independent area in the SAME response so they run in parallel; the concurrency limit is a ceiling, not a target. Handle small or sequential work yourself. The sub-agent does not see this conversation — write a complete, self-contained brief. If all slots are taken the call fails immediately; it does not queue.',
       parameters: {
         type: 'object',
         properties: {
-          task: { type: 'string', description: 'A detailed description of the task for the sub-agent' },
+          task: { type: 'string', description: 'Self-contained brief: objective, files or scopes, constraints, expected result.' },
           role: {
             type: 'string',
             enum: ['researcher', 'deep-researcher', 'editor', 'implementer', 'reviewer'],
-            description: 'Sub-agent role determines available tools and built-in system prompt. researcher — read-only code investigation (no edits, no commands); deep-researcher — read-only + web search/HTTP for external research; editor — read + edit files (no run_command, verify via get_diagnostics); implementer — full capabilities (read + edit + run_command, default); reviewer — read-only code review. Choose the most restrictive role that can accomplish the task.',
+            description: 'researcher — read-only code investigation; deep-researcher — read-only plus web/HTTP research; editor — read and edit files, verify with get_diagnostics, no commands; implementer — full tools (default); reviewer — read-only code review. Pick the most restrictive role that still works.',
           },
-          isolation: { type: 'string', enum: ['auto', 'worktree', 'none'], description: 'Sub-agent file isolation. auto — use a worktree for a writing role if another writer is already active in that workdir; otherwise share the parent workdir (sees uncommitted edits). worktree — request a separate git worktree from HEAD; changes are merged back via git apply --3way. none — share the parent workdir; avoid overlapping edits to the same files. If worktree creation is unavailable, the agent runs in the shared workdir and reports the fallback.' },
+          isolation: { type: 'string', enum: ['auto', 'worktree', 'none'], description: 'auto — a worktree for a writing role when another writer is already active in that workdir, otherwise the shared workdir; worktree — separate git worktree from HEAD, merged back with git apply --3way; none — shared workdir (avoid overlapping edits). If a worktree cannot be created, the agent runs in the shared workdir and reports it.' },
         },
         required: ['task'],
       },
@@ -25,7 +25,7 @@ export const AGENT_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'get_agent_status',
-      description: 'Check the status of a sub-agent — whether it is active, what it is doing now, how many steps it has done. Use rarely — spawn_agent waits for completion itself. Useful only for UI or to check the progress of an already-finished agent.',
+      description: 'Check a sub-agent: active or finished, current step. Use rarely — spawn_agent already waits for the result.',
       parameters: {
         type: 'object',
         properties: {
@@ -39,55 +39,52 @@ export const AGENT_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'ask_user',
-      description: 'Ask the user clarifying questions and get answers. Use when inputs are insufficient for a quality answer: unclear task scope, need constraints/priorities, choosing between alternatives. Supports different question types (text/choice/yesno), conditional logic (showIf), pre-fill. You can ask up to 5 questions — the user answers one by one (wizard). Do NOT overuse: if you can assume — do it, do not ask. After answers, continue work with the received info in mind.',
+      description: 'Ask up to five clarifying questions when a missing decision materially changes the result. Otherwise proceed on a reasonable assumption. Supports text, choice and yes/no questions, optional branching (showIf).',
       parameters: {
         type: 'object',
         properties: {
           questions: {
             type: 'array',
-            description: 'List of questions (1-5). The user answers one by one (wizard).',
+            description: 'Questions (1-5); the user answers them one by one.',
             minItems: 1,
             maxItems: 5,
             items: {
               type: 'object',
               properties: {
-                id: { type: 'string', description: 'Question ID. Used for answer mapping and for showIf (conditions of other questions).' },
-                question: { type: 'string', description: 'Question text for the user.' },
-                header: { type: 'string', description: 'Short heading (optional).' },
+                id: { type: 'string', description: 'Question id, used for answer mapping and showIf branching.' },
+                question: { type: 'string', description: 'Question text.' },
+                header: { type: 'string', description: 'Short heading.' },
                 type: {
                   type: 'string',
                   enum: ['text', 'choice', 'yesno'],
-                  description: 'Question type. text (default) — free answer. choice — choose from options (radio/checkbox). yesno — Yes/No buttons. If not specified, auto-detect: has options → choice, otherwise text.',
+                  description: 'text — free answer; choice — pick from options; yesno — Yes/No buttons. Auto-detected when omitted: options → choice, otherwise text.',
                 },
                 options: {
                   type: 'array',
-                  description: 'Ready answer options (for type=choice).',
+                  description: 'Answer options for choice questions.',
                   items: {
                     type: 'object',
                     properties: {
-                      value: { type: 'string', description: 'Option value (for mapping).' },
-                      label: { type: 'string', description: 'Option display text.' },
-                      description: { type: 'string', description: 'Option explanation (optional).' },
+                      value: { type: 'string', description: 'Option value used in answers.' },
+                      label: { type: 'string', description: 'Option text shown to the user.' },
+                      description: { type: 'string', description: 'Optional explanation.' },
                     },
                     required: ['value', 'label'],
                   },
                 },
-                multiple: { type: 'boolean', description: 'Allow multi-select (only for type=choice).' },
-                allowCustom: { type: 'boolean', description: 'Allow a custom answer (default true). Ignored for yesno.' },
-                required: { type: 'boolean', description: 'Mandatory question (cannot skip).' },
-                placeholder: { type: 'string', description: 'Custom placeholder for the text field (e.g. "port 3000").' },
-                helpText: { type: 'string', description: 'Explanation under the question (collapsible block). For extra context.' },
-                multiline: { type: 'boolean', description: 'Multi-line field 5+ lines (for descriptive answers).' },
-                skipLabel: { type: 'string', description: 'Custom skip button text (default "Skip"). E.g. "I don\'t know", "You decide".' },
+                multiple: { type: 'boolean', description: 'Allow multi-select (choice only).' },
+                allowCustom: { type: 'boolean', description: 'Allow a custom answer (default true); ignored for yesno.' },
+                required: { type: 'boolean', description: 'Cannot be skipped.' },
+                placeholder: { type: 'string', description: 'Placeholder for the text field, e.g. "port 3000".' },
+                helpText: { type: 'string', description: 'Collapsible extra context under the question.' },
+                multiline: { type: 'boolean', description: 'Multi-line answer field.' },
+                skipLabel: { type: 'string', description: 'Custom skip button text, e.g. "I don\'t know".' },
                 showIf: {
                   type: 'object',
-                  description: 'Show condition — the question is hidden until the answer to questionId equals equals. For branching: do not ask about CI if the answer to "need tests" = "no".',
+                  description: 'Show this question only when the answer to questionId equals equals — do not ask about CI when tests were answered "no".',
                   properties: {
-                    questionId: { type: 'string', description: 'ID of the question whose answer is checked.' },
-                    equals: {
-                      type: 'string',
-                      description: 'Value at which this question is shown. For yesno — "true"/"false".',
-                    },
+                    questionId: { type: 'string', description: 'Id of the question whose answer is checked.' },
+                    equals: { type: 'string', description: 'Value that shows this question; for yesno "true"/"false".' },
                   },
                   required: ['questionId', 'equals'],
                 },

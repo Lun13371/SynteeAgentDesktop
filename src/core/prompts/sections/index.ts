@@ -2,20 +2,28 @@
  * System-prompt sections barrel — combines all section builders.
  */
 
-export { buildCodeModeBlock } from './codeModeSection'
+export {
+  buildCodeModeBlock,
+  buildEnvironmentBlock,
+  buildToolsBlock,
+  buildWebBlock,
+  buildExtensionsBlock,
+  buildDotsBlock,
+  buildChildChatsBlock,
+  buildToolEfficiencyBlock,
+} from './codeModeSection'
+export { PROJECT_MAP_GUIDANCE } from '../../../shared/codeNavigationGuidance'
 export { buildPlanningInjection, buildAskInjection } from './planningSection'
 export { buildOneShotSkillBlock, buildSkillsBlock } from './skillsSection'
-export { buildInstallPathsBlock } from './mcpSection'
+export { buildExtensionInstallRule, buildInstallPathsReference } from './mcpSection'
 export { buildPluginsBlock } from './pluginsSection'
-export { buildMemoryStatsBlock, buildGraphStatsBlock } from './memorySection'
 export { buildProjectMapBlock } from './projectMapSection'
-export { buildSecretsBlock } from './secretsSection'
+export { buildSecretsBlock, buildSecretsRulesBlock } from './secretsSection'
 export type { ProtectedVarPromptInfo } from './secretsSection'
 
 export type {
   PluginPromptInfo,
-  MemoryStats,
-  GraphStats,
+  PromptSection,
   OneShotSkill,
   CodeModeBlockParams,
   ProjectMapPromptInfo,

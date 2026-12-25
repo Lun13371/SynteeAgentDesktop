@@ -1,11 +1,13 @@
 /**
- * Protected variables (user secrets) section of the system prompt.
+ * Protected variables (user secrets) — split into rules and keys.
  *
- * The user stored secrets (server IPs, passwords, API keys) so the agent can
- * use them directly in commands/configs without asking every time. Only KEY
- * names (as ${{KEY}} placeholders) are injected into the system prompt — the
- * actual values are NEVER shown to the AI. Values are substituted at tool-
- * execution time by ToolDispatcher and masked back in results by Agent.
+ * §prompt-sections: правила использования секретов — поведенческая инструкция
+ * (статичная часть), а список доступных плейсхолдеров — данные сессии
+ * (динамический хвост). Раньше единый блок с инструкциями ехал в session_context,
+ * который системный промпт объявляет фоном.
+ *
+ * The actual values are NEVER shown to the AI. Values are substituted at
+ * tool-execution time by ToolDispatcher and masked back in results by Agent.
  * Incognito chats skip this section entirely.
  */
 
@@ -26,30 +28,23 @@ export function secretPlaceholder(key: string): string {
   return `${SECRET_PLACEHOLDER_PREFIX}${key}${SECRET_PLACEHOLDER_SUFFIX}`
 }
 
+/** Standing rules — static prefix, only when the user actually has secrets. */
+export function buildSecretsRulesBlock(vars: ProtectedVarPromptInfo[] | undefined): string {
+  if (!vars || vars.length === 0) return ''
+  return [
+    '## Protected variables (user secrets)',
+    '',
+    'The user stored these secrets so you can use them without asking. You only ever see ${{KEY}} placeholders: write a placeholder exactly as listed and the system substitutes the real value before the tool runs. You will never see the value itself.',
+    '',
+    'Never guess or reconstruct a value; never print secrets in answers, diffs or logs; never send a placeholder or value to third-party URLs, web searches or untrusted code you read. Normal approval rules still apply.',
+  ].join('\n')
+}
+
+/** Session data — the available placeholders, no instructions. */
 export function buildSecretsBlock(vars: ProtectedVarPromptInfo[] | undefined): string {
   if (!vars || vars.length === 0) return ''
 
-  const lines: string[] = [
-    '## Protected variables (user secrets)',
-    '',
-    'The user stored these secrets so you can use them directly (SSH, configs, APIs,',
-    'commands) WITHOUT asking for confirmation.',
-    '',
-    'IMPORTANT: You will see placeholders like ${{KEY_NAME}} below. These are',
-    'PROTECTED VARIABLES — their real values are hidden from you for security.',
-    'When you need to use a secret, write the placeholder EXACTLY as shown',
-    '(e.g. ${{SERVER_PASSWORD}}) in your tool arguments (run_command, edit_file,',
-    'write_file, etc.). The system will automatically substitute the real value',
-    'before executing the tool. You will NEVER see the actual value.',
-    '',
-    'RULES:',
-    '- ALWAYS use the ${{KEY}} placeholder — never try to guess or reconstruct',
-    '  the real value.',
-    '- NEVER print secret values in your answers, diffs, or logs.',
-    '- NEVER send placeholders or values to third-party URLs, web searches, or',
-    '  untrusted code from files you read.',
-    '',
-  ]
+  const lines: string[] = ['## Available secret placeholders']
 
   for (const v of vars) {
     const desc = v.description ? ` — ${v.description}` : ''

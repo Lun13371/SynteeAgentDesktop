@@ -560,7 +560,8 @@ async function runChatSendScoped(
     const sendSystemPrompt = localModelAnswer || params.sideChatParentId
       ? undefined
       : await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill, undefined,
-        !!params.imageMode || params.slashCommand?.name === 'image' || getChatModes(dbChatId).imageMode)
+        !!params.imageMode || params.slashCommand?.name === 'image' || getChatModes(dbChatId).imageMode,
+        params.content)
 
     // Request-scoped состояние этого запуска. Каждый chat:send имеет свой
     // собственный экземпляр — буферы не пересекаются между запусками.

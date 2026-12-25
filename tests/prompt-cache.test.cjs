@@ -40,21 +40,20 @@ function readSource(file) {
 // ─── stubs ──────────────────────────────────────────────────────────────────
 const empty = () => ''
 const mapGuidance = load('src/shared/codeNavigationGuidance.ts')
-const { buildCodeModeBlock } = load('src/core/prompts/sections/codeModeSection.ts', {
+const codeMode = load('src/core/prompts/sections/codeModeSection.ts', {
   '../../../shared/codeNavigationGuidance': mapGuidance,
 })
 const { buildProjectMapBlock } = load('src/core/prompts/sections/projectMapSection.ts')
 const builder = load('src/core/prompts/buildSystemPrompt.ts', {
   './sections': {
-    buildCodeModeBlock,
+    ...codeMode,
+    PROJECT_MAP_GUIDANCE: mapGuidance.PROJECT_MAP_GUIDANCE,
     buildSkillsBlock: empty,
     buildOneShotSkillBlock: empty,
     buildPluginsBlock: empty,
-    buildInstallPathsBlock: empty,
-    buildMemoryStatsBlock: () => '## Memory\nstats-body',
-    buildGraphStatsBlock: empty,
     buildProjectMapBlock,
     buildSecretsBlock: empty,
+    buildSecretsRulesBlock: empty,
     buildPlanningInjection: empty,
     buildAskInjection: empty,
   },

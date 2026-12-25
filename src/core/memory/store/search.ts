@@ -7,6 +7,11 @@
 
 import { getDB } from '../../db/handle'
 import { getGlobalMemoryEnabled, getMemorySettings } from '../globalMemorySettings'
+import {
+  CURATED_MEMORY_MAX_CHARS,
+  composeCuratedSummary,
+} from './curatedBudget'
+export { CURATED_MEMORY_MAX_CHARS, CURATED_LINE_MAX_CHARS, composeCuratedSummary, formatCuratedMemoryLine } from './curatedBudget'
 import { cosineSimilarity, bufferToEmbedding } from '../../context/embeddings'
 import {
   searchMessagesFTS,
@@ -726,165 +731,94 @@ export async function searchAllSources(params: SearchMemoryParams): Promise<Mult
 }
 
 /**
- * Компактная сводка памяти для системного промпта (~500 токенов).
- * Заменяет getAllMemoriesForContext() из MemoryEngine.ts.
- *
- *   - top-8 global user_fact (по importance × confidence × recency)
- *   - top-3 global convention / agent_outcome / project_decision
- *     (глобальные уроки и правила раньше были невидимы в промпте)
- *   - top-8 project_decision для текущего проекта (если есть)
- *   - top-5 project convention, top-3 conversation, top-3 agent_outcome
- *
- * Бюджет токенов вместо дампа всей базы — масштабируется.
+ * §prompt-budget: формат записи и укладка в бюджет живут в curatedBudget.ts
+ * (чистая логика, тестируется без БД). Здесь — выборка и скоринг по запросу.
  */
-export function buildCuratedSummary(projectId?: string): string {
+export interface CuratedSummaryOptions {
+  /** Текст текущего запроса — записи, пересекающиеся с ним, идут первыми. */
+  query?: string
+  /** Переопределить общий бюджет (в символах). */
+  maxChars?: number
+}
+
+function curatedHits(row: Record<string, unknown>, tokens: string[]): number {
+  if (!tokens.length) return 0
+  const hay = `${row.title ?? ''} ${row.content ?? ''}`.toLowerCase()
+  let hits = 0
+  for (const token of tokens) if (hay.includes(token)) hits++
+  return hits
+}
+
+/** SQL-порядок сохраняется для записей без совпадений: важность → свежесть. */
+function curatedRows(
+  db: ReturnType<typeof getDB>,
+  sql: string,
+  params: unknown[],
+  tokens: string[],
+): Record<string, unknown>[] {
+  const rows = db.prepare(sql).all(...params) as Record<string, unknown>[]
+  if (!tokens.length) return rows
+  return rows
+    .map((row, index) => ({ row, index, hits: curatedHits(row, tokens) }))
+    .sort((a, b) => b.hits - a.hits || a.index - b.index)
+    .map(entry => entry.row)
+}
+
+/**
+ * Компактная сводка памяти для системного промпта (~750 токенов):
+ * только заголовки записей, жёсткий общий бюджет и лимит на строку.
+ * Полные тексты и связи графа достаются recall_memory по запросу.
+ */
+export function buildCuratedSummary(projectId?: string, options?: CuratedSummaryOptions): string {
   if (!getMemorySettings().enabled) return ''
   const db = getDB()
-  const lines: string[] = []
+  const tokens = options?.query ? extractTechnicalTokens(options.query) : []
+  const budget = options?.maxChars ?? CURATED_MEMORY_MAX_CHARS
   const globalEnabled = getGlobalMemoryEnabled()
+  const factLabels: Record<string, string> = {
+    personal: 'личное', work: 'работа', preferences: 'предпочтения', projects: 'проекты', facts: 'факты',
+  }
 
-  // ── Global user_facts ──
-  const globalFacts = globalEnabled ? db.prepare(
+  const userFacts = globalEnabled ? curatedRows(db,
     `SELECT * FROM memory_items
      WHERE scope = 'global' AND kind = 'user_fact'
-     ORDER BY importance DESC, confidence DESC, updated_at DESC LIMIT 8`
-  ).all() as Record<string, unknown>[] : []
+     ORDER BY importance DESC, confidence DESC, updated_at DESC LIMIT 24`, [], tokens) : []
+  const withCategory = userFacts.map(row => ({
+    ...row,
+    title: `${factLabels[String(row.category ?? 'facts')] ?? String(row.category ?? '')}: ${row.title ?? row.content ?? ''}`,
+  }))
 
-  if (globalFacts.length > 0) {
-    lines.push('[Память о пользователе]')
-    const labels: Record<string, string> = {
-      personal: 'Личное',
-      work: 'Работа',
-      preferences: 'Предпочтения',
-      projects: 'Проекты',
-      facts: 'Факты',
-    }
-    const grouped: Record<string, string[]> = {}
-    for (const f of globalFacts) {
-      const cat = (f.category as string) || 'facts'
-      if (!grouped[cat]) grouped[cat] = []
-      const title = (f.title as string) || (f.content as string)
-      grouped[cat].push(title)
-    }
-    for (const [cat, items] of Object.entries(grouped)) {
-      const label = labels[cat] || cat
-      lines.push(`${label}: ${items.join('; ')}`)
-    }
-  }
-
-  // ── Global conventions (gotchas/traps — применяются во ВСЕХ проектах) ──
-  const globalConventions = globalEnabled ? db.prepare(
-    `SELECT title, content FROM memory_items
-     WHERE scope = 'global' AND kind = 'convention'
-     ORDER BY importance DESC, updated_at DESC LIMIT 3`
-  ).all() as Array<{ title: string; content: string }> : []
-
-  if (globalConventions.length > 0) {
-    if (lines.length > 0) lines.push('')
-    lines.push('[Глобальные конвенции]')
-    for (const c of globalConventions) {
-      lines.push(`- ${(c.title || c.content).slice(0, 120)}`)
-    }
-  }
-
-  // ── Global lessons (agent_outcome — уроки, применимые везде) ──
-  const globalLessons = globalEnabled ? db.prepare(
-    `SELECT title, content FROM memory_items
-     WHERE scope = 'global' AND kind = 'agent_outcome'
-     ORDER BY importance DESC, updated_at DESC LIMIT 3`
-  ).all() as Array<{ title: string; content: string }> : []
-
-  if (globalLessons.length > 0) {
-    if (lines.length > 0) lines.push('')
-    lines.push('[Глобальные уроки]')
-    for (const l of globalLessons) {
-      lines.push(`- ${(l.title || l.content).slice(0, 120)}`)
-    }
-  }
-
-  // ── Global decisions (архитектурные решения, применимые везде) ──
-  const globalDecisions = globalEnabled ? db.prepare(
-    `SELECT title, content FROM memory_items
-     WHERE scope = 'global' AND kind = 'project_decision'
-     ORDER BY importance DESC, updated_at DESC LIMIT 3`
-  ).all() as Array<{ title: string; content: string }> : []
-
-  if (globalDecisions.length > 0) {
-    if (lines.length > 0) lines.push('')
-    lines.push('[Глобальные решения]')
-    for (const d of globalDecisions) {
-      lines.push(`- ${(d.title || d.content).slice(0, 120)}`)
-    }
-  }
-
-  // ── Project decisions ──
-  if (projectId) {
-    const decisions = db.prepare(
+  const groups: Array<{ header: string; rows: Record<string, unknown>[] }> = [
+    { header: '[Память о пользователе]', rows: withCategory.slice(0, 6) },
+    { header: '[Решения проекта]', rows: projectId ? curatedRows(db,
       `SELECT * FROM memory_items
        WHERE scope = 'project' AND project_id = ? AND kind = 'project_decision'
-       ORDER BY importance DESC, updated_at DESC LIMIT 8`
-    ).all(projectId) as Record<string, unknown>[]
-
-    if (decisions.length > 0) {
-      if (lines.length > 0) lines.push('')
-      lines.push('[Решения проекта]')
-      for (const d of decisions) {
-        const title = (d.title as string) || (d.content as string)
-        lines.push(`- ${title}`)
-      }
-    }
-  }
-
-  // ── Project conventions ──
-  if (projectId) {
-    const conventions = db.prepare(
+       ORDER BY importance DESC, updated_at DESC LIMIT 16`, [projectId], tokens).slice(0, 5) : [] },
+    { header: '[Глобальные конвенции]', rows: globalEnabled ? curatedRows(db,
+      `SELECT title, content FROM memory_items
+       WHERE scope = 'global' AND kind = 'convention'
+       ORDER BY importance DESC, updated_at DESC LIMIT 16`, [], tokens).slice(0, 3) : [] },
+    { header: '[Конвенции проекта]', rows: projectId ? curatedRows(db,
       `SELECT title, content FROM memory_items
        WHERE scope = 'project' AND project_id = ? AND kind = 'convention'
-       ORDER BY importance DESC, updated_at DESC LIMIT 5`
-    ).all(projectId) as Array<{ title: string; content: string }>
-
-    if (conventions.length > 0) {
-      if (lines.length > 0) lines.push('')
-      lines.push('[Конвенции проекта]')
-      for (const c of conventions) {
-        lines.push(`- ${(c.title || c.content).slice(0, 120)}`)
-      }
-    }
-  }
-
-  // ── Recent conversations (task outcomes) ──
-  if (projectId) {
-    const conversations = db.prepare(
+       ORDER BY importance DESC, updated_at DESC LIMIT 16`, [projectId], tokens).slice(0, 4) : [] },
+    { header: '[Глобальные уроки]', rows: globalEnabled ? curatedRows(db,
       `SELECT title, content FROM memory_items
-       WHERE scope = 'project' AND project_id = ? AND kind = 'conversation'
-       ORDER BY updated_at DESC LIMIT 3`
-    ).all(projectId) as Array<{ title: string; content: string }>
-
-    if (conversations.length > 0) {
-      if (lines.length > 0) lines.push('')
-      lines.push('[Итоги диалогов]')
-      for (const c of conversations) {
-        lines.push(`- ${(c.title || c.content).slice(0, 120)}`)
-      }
-    }
-  }
-
-  // ── Agent outcomes (lessons) ──
-  if (projectId) {
-    const outcomes = db.prepare(
+       WHERE scope = 'global' AND kind = 'agent_outcome'
+       ORDER BY importance DESC, updated_at DESC LIMIT 16`, [], tokens).slice(0, 3) : [] },
+    { header: '[Уроки проекта]', rows: projectId ? curatedRows(db,
       `SELECT title, content FROM memory_items
        WHERE scope = 'project' AND project_id = ? AND kind = 'agent_outcome'
-       ORDER BY importance DESC, updated_at DESC LIMIT 3`
-    ).all(projectId) as Array<{ title: string; content: string }>
+       ORDER BY importance DESC, updated_at DESC LIMIT 16`, [projectId], tokens).slice(0, 2) : [] },
+    { header: '[Итоги диалогов]', rows: projectId ? curatedRows(db,
+      `SELECT title, content FROM memory_items
+       WHERE scope = 'project' AND project_id = ? AND kind = 'conversation'
+       ORDER BY updated_at DESC LIMIT 8`, [projectId], tokens).slice(0, 2) : [] },
+    { header: '[Глобальные решения]', rows: globalEnabled ? curatedRows(db,
+      `SELECT title, content FROM memory_items
+       WHERE scope = 'global' AND kind = 'project_decision'
+       ORDER BY importance DESC, updated_at DESC LIMIT 16`, [], tokens).slice(0, 2) : [] },
+  ]
 
-    if (outcomes.length > 0) {
-      if (lines.length > 0) lines.push('')
-      lines.push('[Уроки]')
-      for (const o of outcomes) {
-        lines.push(`- ${(o.title || o.content).slice(0, 120)}`)
-      }
-    }
-  }
-
-  return lines.join('\n')
+  return composeCuratedSummary(groups, budget)
 }

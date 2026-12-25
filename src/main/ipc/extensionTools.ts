@@ -1,4 +1,5 @@
 import * as path from 'path'
+import { app } from 'electron'
 import { getAllProjects, getChatWorkdirContext } from '../../core/db'
 import { log } from '../../core/logger'
 import { getMcpManager } from '../../core/mcp/McpManager'
@@ -6,6 +7,7 @@ import { getPluginManager } from '../../core/plugins/pluginManager'
 import { getSkillInstructions } from '../../core/skills/skillInstructions'
 import { getSkillManager } from '../../core/skills/skillManager'
 import { formatSkillSearch } from '../../core/skills/skillSearch'
+import { buildInstallPathsReference } from '../../core/prompts/sections/mcpSection'
 
 type ExtensionListOptions = { scope?: string; query?: string; offset?: number }
 type WorkerMessage = Record<string, unknown>
@@ -39,6 +41,13 @@ function resolveExtensionContext(chatId: string) {
  * (тул list_extensions). Включает MCP-серверы (статус, тулы) и skills.
  */
 function buildExtensionsReport(chatId: string, options?: ExtensionListOptions): string {
+    if (options?.scope === 'installation') {
+      let skillsDir = ''
+      let pluginsDir = ''
+      try { skillsDir = path.join(app.getPath('userData'), 'skills') } catch { /* app may be unavailable */ }
+      try { pluginsDir = path.join(app.getPath('userData'), 'plugins') } catch { /* app may be unavailable */ }
+      return buildInstallPathsReference(getChatWorkdirContext(chatId)?.workdir, skillsDir, pluginsDir)
+    }
     if (options?.scope === 'skills') {
       const skills = getSkillManager().getAllWithState(resolveExtensionContext(chatId))
       return formatSkillSearch(skills, options.query, options.offset)

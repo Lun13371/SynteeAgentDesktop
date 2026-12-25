@@ -1,22 +1,26 @@
 // ── Search/web tool schemas ─────────────────────────────────────────────
+//
+// §tool-descriptions: описание отвечает на «когда и чем», а не пересказывает
+// параметры (они уже в схеме) и не перечисляет внутренние детали. Формат
+// вывода объясняется там, где он реально нужен модели.
 
 export const SEARCH_TOOL_SCHEMAS = [
   {
     type: 'function' as const,
     function: {
       name: 'search_code',
-      description: 'Search code: regex or text in files via ripgrep. Smart-case by default (a lowercase pattern matches CamelCase; pass ignore_case=true to force insensitive, or use uppercase in the pattern for case-sensitive). path is OPTIONAL — defaults to the project root; pass a subfolder/file to narrow. Invalid regex is auto-retried as literal text (with a note). Respects .gitignore, searches hidden dot-directories (.vscode/.planning/...), excludes .git and secrets (.env/.pem/.key). Output legend: ">" marks a match line, "-" a context line, "..." a gap between separate matches; "(N matches, showing K)" means K of N matches in that file are displayed. If the header says "showing X of Y" — narrow file_glob/path or raise max_results; do NOT loop over pattern variants. For file NAMES use find_files.',
+      description: 'Search file contents with ripgrep: regex or literal text. Respects .gitignore, skips .git and secrets. Smart-case by default; an invalid regex is retried literally. Matches are marked with ">", context with "-"; a truncated header means narrow file_glob/path or raise max_results — do not loop over pattern variants. For file NAMES use find_files.',
       parameters: {
         type: 'object',
         properties: {
-          pattern: { type: 'string', description: 'Regex or string. Example: "useState", "import.*axios", "class\\s+User". Special chars ( ) [ ] . $ are regex metachars — if you mean them literally, pass literal=true (or just pass them; an invalid regex is auto-searched literally).' },
-          path: { type: 'string', description: 'Directory or file to search (absolute or relative to workdir). OPTIONAL — omit to search the whole project.' },
+          pattern: { type: 'string', description: 'Regex or string to find, e.g. "useState", "import.*axios", "class\\s+User".' },
+          path: { type: 'string', description: 'Directory or file to search; omit for the whole project.' },
           file_glob: { type: 'string', description: 'File filter: "*.ts", "*.py", "*.{ts,tsx}"' },
-          ignore_case: { type: 'boolean', description: 'Force case-insensitive. Default is smart-case (lowercase pattern = insensitive).' },
-          literal: { type: 'boolean', description: 'Search pattern literally (no regex). Default false; auto-enabled if pattern is invalid regex.' },
-          files_only: { type: 'boolean', description: 'Return only a list of matching files with per-file counts (no line content). Cheap broad overview before narrowing.' },
-          max_results: { type: 'number', description: 'Max matches displayed (default 100). Per-file cap is ~10.' },
-          max_chars: { type: 'number', description: 'Max chars in output (default 20000). Increase if truncated.' },
+          ignore_case: { type: 'boolean', description: 'Force case-insensitive (default smart-case).' },
+          literal: { type: 'boolean', description: 'Treat pattern literally, no regex.' },
+          files_only: { type: 'boolean', description: 'Return only matching file names with counts — cheap broad overview before narrowing.' },
+          max_results: { type: 'number', description: 'Max matches displayed (default 100, ~10 per file).' },
+          max_chars: { type: 'number', description: 'Max output characters (default 20000).' },
           context: { type: 'number', description: 'Context lines around a match (default 3).' },
         },
         required: ['pattern'],
@@ -27,10 +31,10 @@ export const SEARCH_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'search_web',
-      description: 'Поиск в интернете через Tavily API. Используй для актуальной информации — новости, документация, ответы на вопросы.',
+      description: 'Web search for current information: news, docs, answers. Follow up with fetch_page to read a result.',
       parameters: {
         type: 'object',
-        properties: { query: { type: 'string', description: 'Поисковый запрос' } },
+        properties: { query: { type: 'string', description: 'Search query' } },
         required: ['query'],
       },
     },
@@ -39,14 +43,13 @@ export const SEARCH_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'fetch_page',
-      description:
-        'Скачать веб-страницу и получить её содержимое в чистом виде (markdown/текст, без HTML-мусора). Рендерит JavaScript (работает с SPA-сайтами, React/Angular/Vue). Используй ПОСЛЕ search_web для чтения найденных страниц, или сразу для любого URL. НЕ используй для API-эндпоинтов (JSON) — только для веб-страниц.',
+      description: 'Fetch a web page as clean markdown/text; renders JavaScript, so SPA sites work. Not for JSON API endpoints.',
       parameters: {
         type: 'object',
         properties: {
-          url: { type: 'string', description: 'Полный URL страницы (https://...)' },
-          section: { type: 'string', description: 'Извлечь только секцию с этим заголовком (h1-h3). Например "Installation".' },
-          max_chars: { type: 'number', description: 'Макс. символов в выводе (по умолчанию 50000). Увеличь до 80000-100000 для длинных страниц (ченджлоги, документация, длинные статьи).' },
+          url: { type: 'string', description: 'Full page URL (https://...)' },
+          section: { type: 'string', description: 'Extract only the section under this heading (h1-h3), e.g. "Installation".' },
+          max_chars: { type: 'number', description: 'Max characters returned (default 50000; 80000-100000 for long changelogs and docs).' },
         },
         required: ['url'],
       },
@@ -56,18 +59,17 @@ export const SEARCH_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'search_images',
-      description:
-        'Поиск картинок в интернете по запросу. Возвращает URL изображений, тумбнейлы, размеры и страницы-источники. Используй когда нужны изображения: иллюстрации, скриншоты, фото, референсы. Запрос лучше на английском. Чтобы вставить картинку в свой ответ, используй markdown: ![title](image_url).',
+      description: 'Find images on the web: URLs, thumbnails, sizes and source pages. Prefer English queries. Embed a result with ![title](url).',
       parameters: {
         type: 'object',
         properties: {
-          query: { type: 'string', description: 'Поисковый запрос (лучше на английском)' },
-          size: { type: 'string', enum: ['small', 'medium', 'large', 'wallpaper'], description: 'Минимальный размер изображений' },
-          type: { type: 'string', enum: ['photo', 'illustration', 'clipart', 'transparent'], description: 'Тип изображений' },
-          color: { type: 'string', description: 'Фильтр по цвету: red, blue, green, black, white, orange, yellow, purple, teal, pink' },
-          max_results: { type: 'number', description: 'Кол-во результатов (по умолчанию 10, макс 50)' },
-          download: { type: 'boolean', description: 'Скачать первую картинку локально в AppData/downloads' },
-          download_index: { type: 'number', description: 'Индекс картинки для скачивания (0-based, по умолчанию 0 = первая)' },
+          query: { type: 'string', description: 'Search query (English works better)' },
+          size: { type: 'string', enum: ['small', 'medium', 'large', 'wallpaper'], description: 'Minimum image size' },
+          type: { type: 'string', enum: ['photo', 'illustration', 'clipart', 'transparent'], description: 'Image type' },
+          color: { type: 'string', description: 'Color filter: red, blue, green, black, white, orange, yellow, purple, teal, pink' },
+          max_results: { type: 'number', description: 'Number of results (default 10, max 50)' },
+          download: { type: 'boolean', description: 'Download the first image to AppData/downloads' },
+          download_index: { type: 'number', description: 'Index of the image to download (0-based, default 0)' },
         },
         required: ['query'],
       },
@@ -77,19 +79,19 @@ export const SEARCH_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'project_map',
-      description: 'Query the indexed project graph. Use search for symbol names, semantic for concepts, subsystem for what a directory is responsible for, file for symbols and imports, callers/callees for direct edges, path for chains, and affected for impact. Explain shows details, overview summarizes (entry points + hubs), god finds hubs, communities groups subsystems. Use nodeId for exact targets. Edges: ~ heuristic, ? ambiguous. Verify missing or uncertain results against source.',
+      description: 'Query the indexed code graph: search (symbols), semantic (concepts), subsystem (directory purpose), file (symbols + imports), callers/callees, path, affected (change impact), explain, overview, god, communities. Edges marked ~ are heuristic, ? ambiguous — verify missing or uncertain results in source.',
       parameters: {
         type: 'object',
         properties: {
           action: { type: 'string', enum: ['overview', 'search', 'semantic', 'callers', 'callees', 'file', 'subsystem', 'god', 'communities', 'path', 'explain', 'affected'], description: 'What to query.' },
-          query: { type: 'string', description: 'For search: symbol name. For semantic: natural-language description of what to find. For subsystem: directory or path prefix (e.g. "src/core/agent"). For callers/callees/explain/affected: symbol name or nodeId. For path: the FROM node.' },
+          query: { type: 'string', description: 'search: symbol name. semantic: plain description. subsystem: directory or path prefix. callers/callees/explain/affected: symbol name or nodeId. path: the FROM node.' },
           to: { type: 'string', description: 'For action=path: the TO node (name, nodeId or file path).' },
-          nodeId: { type: 'string', description: 'Exact node id (from a previous project_map result), alternative to query.' },
-          path: { type: 'string', description: 'Relative file path (for action=file, or action=affected to impact-check a whole file).' },
+          nodeId: { type: 'string', description: 'Exact node id from an earlier result, instead of query.' },
+          path: { type: 'string', description: 'Relative file path (action=file, or action=affected for a whole file).' },
           limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Rows per list (default 12).' },
-          depth: { type: 'number', description: 'For path/affected: max hops (path default 6, affected default 3).' },
-          relations: { type: 'array', items: { type: 'string', enum: ['calls', 'references', 'imports'] }, description: 'Restrict edge types for path/affected (default: all three).' },
-          budget: { type: 'integer', minimum: 80, maximum: 4000, description: 'Approximate response tokens (default 900). Narrow the query or raise the budget if trimmed.' },
+          depth: { type: 'number', description: 'For path/affected: max hops (default 6 / 3).' },
+          relations: { type: 'array', items: { type: 'string', enum: ['calls', 'references', 'imports'] }, description: 'Edge types for path/affected (default all).' },
+          budget: { type: 'integer', minimum: 80, maximum: 4000, description: 'Approximate response tokens (default 900); narrow the query or raise the budget if trimmed.' },
         },
         required: ['action'],
       },

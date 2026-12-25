@@ -3,15 +3,12 @@
 // Один TypeScript-скрипт вместо серии отдельных вызовов: скрипт сам дёргает
 // тулы через bridge и возвращает уже сжатый результат. Экономит раунды с
 // моделью и токены контекста на механической многошаговой работе.
-//
-// Схема — обычный тул в реестре (TOOL_SCHEMAS), включается/выключается как все
-// остальные через OPTIONAL_TOOL_GROUPS + disabledTools.
 
 export const EXECUTE_CODE_SCHEMA = {
   type: 'function' as const,
   function: {
     name: 'execute_code',
-    description: 'Batch multiple exposed tools in one isolated TypeScript script. Use await tools.call(name, args) and return a compact result. Each call returns {success, output, error?} and follows normal approvals. Use a direct tool call for a single operation.',
+    description: 'Run one TypeScript script that calls exposed tools itself and returns only what you need — use it for multi-step inspection, aggregation or cross-file search instead of many round trips. Nested calls follow the same approvals; a denial is returned, not thrown. Use a direct tool call for a single operation or a reviewable edit.',
     parameters: {
       type: 'object',
       properties: {
