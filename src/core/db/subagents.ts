@@ -31,6 +31,14 @@ export interface SubagentRow {
   workdir: string | null
   isolationMode: string | null
   role: string | null
+  /**
+   * Итерации «рассуждение → тулы» — тот же формат, что Message.iterations у
+   * основного чата (см. src/core/agent/subagentRunState.ts). NULL у записей
+   * до миграции: панель тогда показывает плоский steps (legacy-режим ToolChain).
+   */
+  iterations: unknown[]
+  thinking: string | null
+  thinkingMs: number | null
 }
 
 type SavedRow = {
@@ -50,6 +58,19 @@ type SavedRow = {
   workdir: string | null
   isolation_mode: string | null
   role: string | null
+  iterations_json: string | null
+  thinking: string | null
+  thinking_ms: number | null
+}
+
+function safeParseArray(raw: string | null): unknown[] {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
 }
 
 function parseRow(r: SavedRow): SubagentRow {
@@ -61,7 +82,7 @@ function parseRow(r: SavedRow): SubagentRow {
     status: r.status,
     model: r.model,
     mode: r.mode,
-    steps: r.steps_json ? JSON.parse(r.steps_json) : [],
+    steps: safeParseArray(r.steps_json),
     result: r.result ?? '',
     summary: r.summary ?? '',
     createdAt: r.created_at,
@@ -70,19 +91,23 @@ function parseRow(r: SavedRow): SubagentRow {
     workdir: r.workdir,
     isolationMode: r.isolation_mode,
     role: r.role,
+    iterations: safeParseArray(r.iterations_json),
+    thinking: r.thinking,
+    thinkingMs: r.thinking_ms,
   }
 }
 
 const COLS = `id, parent_id, chat_id, task, status, model, mode,
   steps as steps_json, result, summary, created_at, finished_at, error,
-  workdir, isolation_mode, role`
+  workdir, isolation_mode, role, iterations as iterations_json, thinking, thinking_ms`
 
 export function saveSubagent(rec: SubagentRow): void {
   getDB().prepare(`
     INSERT OR REPLACE INTO subagents
       (id, parent_id, chat_id, task, status, model, mode, steps, result,
-       summary, created_at, finished_at, error, workdir, isolation_mode, role)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       summary, created_at, finished_at, error, workdir, isolation_mode, role,
+       iterations, thinking, thinking_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     rec.id,
     rec.parentId,
@@ -100,6 +125,9 @@ export function saveSubagent(rec: SubagentRow): void {
     rec.workdir,
     rec.isolationMode,
     rec.role,
+    rec.iterations?.length ? JSON.stringify(rec.iterations) : null,
+    rec.thinking || null,
+    rec.thinkingMs ?? null,
   )
 }
 

@@ -446,6 +446,10 @@ export function runInitialSchema(db: Database.Database): void {
     -- (AgentCardLive читает agent:get) и сохранить полный ToolChain в AgentPanel.
     -- FK ON DELETE CASCADE — при удалении чата подчищаются и его саб-агенты.
     -- steps — JSON AgentStep[] (полные, с content/diff/toolArgs).
+    -- iterations — JSON SubagentIteration[] (итерации «рассуждение → тулы»):
+    -- правая панель рисует их тем же ToolChain/ThinkingBlock, что и сообщение
+    -- основного чата. thinking/thinking_ms — reasoning прогона (ранее не
+    -- персистился вовсе, после рестарта блок «Размышление» исчезал).
     CREATE TABLE IF NOT EXISTS subagents (
       id             TEXT PRIMARY KEY,
       parent_id      TEXT,
@@ -461,7 +465,10 @@ export function runInitialSchema(db: Database.Database): void {
       finished_at    INTEGER,
       error          TEXT,
       workdir        TEXT,
-      isolation_mode TEXT
+      isolation_mode TEXT,
+      iterations     TEXT,
+      thinking       TEXT,
+      thinking_ms    INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_subagents_chat ON subagents(chat_id);
     CREATE INDEX IF NOT EXISTS idx_subagents_parent ON subagents(parent_id);

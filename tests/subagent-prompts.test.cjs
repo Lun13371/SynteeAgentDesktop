@@ -15,6 +15,20 @@ function loadSource(file, deps) {
   return exports
 }
 
+// Run-state «хода работы» суб-агента — реальный модуль (AgentManager создаёт
+// его как значение: new SubagentRunState()).
+let _runStateExports
+function loadRunState() {
+  if (!_runStateExports) {
+    _runStateExports = {}
+    new Function('require', 'exports', ts.transpileModule(
+      readFileSync(path.join(__dirname, '../src/core/agent/subagentRunState.ts'), 'utf8'),
+      { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
+    ).outputText)(() => ({}), _runStateExports)
+  }
+  return _runStateExports
+}
+
 async function setup(t, windowGetter, extraDeps = {}) {
   const ipcMain = new EventEmitter()
   const confirmCallbacks = new Map()
@@ -29,6 +43,7 @@ async function setup(t, windowGetter, extraDeps = {}) {
     electron: { app: { getPath: () => 'user-data' }, ipcMain },
     worker_threads: { Worker },
     path,
+    '../../core/agent/subagentRunState': loadRunState(),
     '../../core/agent/browserWorkerBroker': { attachBrowserWorkerBroker: () => {} },
     '../../core/tools': { getToolSchemas: () => ['read_file', 'ask_user', 'update_working_memory', 'update_todo'].map(name => ({ function: { name } })) },
     '../../core/context/fileReadCache': { getFileCacheSnapshot: () => ({}) },

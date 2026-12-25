@@ -363,58 +363,21 @@
 }
 .agent-stream-card__meta-dot { opacity: 0.4; }
 
-/* ToolChain */
-.agent-stream-card__steps {
+/* Ход работы — ОДИН блок (AgentRunView): лента ToolChain + рассуждение +
+   финальный ответ. Своих карточек у панели нет — рисуем теми же
+   компонентами, что сообщение основного чата. */
+.agent-stream-card__run {
   min-width: 0;
-  border-radius: 8px;
-  background: var(--bg-tertiary);
-  padding: 6px 8px;
-  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
 }
 /* Живое окно хода работы внутри карточки саб-агента — тоже в 1.4 раза
    выше общего варианта (336px), но компактнее основного чата. */
-.agent-stream-card__steps .tc2--running .tc2-iters-wrap--open .tc2-iters {
+.agent-stream-card__run .tc2--running .tc2-iters-wrap--open .tc2-iters {
   max-height: 336px;
 }
-
-/* Итог — markdown */
-.agent-stream-card__result {
-  border-radius: 10px;
-  background: var(--bg-tertiary);
-  border: 1px solid var(--border);
-  padding: 10px 14px;
-  min-width: 0;
-}
-.agent-stream-card__result-label {
-  font-size: 10px;
-  font-weight: 600;
-  color: var(--text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  margin-bottom: 8px;
-}
-.agent-stream-card__result-text {
-  font-size: 12.5px;
-  color: var(--text-secondary);
-  line-height: 1.6;
-  min-width: 0;
-}
-.agent-stream-card__result-text p { margin: 0 0 8px; }
-.agent-stream-card__result-text p:last-child { margin-bottom: 0; }
-.agent-stream-card__result-text ul,
-.agent-stream-card__result-text ol { margin: 0 0 8px; padding-left: 20px; }
-.agent-stream-card__result-text li { margin-bottom: 4px; }
-.agent-stream-card__result-text h1,
-.agent-stream-card__result-text h2,
-.agent-stream-card__result-text h3 {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-primary);
-  margin: 12px 0 6px;
-}
-.agent-stream-card__result-text h1:first-child,
-.agent-stream-card__result-text h2:first-child,
-.agent-stream-card__result-text h3:first-child { margin-top: 0; }
 
 /* Ошибка */
 .agent-stream-card__error {
@@ -489,73 +452,6 @@
   max-width: 160px;
 }
 
-/* ── Thinking / Мышление ── */
-.agent-stream-card__thinking {
-  border-radius: 10px;
-  background: var(--bg-tertiary);
-  border: 1px solid var(--border);
-  overflow: hidden;
-}
-.agent-stream-card__thinking-toggle {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  background: none;
-  border: none;
-  cursor: pointer;
-  padding: 8px 12px;
-  color: var(--text-secondary);
-  font-size: 11px;
-  font-weight: 500;
-  transition: background 0.12s;
-}
-.agent-stream-card__thinking-toggle:hover {
-  background: color-mix(in srgb, var(--accent) 4%, transparent);
-}
-.agent-stream-card__thinking-chevron {
-  transition: transform 0.2s;
-  color: var(--text-muted);
-  opacity: 0.6;
-}
-.agent-stream-card__thinking-chevron--closed {
-  transform: rotate(-90deg);
-}
-.agent-stream-card__thinking-live {
-  font-size: 10px;
-  color: var(--accent);
-  font-style: italic;
-  animation: agent-thinking-pulse 1.5s ease-in-out infinite;
-}
-@keyframes agent-thinking-pulse {
-  0%, 100% { opacity: 0.5; }
-  50% { opacity: 1; }
-}
-.agent-stream-card__thinking-time {
-  font-size: 10px;
-  color: var(--text-muted);
-  margin-left: auto;
-}
-.agent-stream-card__thinking-body {
-  overflow: hidden;
-}
-.agent-stream-card__thinking-text {
-  padding: 0 12px 10px;
-  font-size: 11.5px;
-  color: var(--text-muted);
-  line-height: 1.6;
-  white-space: pre-wrap;
-  word-break: break-word;
-  font-style: italic;
-  border-top: 1px solid var(--border);
-  padding-top: 8px;
-  max-height: 300px;
-  overflow-y: auto;
-}
-.agent-stream-card__thinking-text--live {
-  border-top: 1px solid color-mix(in srgb, var(--accent) 25%, var(--border));
-}
-
 /* ── Мета: thinking время ── */
 .agent-stream-card__meta-thinking {
   display: inline-flex;
@@ -582,16 +478,3 @@
   50% { opacity: 0.65; }
 }
 
-/* ── Streaming-индикатор в результате ── */
-.agent-stream-card__result-streaming {
-  display: inline-flex;
-  align-items: center;
-  margin-left: 8px;
-  font-size: 9.5px;
-  font-weight: 500;
-  color: var(--accent);
-  text-transform: none;
-  letter-spacing: 0;
-  font-style: italic;
-  animation: agent-thinking-pulse 1.5s ease-in-out infinite;
-}

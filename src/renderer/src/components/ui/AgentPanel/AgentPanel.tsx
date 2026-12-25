@@ -1,20 +1,18 @@
 import { useState, useEffect, useRef, useCallback, useMemo, memo, type ReactNode } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
-import remarkMath from 'remark-math'
-import rehypeKatex from 'rehype-katex'
 import AppIcon, { type IconName } from '../AppIcon/AppIcon'
 import AgentOrb from '../AgentOrb/AgentOrb'
-import ToolChain from '../ToolChain/ToolChain'
+import AgentRunView, { runHasUnfinishedWork, type RunIteration } from '../AgentRun/AgentRunView'
+import type { ToolStep } from '../ToolChain/ToolChain'
 import { getSubagentRole } from '../../../../../shared/subagent-roles'
 import { getToolMeta } from '../../../../../shared/toolMeta'
-import { normalizeMathDelimiters } from '@shared/mathNormalize'
+import type { ToolOutputMode } from '../../../../../shared/types'
 import { whileHoverSm, whileTapSm, springHover } from '../../../utils/motionPresets'
 import '../MessageBubble/MessageBubble.css'
 import './AgentPanel.css'
 
-interface AgentStep {
+/** Плоский legacy-шаг (записи до миграции iterations). */
+interface AgentStepFlat {
   id: string
   type: 'tool_call' | 'tool_result' | 'thought'
   toolName?: string
@@ -23,6 +21,10 @@ interface AgentStep {
   success?: boolean
   timestamp: number
   imageUrl?: string
+  diff?: string
+  callId?: string
+  serverName?: string
+  pending?: boolean
 }
 
 interface AgentRecord {
@@ -32,16 +34,35 @@ interface AgentRecord {
   task: string
   status: 'pending' | 'running' | 'done' | 'error' | 'cancelled'
   model: string
-  steps: AgentStep[]
+  steps: AgentStepFlat[]
+  /** Ход работы: те же итерации, что у сообщения основного чата. */
+  iterations?: RunIteration[]
   result: string
   summary: string
   createdAt: number
   finishedAt?: number
   error?: string
   role?: string
+  workdir?: string
+  /** Текущее (не закоммиченное) рассуждение + его время. */
   thinking?: string
   thinkingMs?: number
+  /** true — модель прямо сейчас стримит рассуждение. */
+  isThinkingLive?: boolean
+  /** Текущий стримящийся текст ответа. */
+  pendingText?: string
   statusText?: string
+}
+
+/** Лёгкий патч стрима (agent:stream) — не тащит steps/iterations. */
+interface AgentStreamPatch {
+  id: string
+  chatId: string
+  phase?: 'thinking' | 'answering' | 'waiting'
+  thinking?: string
+  thinkingMs?: number
+  isThinkingLive?: boolean
+  pendingText?: string
 }
 
 interface AgentPanelProps {
@@ -72,22 +93,6 @@ function groupKeyOf(status: AgentRecord['status']): GroupKey {
   return status === 'pending' || status === 'running' ? 'working' : 'completed'
 }
 
-const REMARK_PLUGINS = [remarkGfm, remarkMath] as const
-const REHYPE_PLUGINS = [[rehypeKatex, { errorColor: 'var(--danger, #e5484d)' }]] as const
-
-// Memoized ReactMarkdown — не перерендериваем если текст не изменился.
-// Текст нормализуем (\(...\) / \[...\] → $ / $$) — remark-math понимает
-// только долларовые разделители.
-const MemoizedResult = memo(function MemoizedResult({ text }: { text: string }) {
-  return (
-    <ReactMarkdown
-      remarkPlugins={REMARK_PLUGINS as never}
-      rehypePlugins={REHYPE_PLUGINS as never}
-    >
-      {normalizeMathDelimiters(text)}
-    </ReactMarkdown>
-  )
-}, (prev, next) => prev.text === next.text)
 
 function elapsed(a: AgentRecord) {
   const ms = (a.finishedAt ?? Date.now()) - a.createdAt
@@ -109,6 +114,7 @@ export default function AgentPanel({
   isVisible = true,
 }: AgentPanelProps) {
   const [agents, setAgents] = useState<AgentRecord[]>([])
+  const [toolOutputMode, setToolOutputMode] = useState<ToolOutputMode>('normal')
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [collapsedGroups, setCollapsedGroups] = useState<Set<GroupKey>>(new Set())
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -117,6 +123,14 @@ export default function AgentPanel({
   const registerCard = useCallback((id: string, el: HTMLDivElement | null) => {
     if (el) cardRefs.current.set(id, el)
     else cardRefs.current.delete(id)
+  }, [])
+
+  // Настройка «Вывод инструментов» — та же, что у ленты в основном чате
+  // (ChatPage читает её так же через agent.getSettings).
+  useEffect(() => {
+    window.syntee.agent.getSettings().then((s: { toolOutputMode?: ToolOutputMode }) => {
+      if (s?.toolOutputMode) setToolOutputMode(s.toolOutputMode)
+    }).catch(() => { /* остаёмся на 'normal' */ })
   }, [])
 
   // ── Подписка на обновления агентов ───────────────────────────────────
@@ -130,34 +144,49 @@ export default function AgentPanel({
 
     let disposed = false
     let gotUpdates = false
-    const pending = new Map<string, AgentRecord>()
-    let timer: ReturnType<typeof setTimeout> | null = null
 
-    const flush = () => {
-      timer = null
-      if (disposed || pending.size === 0) return
-      gotUpdates = true
-      const updates = new Map(pending)
-      pending.clear()
-      setAgents(prev => {
-        const next = [...prev]
-        for (const [id, u] of updates) {
-          const idx = next.findIndex(a => a.id === id)
-          if (idx === -1) next.push(u)
-          else next[idx] = u
-        }
-        return next
-      })
-    }
-
+    // Полный record приходит только на структурных событиях (шаг/тул/done/
+    // ошибка/отмена) — применяем сразу: своего троттлинга у панели больше нет
+    // (раньше 150мс здесь складывались с 150мс в main → двойная задержка).
     const off = window.syntee.on('agent:update', (updated: unknown) => {
       const u = updated as AgentRecord | undefined
       if (!u || typeof u.id !== 'string') return
       // Держим в состоянии только агентов активного чата — панель их и
       // показывает, остальные лишь занимали бы память и ре-рендеры.
       if (u.chatId !== currentChatId) return
-      pending.set(u.id, u)
-      if (!timer) timer = setTimeout(flush, 150)
+      gotUpdates = true
+      setAgents(prev => {
+        const idx = prev.findIndex(a => a.id === u.id)
+        if (idx === -1) return [...prev, u]
+        const next = prev.slice()
+        next[idx] = u
+        return next
+      })
+    })
+
+    // Стрим-патч (thinking/текст): лёгкий объект без steps/iterations —
+    // обновляем только эти поля, чтобы длинный прогон не пересылался целиком
+    // на каждый токен.
+    const offStream = window.syntee.on('agent:stream', (raw: unknown) => {
+      const patch = raw as AgentStreamPatch | undefined
+      if (!patch || typeof patch.id !== 'string') return
+      if (patch.chatId !== currentChatId) return
+      gotUpdates = true
+      setAgents(prev => {
+        const idx = prev.findIndex(a => a.id === patch.id)
+        if (idx === -1) return prev
+        const cur = prev[idx]
+        if (cur.status !== 'running' && cur.status !== 'pending') return prev
+        const next = prev.slice()
+        next[idx] = {
+          ...cur,
+          thinking: patch.thinking ?? cur.thinking,
+          thinkingMs: patch.thinkingMs ?? cur.thinkingMs,
+          isThinkingLive: patch.isThinkingLive === true,
+          pendingText: patch.pendingText ?? cur.pendingText,
+        }
+        return next
+      })
     })
 
     window.syntee.agent.list().then((list: unknown) => {
@@ -180,7 +209,7 @@ export default function AgentPanel({
     return () => {
       disposed = true
       off()
-      if (timer) clearTimeout(timer)
+      offStream()
     }
   }, [isVisible, currentChatId])
 
@@ -332,6 +361,7 @@ export default function AgentPanel({
             onToggle={() => toggleExpand(agent.id)}
             onCancel={handleCancel}
             parentTask={parentTask}
+            toolOutputMode={toolOutputMode}
           />
         </div>
         {kids.map(k => renderNode(childrenMap, k, undefined))}
@@ -377,21 +407,65 @@ export default function AgentPanel({
 }
 
 // ── Карточка агента в потоке ────────────────────────────────────────────
-const AgentStreamCard = memo(function AgentStreamCard({ agent, expanded, onToggle, onCancel, parentTask }: {
+const AgentStreamCard = memo(function AgentStreamCard({ agent, expanded, onToggle, onCancel, parentTask, toolOutputMode }: {
   agent: AgentRecord
   expanded: boolean
   onToggle: () => void
   onCancel: (id: string) => void
   parentTask?: string
+  toolOutputMode: ToolOutputMode
 }) {
   const isLive = agent.status === 'running' || agent.status === 'pending'
-  const steps = agent.steps ?? []
-  const toolSteps = steps.filter(s => s.type === 'tool_call' || s.type === 'tool_result')
-  const lastTool = steps.filter(s => s.type === 'tool_call').slice(-1)[0]
-  const currentTool = lastTool?.toolName
+  const iterations = agent.iterations
+  const hasIterations = !!iterations && iterations.length > 0
+  // Legacy-записи (до миграции iterations): плоский список шагов + thinking.
+  const legacySteps = useMemo<ToolStep[]>(
+    () => (hasIterations ? [] : (agent.steps ?? [])
+      .filter(s => s.type === 'tool_call' || s.type === 'tool_result')
+      .filter(s => s.type === 'tool_result' || !s.pending) as unknown as ToolStep[]),
+    [hasIterations, agent.steps],
+  )
+  const allSteps = useMemo<ToolStep[]>(
+    () => (hasIterations ? iterations!.flatMap(it => it.steps as unknown as ToolStep[]) : legacySteps),
+    [hasIterations, iterations, legacySteps],
+  )
+  const toolCallsCount = useMemo(
+    () => allSteps.filter(s => s.type === 'tool_call').length,
+    [allSteps],
+  )
+  // Текущее действие — последний вызов без результата (или последний вызов).
+  const currentTool = useMemo(() => {
+    for (let i = allSteps.length - 1; i >= 0; i--) {
+      const s = allSteps[i]
+      if (s.type === 'tool_call') return s.toolName
+      if (s.type === 'tool_result') return allSteps[i - 1]?.toolName ?? undefined
+    }
+    return undefined
+  }, [allSteps])
   const toolMeta = currentTool ? getToolMeta(currentTool) : null
   const roleMeta = agent.role ? getSubagentRole(agent.role) : null
-  const hasThinking = !!(agent.thinking && agent.thinking.trim())
+
+  // Рассуждение: у live — текущее (не закоммиченное) из записи; у legacy —
+  // единственный блок прогона.
+  const liveThinkingText = isLive && agent.thinking?.trim() ? agent.thinking : undefined
+  const legacyThinking = !hasIterations && !isLive && agent.thinking?.trim() ? agent.thinking : undefined
+  const liveThinking = liveThinkingText
+    ? { text: liveThinkingText, isLive: agent.isThinkingLive === true, ms: agent.thinkingMs }
+    : undefined
+  const thinkingMsTotal = useMemo(() => {
+    if (hasIterations) {
+      const sum = iterations!.reduce((n, it) => n + (it.thinkingMs ?? 0), 0)
+      return sum || undefined
+    }
+    return agent.thinkingMs
+  }, [hasIterations, iterations, agent.thinkingMs])
+  // Идёт ли ещё «ход работы» (шапка ленты со спиннером): незавершённые тулы,
+  // визуальный анализ или живое рассуждение. Когда пошёл финальный текст —
+  // лента сворачивается сама, освобождая место (как в чате).
+  const chainRunning = isLive && (
+    runHasUnfinishedWork(iterations)
+    || (agent.isThinkingLive === true && hasIterations)
+  )
 
   // Показывать live-статус ("Думаю...", "Rate limit...") в хедере когда агент работает
   const statusText = isLive ? agent.statusText : null
@@ -421,8 +495,8 @@ const AgentStreamCard = memo(function AgentStreamCard({ agent, expanded, onToggl
                   {currentTool}
                 </span>
               ) : null}
-              {toolSteps.length > 0 && (
-                <span className="agent-stream-card__steps-count">{pluralSteps(toolSteps.length)}</span>
+              {toolCallsCount > 0 && (
+                <span className="agent-stream-card__steps-count">{pluralSteps(toolCallsCount)}</span>
               )}
               <span className="agent-stream-card__elapsed">{elapsed(agent)}</span>
               {parentTask && (
@@ -482,63 +556,46 @@ const AgentStreamCard = memo(function AgentStreamCard({ agent, expanded, onToggl
               <div className="agent-stream-card__meta">
                 <span className="agent-stream-card__meta-model">{agent.model}</span>
                 <span className="agent-stream-card__meta-dot">·</span>
-                <span>{pluralSteps(toolSteps.length)}</span>
+                <span>{pluralSteps(toolCallsCount)}</span>
                 <span className="agent-stream-card__meta-dot">·</span>
                 <span>{elapsed(agent)}</span>
-                {hasThinking && agent.thinkingMs ? (
+                {thinkingMsTotal ? (
                   <>
                     <span className="agent-stream-card__meta-dot">·</span>
                     <span className="agent-stream-card__meta-thinking">
                       <AppIcon name="brain" size="xs" tone="muted" />
-                      {(agent.thinkingMs / 1000).toFixed(1)}с
+                      {(thinkingMsTotal / 1000).toFixed(1)}с
                     </span>
                   </>
                 ) : null}
               </div>
 
-              {/* Thinking / Мышление — рассуждения агента. Пока агент работает
-                  (и когда тулов нет) — отдельным блоком; после финиша
-                  рассуждение уезжает первой строкой в ленту ToolChain, чтобы
-                  вместе с ходом работы сворачивалось в одну строку. */}
-              {hasThinking && (isLive || toolSteps.length === 0) && (
-                <ThinkingBlock
-                  text={agent.thinking!}
-                  isLive={isLive}
-                  thinkingMs={agent.thinkingMs}
-                />
-              )}
-
-              {/* Live-индикатор "Думаю..." когда running и нет steps и нет thinking */}
-              {isLive && toolSteps.length === 0 && !hasThinking && (
-                <div className="agent-stream-card__waiting">
-                  <div className="agent-stream-card__shimmer-line" />
-                  <div className="agent-stream-card__shimmer-line agent-stream-card__shimmer-line--short" />
-                </div>
-              )}
-
-              {/* ToolChain — тул-вызовы с diff, аргументами, результатами */}
-              {toolSteps.length > 0 && (
-                <div className="agent-stream-card__steps">
-                  <ToolChain
-                    steps={toolSteps as never}
-                    mode="detailed"
-                    isRunning={agent.status === 'running'}
-                    thinkingText={isLive ? undefined : agent.thinking}
-                    thinkingMs={isLive ? undefined : agent.thinkingMs}
+              {/* Ход работы — те же элементы, что у сообщения основного чата:
+                  одна лента ToolChain (Think → заметка → тулы → Think …),
+                  ThinkingBlock, markdown-ответ. Своей вёрстки у панели нет. */}
+              {expanded && (hasIterations || legacySteps.length > 0 || liveThinking || legacyThinking) && (
+                <div className="agent-stream-card__run">
+                  <AgentRunView
+                    iterations={hasIterations ? (iterations as unknown as RunIteration[]) : undefined}
+                    legacySteps={legacySteps}
+                    liveThinking={liveThinking}
+                    legacyThinking={legacyThinking}
+                    legacyThinkingMs={legacyThinking ? agent.thinkingMs : undefined}
+                    pendingText={isLive ? agent.pendingText : undefined}
+                    result={agent.result}
+                    live={isLive}
+                    chainRunning={chainRunning}
+                    workdir={agent.workdir}
+                    toolOutputMode={toolOutputMode}
                   />
                 </div>
               )}
 
-              {/* Итог — markdown-рендеринг (стримится live) */}
-              {agent.result && (
-                <div className="agent-stream-card__result">
-                  <div className="agent-stream-card__result-label">
-                    Итог
-                    {isLive && <span className="agent-stream-card__result-streaming">пишет…</span>}
-                  </div>
-                  <div className="agent-stream-card__result-text selectable">
-                    <MemoizedResult text={agent.result} />
-                  </div>
+              {/* Live-индикатор старта: агент работает, но ещё ничего не пришло */}
+              {isLive && !hasIterations && legacySteps.length === 0 && !liveThinking && (
+                <div className="agent-stream-card__waiting">
+                  <div className="agent-stream-card__shimmer-line" />
+                  <div className="agent-stream-card__shimmer-line agent-stream-card__shimmer-line--short" />
                 </div>
               )}
 
@@ -575,70 +632,17 @@ const AgentStreamCard = memo(function AgentStreamCard({ agent, expanded, onToggl
     && prev.agent.createdAt === next.agent.createdAt
     && prev.agent.finishedAt === next.agent.finishedAt
     && (prev.agent.steps?.length ?? 0) === (next.agent.steps?.length ?? 0)
+    && prev.agent.iterations === next.agent.iterations
     && prev.agent.result === next.agent.result
     && prev.agent.thinking === next.agent.thinking
+    && prev.agent.isThinkingLive === next.agent.isThinkingLive
+    && prev.agent.pendingText === next.agent.pendingText
     && prev.agent.statusText === next.agent.statusText
     && prev.agent.summary === next.agent.summary
     && prev.agent.error === next.agent.error
     && prev.agent.thinkingMs === next.agent.thinkingMs
+    && prev.agent.workdir === next.agent.workdir
+    && prev.toolOutputMode === next.toolOutputMode
     && prev.expanded === next.expanded
     && prev.parentTask === next.parentTask
 })
-
-// ── Thinking-блок — рассуждения агента (раскрываемый) ────────────────────
-const ThinkingBlock = memo(function ThinkingBlock({ text, isLive, thinkingMs }: {
-  text: string
-  isLive: boolean
-  thinkingMs?: number
-}) {
-  const [showThinking, setShowThinking] = useState(true)
-
-  // При live — всегда раскрыто. При завершении — авто-сворачивание через 2с
-  const wasLiveRef = useRef(false)
-  useEffect(() => {
-    if (isLive) {
-      wasLiveRef.current = true
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setShowThinking(true)
-    } else if (wasLiveRef.current && !isLive) {
-      const t = setTimeout(() => setShowThinking(false), 2000)
-      return () => clearTimeout(t)
-    }
-    return undefined
-  }, [isLive])
-
-  return (
-    <div className="agent-stream-card__thinking">
-      <button
-        className="agent-stream-card__thinking-toggle"
-        onClick={(e) => { e.stopPropagation(); setShowThinking(s => !s) }}
-      >
-        <AppIcon
-          name="chevronDown"
-          size="xs"
-          tone="muted"
-          className={showThinking ? 'agent-stream-card__thinking-chevron' : 'agent-stream-card__thinking-chevron agent-stream-card__thinking-chevron--closed'}
-        />
-        <AppIcon name="brain" size="xs" tone="muted" />
-        <span>Мышление</span>
-        {isLive && <span className="agent-stream-card__thinking-live">думаю…</span>}
-        {!isLive && thinkingMs ? <span className="agent-stream-card__thinking-time">{(thinkingMs / 1000).toFixed(1)}с</span> : null}
-      </button>
-      <AnimatePresence initial={false}>
-        {showThinking && (
-          <motion.div
-            className="agent-stream-card__thinking-body"
-            initial={{ height: 0, opacity: 0 }}
-            animate={{ height: 'auto', opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
-            transition={{ duration: 0.2, ease: [0.4, 0, 0.2, 1] }}
-          >
-            <div className={`agent-stream-card__thinking-text selectable${isLive ? ' agent-stream-card__thinking-text--live' : ''}`}>
-              {text}
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
-  )
-}, (prev, next) => prev.text === next.text && prev.isLive === next.isLive && prev.thinkingMs === next.thinkingMs)

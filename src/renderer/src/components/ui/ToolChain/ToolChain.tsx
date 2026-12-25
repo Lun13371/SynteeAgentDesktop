@@ -1486,8 +1486,11 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   /** Рассуждение итерации (для одиночной цепочки без sections). */
   thinkingText?: string
   thinkingMs?: number
-  /** Текущее стримящееся рассуждение — последней строкой ленты (isLive). */
-  liveThinking?: { isLive: boolean; ms?: number; storeChatId?: string }
+  /** Текущее стримящееся рассуждение — последней строкой ленты (isLive).
+   *  text — готовый текст (не из Zustand-стора чата): так рассуждение
+   *  стримят карточки, у которых нет live-буфера основного чата
+   *  (например, правая панель суб-агентов). */
+  liveThinking?: { isLive: boolean; ms?: number; storeChatId?: string; text?: string }
   /** Дополнительный контент под конкретной итерацией (внутри ленты):
    *  карточка саб-агента и т.п. Раньше такие блоки
    *  рендерились снаружи, рядом с плашкой, и разрывали «ход работы».
@@ -2048,6 +2051,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                   thinkingMs={liveThinking.ms}
                   isLive={liveThinking.isLive}
                   storeChatId={liveThinking.storeChatId}
+                  liveText={liveThinking.text}
                 />
               </div>
             )}

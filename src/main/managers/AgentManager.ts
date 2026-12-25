@@ -5,6 +5,7 @@ import { join, resolve } from 'path'
 import type Store from 'electron-store'
 import type { ChatMode } from '../../shared/types'
 import { getToolSchemas } from '../../core/tools'
+import { SubagentRunState, type SubagentIteration } from '../../core/agent/subagentRunState'
 import { log } from '../../core/logger'
 import { projectMapQuery } from '../../core/tools/projectMap'
 import { getFileCacheSnapshot, mergeFileCache } from '../../core/context/fileReadCache'
@@ -97,7 +98,9 @@ export type IsolationMode = 'auto' | 'worktree' | 'none'
 
 export interface AgentStep {
   id: string
-  type: 'tool_call' | 'tool_result' | 'thought'
+  /** Тип шага воркера. В record.steps попадают только tool_call/tool_result
+   *  (плоское legacy-представление), остальные — в iterations. */
+  type: 'tool_call' | 'tool_result' | 'thought' | 'tool_call_pending' | 'tool_result_update' | 'steer' | 'hint' | 'janitor'
   toolName?: string
   toolArgs?: Record<string, unknown>
   content: string
@@ -105,6 +108,12 @@ export interface AgentStep {
   timestamp: number
   imageUrl?: string
   diff?: string
+  /** id tool_call из API — для матчинга call↔result (параллельные тулы). */
+  callId?: string
+  /** Имя MCP-сервера (mcp__server__tool). */
+  serverName?: string
+  /** true — карточка «модель начала вызывать тул» (аргументы ещё стримятся). */
+  pending?: boolean
 }
 
 export interface AgentRecord {
@@ -138,11 +147,25 @@ export interface AgentRecord {
   /** Роль суб-агента (researcher/deep-researcher/editor/implementer/reviewer).
    *  undefined = старая запись до миграции → fallback на implementer. */
   role?: string
-  /** Накопленный thinking/reasoning текст (extended thinking, reasoning_content).
-   *  Стримится live через thinking_token сообщения от worker'а. */
+  /**
+   * Ход работы суб-агента — те же итерации «рассуждение → тулы», что у
+   * сообщения основного чата (Message.iterations). Правая панель рисует их
+   * тем же ToolChain (sections) + ThinkingBlock, без своей реализации.
+   */
+  iterations?: SubagentIteration[]
+  /**
+   * Текущее (ещё не закоммиченное) рассуждение — стримится live через
+   * thinking_token. После коммита итерации уезжает в iterations[i].thinking,
+   * а поле обнуляется. Раньше сюда копился thinking ВСЕГО рана — из-за этого
+   * размышления разных раундов склеивались в один блок.
+   */
   thinking?: string
-  /** Время thinking в мс (от первого thinking_token до thinking_done). */
+  /** Время текущего/последнего рассуждения в мс (от thinking_token до done). */
   thinkingMs?: number
+  /** true — модель прямо сейчас стримит рассуждение (для live-блока панели). */
+  isThinkingLive?: boolean
+  /** Текущий (ещё не закоммиченный) текст ответа — стримится live. */
+  pendingText?: string
   /** Live-статус агента ("Думаю...", "Анализирую...", "Rate limit — жду 3с..."). */
   statusText?: string
   /** Возможность менять файлы; используется только для auto-изоляции. */
@@ -188,10 +211,28 @@ class AgentManager {
   // Hold global slots through worker startup, termination and worktree merge-back.
   private admitted = new Map<string, AgentRecord>()
   private terminating = new Map<string, Promise<void>>()
-  /** Throttle: последний broadcast thinking_token (мс). */
-  private _lastThinkingBroadcast = 0
-  /** Throttle: последний broadcast token (стриминг result). */
-  private _lastTokenBroadcast = 0
+  /** Троттлинг записи в БД по record.id. Шаги летят часто (каждый tool_call/
+   * tool_result), и без debounce мы бы писали JSON-сериализованные steps в БД
+   * на каждое событие. Финальные переходы (done/error/cancelled) пишут сразу
+   * через persistNow — таймер при этом сбрасывается.
+   */
+  private persistTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /**
+   * Run-state «хода работы» по record.id (итерации + pending thinking/text).
+   * Отдельно от record, чтобы не тащить служебные поля в IPC/БД.
+   */
+  private runStates = new Map<string, SubagentRunState>()
+  /**
+   * Троттлинг стрима — ПО АГЕНТУ, а не глобальный. Раньше
+   * _lastThinkingBroadcast/_lastTokenBroadcast были одни на весь менеджер:
+   * при нескольких параллельных суб-агентах окно 150мс доставалось одному,
+   * а остальные «замирали» в UI. Плюс на каждый токен уходил ВЕСЬ record
+   * (steps + iterations) — теперь high-frequency события идут отдельным
+   * каналом agent:stream с лёгким патчем.
+   */
+  private streamLastAt = new Map<string, number>()
+  private streamTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private static readonly STREAM_THROTTLE_MS = 80
   /**
    * Динамический getter окна для broadcast. Раньше был статический Set
    * `windows`, заполняемый один раз в registerWindow(). Но registerAgentIPC
@@ -211,13 +252,6 @@ class AgentManager {
    * чтобы не соревноваться за index/objects.
    */
   private mergeChain = new Map<string, Promise<unknown>>()
-  /**
-   * Троттлинг записи в БД по record.id. Шаги летят часто (каждый tool_call/
-   * tool_result), и без debounce мы бы писали JSON-сериализованные steps в БД
-   * на каждое событие. Финальные переходы (done/error/cancelled) пишут сразу
-   * через persistNow — таймер при этом сбрасывается.
-   */
-  private persistTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
   init(store: Store) {
     this.store = store
@@ -289,6 +323,9 @@ class AgentManager {
       workdir: record.workdir ?? null,
       isolationMode: record.isolationMode ?? null,
       role: record.role ?? null,
+      iterations: record.iterations ?? [],
+      thinking: record.thinking ?? null,
+      thinkingMs: record.thinkingMs ?? null,
     }
   }
 
@@ -310,7 +347,106 @@ class AgentManager {
       workdir: row.workdir ?? undefined,
       isolationMode: (row.isolationMode as 'worktree' | 'none') ?? 'none',
       role: row.role ?? undefined,
+      // Старые записи (до миграции) iterations не имеют — панель тогда
+      // падает на плоский steps/thinking (legacy-режим ToolChain).
+      iterations: Array.isArray(row.iterations) && row.iterations.length > 0
+        ? (row.iterations as SubagentIteration[])
+        : undefined,
+      thinking: row.thinking ?? undefined,
+      thinkingMs: row.thinkingMs ?? undefined,
     }
+  }
+
+  /**
+   * Run-state суб-агента. Создаётся лениво: часть путей (decisions по цели/
+   * списание) может обращаться к нему до первого события.
+   */
+  private stateOf(record: AgentRecord): SubagentRunState {
+    let state = this.runStates.get(record.id)
+    if (!state) {
+      state = new SubagentRunState()
+      this.runStates.set(record.id, state)
+    }
+    return state
+  }
+
+  /** Перенести живое состояние в record (для IPC/БД). Дёшево — по ссылкам. */
+  private syncRun(record: AgentRecord, state: SubagentRunState): void {
+    record.iterations = state.iterations
+    record.thinking = state.thinking || undefined
+    record.thinkingMs = state.thinkingMs
+    record.isThinkingLive = state.thinkingLive || undefined
+    record.pendingText = state.pendingText || undefined
+  }
+
+  /**
+   * Плоский steps[] — legacy-представление для inline-карточки суб-агента в
+   * чате (AgentCard) и счётчиков task-summary. Ход работы для панели живёт
+   * отдельно, в iterations (богатый формат: callId/pending/diff/visualAnalysis).
+   */
+  private pushLegacyStep(record: AgentRecord, step: AgentStep): void {
+    if (!Array.isArray(record.steps)) record.steps = []
+    record.steps.push({
+      id: `${Date.now()}-${Math.random()}`,
+      type: step.type === 'tool_result' ? 'tool_result' : 'tool_call',
+      toolName: step.toolName,
+      toolArgs: step.toolArgs,
+      content: step.content,
+      success: step.success,
+      timestamp: Date.now(),
+      imageUrl: step.imageUrl,
+      diff: step.diff,
+      callId: step.callId,
+      serverName: step.serverName,
+      pending: step.pending,
+    })
+  }
+
+  /** Освободить run-state завершённого агента (memory hygiene). */
+  private dropRun(record: AgentRecord): void {
+    this.runStates.delete(record.id)
+    const timer = this.streamTimers.get(record.id)
+    if (timer) {
+      clearTimeout(timer)
+      this.streamTimers.delete(record.id)
+    }
+    this.streamLastAt.delete(record.id)
+  }
+
+  /**
+   * Лёгкий стрим-патч (agent:stream): thinking/pendingText/result-хвост.
+   * Полный `agent:update` (со ВСЕМИ steps/iterations) шлём только на
+   * структурных событиях, чтобы не сериализовать историю на каждый токен.
+   * Троттлинг ПО АГЕНТУ + trailing-флеш, чтобы последний токен не терялся.
+   */
+  private broadcastStream(record: AgentRecord): void {
+    if (record.status !== 'running') return
+    const now = Date.now()
+    const last = this.streamLastAt.get(record.id) ?? 0
+    const wait = AgentManager.STREAM_THROTTLE_MS - (now - last)
+    if (wait > 0) {
+      if (!this.streamTimers.has(record.id)) {
+        this.streamTimers.set(record.id, setTimeout(() => {
+          this.streamTimers.delete(record.id)
+          if (record.status === 'running') this.emitStream(record)
+        }, wait))
+      }
+      return
+    }
+    this.emitStream(record)
+  }
+
+  private emitStream(record: AgentRecord): void {
+    this.streamLastAt.set(record.id, Date.now())
+    this.broadcast('agent:stream', {
+      id: record.id,
+      chatId: record.chatId,
+      phase: record.isThinkingLive ? 'thinking' : (record.pendingText ? 'answering' : 'waiting'),
+      thinking: record.thinking,
+      thinkingMs: record.thinkingMs,
+      isThinkingLive: record.isThinkingLive === true,
+      pendingText: record.pendingText,
+    })
   }
 
   /**
@@ -601,6 +737,7 @@ class AgentManager {
       isolationMode: 'none',
       role: roleDef.id,
       writesFiles: !roleDef.allowedTools.length || roleDef.allowedTools.some(tool => WRITE_TOOLS.has(tool)),
+      iterations: [],
     }
 
     this.agents.set(record.id, record)
@@ -937,49 +1074,80 @@ class AgentManager {
           }
           case 'step': {
             const step = msg.step as AgentStep & { imageUrl?: string }
-            if (step.type === 'tool_call' || step.type === 'tool_result') {
-              const ts: AgentStep = {
-                id: `${Date.now()}-${Math.random()}`,
-                type: step.type,
-                toolName: step.toolName,
-                toolArgs: step.toolArgs,
-                content: step.content,
-                success: step.success,
-                timestamp: Date.now(),
-                imageUrl: step.imageUrl,
+            const state = this.stateOf(record)
+            switch (step.type) {
+              case 'tool_call_pending': {
+                // Ранняя карточка тула: аргументы ещё стримятся. Живёт только
+                // в памяти (не персистим) — настоящий tool_call заменит её
+                // in-place по pendingCallId.
+                state.onToolCallPending(step)
+                this.syncRun(record, state)
+                this.broadcast('agent:update', record)
+                break
               }
-              record.steps.push(ts)
-              this.persist(record)
-              this.broadcast('agent:update', record)
-            } else if (step.type === 'thought') {
-              // Сохраняем reasoning агента как thought-шаг — для отображения
-              // "процесса мышления" в панели агентов (как в чате).
-              const ts: AgentStep = {
-                id: `${Date.now()}-${Math.random()}`,
-                type: 'thought',
-                content: step.content,
-                timestamp: Date.now(),
+              case 'tool_call': {
+                state.onToolCall(step)
+                this.pushLegacyStep(record, step)
+                this.syncRun(record, state)
+                this.persist(record)
+                this.broadcast('agent:update', record)
+                break
               }
-              record.steps.push(ts)
-              this.persist(record)
-              this.broadcast('agent:update', record)
+              case 'tool_result': {
+                state.onToolResult(step)
+                this.pushLegacyStep(record, step)
+                this.syncRun(record, state)
+                this.persist(record)
+                this.broadcast('agent:update', record)
+                break
+              }
+              case 'tool_result_update': {
+                // Native analyze_image: обновление уже показанного результата.
+                state.onToolResultUpdate(step)
+                this.syncRun(record, state)
+                this.persist(record)
+                this.broadcast('agent:update', record)
+                break
+              }
+              case 'steer':
+              case 'hint':
+              case 'janitor': {
+                state.onAuxStep(step)
+                this.syncRun(record, state)
+                this.persist(record)
+                this.broadcast('agent:update', record)
+                break
+              }
+              case 'thought': {
+                // Legacy/fallback: reasoning пришёл без стриминга. Кладём в
+                // текущий pending-thinking итерации — в плоский steps больше
+                // не пишем (иначе он двоится с thinking_token).
+                state.onThinkingToken(step.content)
+                state.onThinkingDone(0)
+                this.syncRun(record, state)
+                this.persist(record)
+                this.broadcast('agent:update', record)
+                break
+              }
+              default:
+                break
             }
             break
           }
           case 'thinking_token': {
-            // Накапливаем thinking текст и стримим в UI
-            const token = msg.token as string
-            record.thinking = (record.thinking ?? '') + token
-            // Throttled broadcast — не на каждый токен, а каждые ~150мс
-            const now = Date.now()
-            if (!this._lastThinkingBroadcast || now - this._lastThinkingBroadcast > 150) {
-              this._lastThinkingBroadcast = now
-              this.broadcast('agent:update', record)
-            }
+            // Reasoning стримится в ТЕКУЩЕЕ рассуждение итерации. Полный
+            // record на каждый токен не шлём — лёгкий agent:stream патч
+            // (иначе на каждый токен сериализовались все steps/iterations).
+            const state = this.stateOf(record)
+            state.onThinkingToken(typeof msg.token === 'string' ? msg.token : '')
+            this.syncRun(record, state)
+            this.broadcastStream(record)
             break
           }
           case 'thinking_done': {
-            record.thinkingMs = msg.thinkingMs as number
+            const state = this.stateOf(record)
+            state.onThinkingDone(msg.thinkingMs as number)
+            this.syncRun(record, state)
             this.broadcast('agent:update', record)
             break
           }
@@ -990,13 +1158,12 @@ class AgentManager {
             break
           }
           case 'token': {
-            record.result += msg.token as string
-            // Throttled broadcast — стриминг result в UI без флуда
-            const now = Date.now()
-            if (!this._lastTokenBroadcast || now - this._lastTokenBroadcast > 150) {
-              this._lastTokenBroadcast = now
-              this.broadcast('agent:update', record)
-            }
+            const token = typeof msg.token === 'string' ? msg.token : ''
+            record.result += token
+            const state = this.stateOf(record)
+            state.onText(token)
+            this.syncRun(record, state)
+            this.broadcastStream(record)
             break
           }
           case 'done': {
@@ -1009,15 +1176,32 @@ class AgentManager {
             if (msg.fileCacheUpdates) {
               mergeFileCache(record.chatId, msg.fileCacheUpdates as Record<string, unknown> as never)
             }
+            // Итерации воркера — авторитетный источник хода работы (там же
+            // хвостовые рассуждения и финальный текст).
+            const state = this.stateOf(record)
+            state.applyWorkerIterations(msg.collectedIters)
+            state.settle()
+            this.syncRun(record, state)
+            if (typeof msg.fullText === 'string' && msg.fullText) record.result = msg.fullText
+            // Полный текст reasoning прогона (для legacy-режима панели и БД):
+            // после финиша live-блока уже нет, а record.thinking до этого
+            // содержал только текущий раунд.
+            if (!record.iterations?.length && typeof msg.thinkingText === 'string' && msg.thinkingText) {
+              record.thinking = msg.thinkingText
+              record.thinkingMs = typeof msg.thinkingMs === 'number' ? msg.thinkingMs : record.thinkingMs
+            }
             // Cancelled/timed-out workers are filtered at the message boundary.
             record.status = 'done'
             record.finishedAt = Date.now()
+            record.pendingText = undefined
+            record.isThinkingLive = undefined
             record.summary = buildSubagentSummary(record.result.trim(), msg.agentSummary)
             // §изоляция — предупредить, что суб-агент работал в общей папке
             // проекта (worktree не создался), а не в изолированной копии.
             if (record.isolationFallback) this.appendIsolationFallbackNote(record)
             const terminated = this.stopWorker(record.id, worker)
             this.resolvers.delete(record.id)
+            this.dropRun(record)
             // §изоляция — merge-back worktree в родительский workdir (сериализованно
             // per workdir). Отменённый суб-агент уже discard'нут cancel() — не трогаем.
             if (record.worktreeInfo && record.workdir) {
@@ -1067,6 +1251,18 @@ resolve({ summary: record.summary })
              record.status = 'error'
             record.error = msg.error as string
             record.finishedAt = Date.now()
+            // Ход работы, накопленный до ошибки, сохраняем как есть — панель
+            // покажет, на чём именно агент остановился (незавершённые тулы
+            // останутся pending-карточками, как в чате при Стоп/обрыве).
+            {
+              const state = this.runStates.get(record.id)
+              if (state) {
+                state.flushPending()
+                state.settle()
+                this.syncRun(record, state)
+              }
+            }
+            record.isThinkingLive = undefined
             // Если суб-агент успел накопить текст/шаги до ошибки — отдаём это
             // родителю как частичный summary вместо пустой строки, иначе
             // родительский агент теряет весь прогресс суб-агента.
@@ -1074,6 +1270,7 @@ resolve({ summary: record.summary })
             if (record.isolationFallback) this.appendIsolationFallbackNote(record)
             const terminated = this.stopWorker(record.id, worker)
             this.resolvers.delete(record.id)
+            this.dropRun(record)
              // §изоляция — при ошибке суб-агент мог успеть сделать полезные
              // правки (ошибка API на последнем шаге, rate limit и т.п.).
              // Раньше worktree безусловно discard'ился — правки молча
@@ -1365,6 +1562,16 @@ resolve({ summary: record.summary, error: record.error })
       worker.on('error', (e) => {
         if (record.status !== 'running') return
         if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = undefined }
+        {
+          const state = this.runStates.get(record.id)
+          if (state) {
+            state.flushPending()
+            state.settle()
+            this.syncRun(record, state)
+          }
+          record.isThinkingLive = undefined
+          this.dropRun(record)
+        }
         record.summary = buildSubagentSummary(record.result.trim(), undefined)
         record.status = 'error'
         record.error = e.message
@@ -1390,6 +1597,16 @@ resolve({ summary: '', error: e.message })
       worker.on('exit', (code) => {
         if (record.status === 'running') {
           if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = undefined }
+          {
+            const state = this.runStates.get(record.id)
+            if (state) {
+              state.flushPending()
+              state.settle()
+              this.syncRun(record, state)
+            }
+            record.isThinkingLive = undefined
+            this.dropRun(record)
+          }
           record.status = code === 0 ? 'done' : 'error'
           record.error = code !== 0 ? `Worker завершился с кодом ${code}` : undefined
           record.finishedAt = Date.now()
@@ -1419,6 +1636,14 @@ resolve({ summary: '', error: e.message })
       record.status = 'cancelled'
       record.statusText = undefined
       record.finishedAt = Date.now()
+      record.isThinkingLive = undefined
+      const state = this.runStates.get(id)
+      if (state) {
+        state.flushPending()
+        state.settle()
+        this.syncRun(record, state)
+      }
+      this.dropRun(record)
       const worker = this.workers.get(id)
       if (worker) {
         try { worker.postMessage({ type: 'abort_run' }) } catch { /* worker already stopped */ }

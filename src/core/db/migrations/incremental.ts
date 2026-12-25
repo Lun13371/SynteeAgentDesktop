@@ -104,6 +104,18 @@ export function runIncrementalMigrations(db: Database.Database): void {
     if (!subCols.find(c => c.name === 'role')) {
       db.prepare(`ALTER TABLE subagents ADD COLUMN role TEXT`).run()
     }
+    // Итерации «рассуждение → тулы» (правая панель рисует их теми же
+    // ToolChain/ThinkingBlock, что и сообщение основного чата) + reasoning
+    // прогона. NULL у старых записей → панель показывает плоский steps.
+    if (!subCols.find(c => c.name === 'iterations')) {
+      db.prepare(`ALTER TABLE subagents ADD COLUMN iterations TEXT`).run()
+    }
+    if (!subCols.find(c => c.name === 'thinking')) {
+      db.prepare(`ALTER TABLE subagents ADD COLUMN thinking TEXT`).run()
+    }
+    if (!subCols.find(c => c.name === 'thinking_ms')) {
+      db.prepare(`ALTER TABLE subagents ADD COLUMN thinking_ms INTEGER`).run()
+    }
   }
 
   // ── Attachments ──────────────────────────────────────────────────────────
