@@ -268,7 +268,13 @@ function buildCwdMarkerSuffix(shell: string | undefined, isWin: boolean): string
     // CALL expands the escaped variables after the user command runs.
     return ` & call set __syntee_status=%^errorlevel%& for %I in (.) do @echo ${CWD_MARKER}:%~fI& call exit /b %^__syntee_status%`
   } else if (isWin) {
-    return `; $__syntee_ok = $?; $__syntee_status = $LASTEXITCODE; Write-Output "${CWD_MARKER}:$($PWD.Path)"; if (!$__syntee_ok) { if ($__syntee_status) { exit $__syntee_status }; exit 1 }; exit 0`
+    // Статус определяем по $LASTEXITCODE, если он определён (был native-вызов):
+    // это единственный надёжный код выхода процесса. Голый $? для native-команд
+    // в PS 5.1 врёт: любой вывод в stderr при перенаправлении (2>&1, пайп)
+    // делает $? = false даже при exit code 0, и успешная команда получала
+    // красный крестик. $? используем только когда native-вызова не было
+    // ($LASTEXITCODE = $null) — это ошибки самих cmdlet'ов PowerShell.
+    return `; $__syntee_ok = $?; $__syntee_status = $LASTEXITCODE; Write-Output "${CWD_MARKER}:$($PWD.Path)"; if ($null -ne $__syntee_status) { if ($__syntee_status -ne 0) { exit $__syntee_status }; exit 0 }; if (!$__syntee_ok) { exit 1 }; exit 0`
   } else {
     // bash/zsh — pwd -P возвращает физический путь (без symlink'ов)
     return `\n__syntee_status=$?; echo "${CWD_MARKER}:$(pwd -P)"; exit "$__syntee_status"`
@@ -286,6 +292,49 @@ function extractCwdMarker(stdout: string): { stdout: string; cwd?: string } {
   const cwd = m[1].trim()
   const cleaned = stdout.replace(new RegExp(re.source, re.flags + 'g'), '').replace(/\n{3}/g, '\n\n').trim()
   return { stdout: cleaned, cwd }
+}
+
+/**
+ * Разворачивает XML-сущности и _xHHHH_-эскейпы, которыми PS сериализует
+ * переводы строк в CLIXML (`_x000D__x000A_`).
+ */
+function decodeClixmlText(raw: string): string {
+  return raw
+    .replace(/_x([0-9A-Fa-f]{4})_/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+}
+
+/**
+ * Убирает служебный CLIXML-шум PowerShell из stdout/stderr.
+ *
+ * PowerShell 5.1 при запуске с -EncodedCommand пишет в stderr:
+ *   #< CLIXML
+ *   <Objs Version="1.1.0.1" …><Obj S="progress" …>…</Obj></Objs>
+ * Записи `S="progress"` — прогресс-бары модулей («Подготовка модулей к первому
+ * использованию»); это не ошибка команды, но раньше они попадали в результат
+ * тула, в UI и в контекст модели. Записи `S="warning"`/`S="error"` —
+ * настоящие сообщения: разворачиваем их в плоский текст, чтобы они остались
+ * видны. Текст без маркера `#< CLIXML` не трогаем.
+ *
+ * Маркер ищем именно строкой целиком (`#< CLIXML` на своей строке) вместе с
+ * `<Objs`: иначе любой вывод, где этот шум просто упоминается — лог, документация,
+ * сообщение коммита — переписывался бы как CLIXML.
+ */
+function stripClixmlNoise(text: string): string {
+  if (!text || !/(?:^|\n)[ \t]*#<\s*CLIXML[ \t]*(?=\r?\n|$)/.test(text) || !text.includes('<Objs')) return text
+  return text
+    // Записи прогресса — всегда шум (вложенных Obj в них не бывает).
+    .replace(/<Obj\s+S="progress"[\s\S]*?<\/Obj>/g, '')
+    // Остальные записи: <S S="warning">текст</S> → текст.
+    .replace(/<S\s+S="[^"]*">([\s\S]*?)<\/S>/g, (_m, body: string) => `${decodeClixmlText(body)}\n`)
+    // Сама обёртка CLIXML.
+    .replace(/#<\s*CLIXML/g, '')
+    .replace(/<Objs\b[^>]*>/g, '')
+    .replace(/<\/Objs>/g, '')
 }
 
 export async function runCommand(
@@ -362,7 +411,15 @@ export async function runCommand(
         // InputEncoding — как PS кодирует строки при записи в консоль и
         // pipe; без него кириллица в аргументах/pipe ломается в PS 5.1.
         // pwsh 7+ UTF-8 по умолчанию — обе строки безвредны (idempotent).
-        const psScript = `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; [Console]::InputEncoding=[System.Text.Encoding]::UTF8; ${processedCmd}`
+        // $ProgressPreference — PowerShell 5.1 в неинтерактивном режиме
+        // (-EncodedCommand) сериализует прогресс-бары модулей («Подготовка
+        // модулей к первому использованию») в stderr как CLIXML (`#< CLIXML`).
+        // Это служебный шум, не ошибка, но он попадал в вывод тула и в контекст
+        // модели. SilentlyContinue отключает запись прогресса, не трогая
+        // настоящие ошибки и предупреждения.
+        // $global:LASTEXITCODE = $null — сбрасываем перед командой, чтобы
+        // суффикс cwd-маркера мог отличить «native-вызова не было» от «код 0».
+        const psScript = `$ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; [Console]::InputEncoding=[System.Text.Encoding]::UTF8; $global:LASTEXITCODE = $null; ${processedCmd}`
         const encoded = Buffer.from(psScript, 'utf16le').toString('base64')
         execCmd = `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${encoded}`
         execOpts = {
@@ -402,8 +459,8 @@ export async function runCommand(
 
     // #4: Фильтр git LF/CRLF warnings — забивают вывод и вызывают таймауты
     const gitWarnRe = /^warning:.*LF will be replaced by CRLF.*$/gm
-    const stdoutClean = stdoutNoMarker.replace(gitWarnRe, '').replace(/\n{3,}/g, '\n\n').trim() || ''
-    const stderrClean = (stderr || '').replace(gitWarnRe, '').replace(/\n{3,}/g, '\n\n').trim() || ''
+    const stdoutClean = stripClixmlNoise(stdoutNoMarker.replace(gitWarnRe, '')).replace(/\n{3,}/g, '\n\n').trim() || ''
+    const stderrClean = stripClixmlNoise((stderr || '').replace(gitWarnRe, '')).replace(/\n{3,}/g, '\n\n').trim() || ''
     let out = smartTrimOutput(stdoutClean) || '(no output)'
     if (stderrClean) out += `\n[stderr]:\n${smartTrimOutput(stderrClean)}`
 
@@ -424,11 +481,11 @@ export async function runCommand(
       ...(detectedCwd ? { cwd: detectedCwd } : {}),
     }
   } catch (e: any) {
-    const stderrPart = smartTrimOutput(e.stderr?.trim() || '')
+    const stderrPart = smartTrimOutput(stripClixmlNoise(String(e.stderr ?? '').trim()).trim())
 
     // Пытаемся извлечь cwd-маркер даже из ошибочного вывода — cd мог успеть
     // сработать до того, как команда упала.
-    const { stdout, cwd: detectedCwd } = extractCwdMarker(e.stdout?.trim() || '')
+    const { stdout, cwd: detectedCwd } = extractCwdMarker(stripClixmlNoise(String(e.stdout ?? '').trim()).trim())
     const stdoutPart = smartTrimOutput(stdout)
 
     // Node child_process marks a process killed by timeout: e.killed=true,

@@ -29,5 +29,45 @@ for (const shell of process.platform === 'win32' ? ['powershell', 'cmd'] : ['bas
     const passed = await runCommand('node -e "process.exit(0)"', cwd, shell, 10)
     assert.equal(passed.success, true, passed.output)
     assert.equal(realpathSync(passed.cwd), cwd)
+    // CLIXML-прогресс PowerShell («Подготовка модулей…») — шум, не часть вывода.
+    assert.ok(!passed.output.includes('CLIXML'), passed.output)
+    assert.ok(!passed.output.includes('S="progress"'), passed.output)
+  })
+}
+
+if (process.platform === 'win32') {
+  test('powershell: stderr of a native command does not turn exit 0 into a failure', async () => {
+    // PS 5.1: native-вывод в stderr при перенаправлении (2>&1, пайп) делает $?
+    // false даже при коде выхода 0 — раньше это давало [exit: 1] и красный
+    // крестик на успешной команде.
+    const cwd = realpathSync(resolve(__dirname, '..'))
+    const res = await runCommand(`node -e "console.error('warn'); process.exit(0)" 2>&1 | Out-String`, cwd, 'powershell', 20)
+    assert.equal(res.success, true, res.output)
+    assert.match(res.output, /^\[exit: 0\]/)
+  })
+
+  test('powershell: a failing cmdlet still reports a failure', async () => {
+    const cwd = realpathSync(resolve(__dirname, '..'))
+    const res = await runCommand('Get-Item "C:\\__syntee_missing_path__"', cwd, 'powershell', 20)
+    assert.equal(res.success, false, res.output)
+    assert.match(res.output, /^\[exit: 1\]/)
+  })
+
+  test('powershell: warnings survive CLIXML unwrapping', async () => {
+    const cwd = realpathSync(resolve(__dirname, '..'))
+    const res = await runCommand('Write-Warning "test warning"', cwd, 'powershell', 20)
+    assert.equal(res.success, true, res.output)
+    assert.match(res.output, /test warning/)
+    assert.ok(!res.output.includes('<Objs'), res.output)
+  })
+
+  test('powershell: a literal CLIXML mention in output is not rewritten', async () => {
+    // Лог/документация/сообщение коммита может упоминать этот шум — такой
+    // текст не должен приниматься за CLIXML и переписываться.
+    const cwd = realpathSync(resolve(__dirname, '..'))
+    const res = await runCommand('Write-Output "docs: #< CLIXML and <Objs> sample"', cwd, 'powershell', 20)
+    assert.equal(res.success, true, res.output)
+    assert.match(res.output, /#< CLIXML/)
+    assert.match(res.output, /<Objs>/)
   })
 }

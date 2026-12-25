@@ -860,6 +860,11 @@ const IterationBlock = memo(function IterationBlock({
   const remeasure = useChatRemeasure()
   const meta = getToolMeta(iter.call.toolName, iter.call.serverName)
   const failed = iter.result?.success === false
+  // run_command: код завершения в шапке — сразу видно, почему карточка помечена
+  // ошибкой, без раскрытия вывода ([exit: N] пишет сам run_command).
+  const exitCodeBadge = failed && iter.call.toolName === 'run_command'
+    ? (iter.result?.content ?? '').match(/\[exit: (-?\d+)\]/)?.[1]
+    : undefined
   // pending — модель ещё генерирует аргументы этого вызова (см. Agent.ts
   // tool_call_pending). Отличаем от "running" (тул реально исполняется в
   // Node), чтобы показать корректный текст, но визуально это тот же
@@ -1050,6 +1055,11 @@ const IterationBlock = memo(function IterationBlock({
           {pending && <span className="tc2-badge tc2-badge--running">готовится</span>}
           {running && <span className="tc2-badge tc2-badge--running">выполняется</span>}
           {failed && <span className="tc2-badge tc2-badge--fail">ошибка</span>}
+          {exitCodeBadge && (
+            <span className="tc2-badge tc2-badge--fail" title="Код завершения команды (exit code)">
+              exit {exitCodeBadge}
+            </span>
+          )}
           {/* Native analyze_image: pending-результат не «успех» — показываем
               живой анализ / прерванный / не удался вместо зелёной галочки. */}
           {analyzing && <span className="tc2-badge tc2-badge--running">модель анализирует</span>}
