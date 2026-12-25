@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from 'react'
 import type { ContextInfo } from './useContextCounter'
 import {
   clearCompactSnooze,
+  compactRearmGrowth,
   getCompactThresholds,
   loadCompactSnooze,
   readCompactPrefs,
@@ -45,6 +46,8 @@ export interface CompactReminderState {
   close: () => void
   /** Сброс молчания (после сжатия). */
   reset: () => void
+  /** Перечитать snooze из localStorage (его могли записать снаружи). */
+  refresh: () => void
 }
 
 /**
@@ -90,6 +93,15 @@ export function useCompactReminder({
     setSnoozeState({ chatId, value: null })
   }, [chatId])
 
+  /**
+   * Перечитать snooze из localStorage. Нужен, когда его записали снаружи
+   * (chat:compacted ставит режим 'compacted' с базой токенов), иначе хук
+   * держал бы старое значение в состоянии.
+   */
+  const refresh = useCallback(() => {
+    setSnoozeState({ chatId, value: loadCompactSnooze(chatId) })
+  }, [chatId])
+
   const thresholds = useMemo(
     () => getCompactThresholds(info?.limit ?? 0, prefs),
     [info?.limit, prefs],
@@ -110,13 +122,23 @@ export function useCompactReminder({
 
   let visible = false
   if (chatId && !isIncognito) {
-    if (smartActive) {
+    if (smartActive || compacting) {
       // Прогресс реального сжатия показываем всегда — это не напоминание,
-      // а индикатор уже идущей работы (с отменой). Выключенные напоминания
-      // его не скрывают.
+      // а индикатор уже идущей работы (с фазами и отменой). Выключенные
+      // напоминания его не скрывают. Важно, что условие покрывает ОБА вида
+      // сжатия: ручное /compact и фоновое — иначе фоновое сжатие в открытом
+      // чате не показывало бы, что происходит и как его отменить.
       visible = true
-    } else if (prefs.compactReminders && info && !running && queueLength === 0 && !compacting && snooze?.mode !== 'closed') {
-      const threshold = snooze?.mode === 'repeat' ? thresholds.repeatAt : thresholds.recommendAt
+    } else if (prefs.compactReminders && info && !running && queueLength === 0 && snooze?.mode !== 'closed') {
+      let threshold = snooze?.mode === 'repeat' ? thresholds.repeatAt : thresholds.recommendAt
+      // После сжатия карточка возвращается не сразу, а по приросту: порог
+      // рекомендации ниже «пола» контекста после сжатия (системный промпт +
+      // схемы тулов + резюме + свежий хвост), поэтому старая логика показывала
+      // её мгновенно и предлагала сжимать уже сжатое.
+      if (snooze?.mode === 'compacted') {
+        const base = snooze.tokens ?? 0
+        threshold = Math.max(threshold, base + compactRearmGrowth(limit))
+      }
       visible = threshold > 0 && tokens >= threshold
     }
   }
@@ -134,5 +156,6 @@ export function useCompactReminder({
     snoozeRepeat,
     close,
     reset,
+    refresh,
   }
 }

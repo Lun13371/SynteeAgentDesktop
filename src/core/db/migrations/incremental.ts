@@ -148,6 +148,17 @@ export function runIncrementalMigrations(db: Database.Database): void {
     if (!cols.find(c => c.name === 'orchestration')) {
       db.prepare(`ALTER TABLE messages ADD COLUMN orchestration TEXT`).run()
     }
+    // compact_boundary_at — граница AI-контекста для разделителя сжатия.
+    //
+    // Раньше границей служил created_at самого разделителя, поэтому плашка
+    // «Контекст сжат» физически стояла на границе middle|tail — то есть НАД
+    // последними сообщениями, и пользователь её не видел там, где смотрит.
+    // Теперь created_at — это позиция в ленте (конец переписки), а отсечка
+    // истории живёт здесь. NULL у старых разделителей → границей, как и
+    // раньше, служит их created_at (поведение сохранено).
+    if (!cols.find(c => c.name === 'compact_boundary_at')) {
+      db.prepare(`ALTER TABLE messages ADD COLUMN compact_boundary_at INTEGER`).run()
+    }
   }
 
   // Cleanup requires the attachments column, including on first launch.
@@ -266,6 +277,43 @@ export function runIncrementalMigrations(db: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_dot_runs_dot ON dot_runs(dot_id, started_at DESC);
   `)
+
+  // ── chat_compact_history: откат сжатия контекста ──────────────────────────
+  // Снимок состояния ДО сжатия (прежнее резюме + строки messages, у которых
+  // персистентный трим переписал tool_steps). Сообщения при сжатии не
+  // удаляются, поэтому откат = вернуть резюме + удалить divider + вернуть
+  // tool_steps. Храним только последние сжатия: откат возможен на одно назад
+  // (после restored_at запись больше не предлагается).
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS chat_compact_history (
+      id                  TEXT PRIMARY KEY,
+      chat_id             TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+      divider_message_id  TEXT NOT NULL,
+      created_at          INTEGER NOT NULL,
+      "trigger"           TEXT NOT NULL,
+      prev_summary        TEXT NOT NULL DEFAULT '',
+      new_summary         TEXT NOT NULL DEFAULT '',
+      tokens_before       INTEGER NOT NULL DEFAULT 0,
+      tokens_after        INTEGER NOT NULL DEFAULT 0,
+      trimmed_tool_steps  TEXT,
+      archive_ids         TEXT,
+      restored_at         INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_cch_chat ON chat_compact_history(chat_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_cch_divider ON chat_compact_history(divider_message_id);
+  `)
+
+  // archive_ids — какие записи recall-архива (assistants-state/<chatId>.json)
+  // ДОБАВИЛО это сжатие. Откат «Вернуть контекст» обязан их убрать: иначе
+  // restoreSummaries находит запись по tool_call_id + точному исходному
+  // контенту и снова сворачивает только что восстановленные результаты —
+  // откат визуально есть, а контекст остаётся сжатым.
+  {
+    const cchCols = db.prepare(`PRAGMA table_info(chat_compact_history)`).all() as Array<{ name: string }>
+    if (!cchCols.find(c => c.name === 'archive_ids')) {
+      db.prepare(`ALTER TABLE chat_compact_history ADD COLUMN archive_ids TEXT`).run()
+    }
+  }
 
   // ── Одноразовая чистка гигантских tool-результатов в истории ──────────────
   // Инцидент: PowerShell-fallback search_code вернул 5.59MB (совпадение в

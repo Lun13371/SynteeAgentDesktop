@@ -94,6 +94,13 @@ interface ChatInputProps {
   aboveInput?: React.ReactNode
   /** Запуск существующего /compact из панели кольца контекста. */
   onCompact?: (args?: string) => void | Promise<void>
+  /** Отмена идущего сжатия (кнопка в кольце контекста). */
+  onCompactCancel?: () => void
+  /** В этом чате прямо сейчас идёт сжатие (manual или фоновое). */
+  compactActive?: boolean
+  /** Текущий этап операции — показывается в кольце вместо «Сжать сейчас». */
+  compactPhase?: import('../../../../../shared/compactState').CompactPhase
+  compactTrigger?: import('../../../../../shared/compactState').CompactTrigger
   goal?: import('../../../../../shared/types/goal').ChatGoal | null
   onGoalChange?: (goal: import('../../../../../shared/types/goal').ChatGoal | null) => void
   /** Кастомные slash-команды (из .md-файлов). Загружаются в ChatPage и
@@ -167,6 +174,7 @@ function ChatInput({
   isGenerating, onStop,
   contextInfo, showContextRing = true,
   aboveInput, onCompact,
+  onCompactCancel, compactActive, compactPhase, compactTrigger,
   value, onChangeValue,
   inputHistory = [],
   mainModelId = '',
@@ -1417,7 +1425,18 @@ function ChatInput({
           )}
 
           {showContextRing && !isIncognito && (
-            <ContextRing info={contextInfo ?? null} compactSessionStats={compactSessionStats} chatId={chatId} goal={goal} onGoalChange={onGoalChange} onCompact={onCompact} />
+            <ContextRing
+              info={contextInfo ?? null}
+              compactSessionStats={compactSessionStats}
+              chatId={chatId}
+              goal={goal}
+              onGoalChange={onGoalChange}
+              onCompact={onCompact}
+              compactActive={compactActive}
+              compactPhase={compactPhase}
+              compactTrigger={compactTrigger}
+              onCompactCancel={onCompactCancel}
+            />
           )}
 
           <ChatInputActionButton

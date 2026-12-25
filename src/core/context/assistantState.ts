@@ -18,6 +18,23 @@ export interface AssistantState {
   version?: number
   constitution?: string[]
   janitorArchive?: JanitorArchiveEntry[]
+  /**
+   * Резюме прошлых сжатий чата (P2). Нужны агенту для recall_context:
+   * после /compact full старые сообщения уже не в контексте, но точную
+   * формулировку требования или причину решения можно найти здесь.
+   * Пишет main при коммите сжатия; читает воркер на старте рана.
+   */
+  compactSummaries?: CompactSummaryEntry[]
+}
+
+/** Резюме одного сжатия — запись для recall_context. */
+export interface CompactSummaryEntry {
+  id: string
+  ts: number
+  /** Режим сжатия: full | last | smart | focus. */
+  mode: string
+  /** Резюме целиком (уже ограничено адаптивным бюджетом). */
+  text: string
 }
 
 /** Текущая версия схемы состояния мини-агентов. */
@@ -25,6 +42,8 @@ export const ASSISTANT_STATE_VERSION = 2
 
 /** Хвост архива: достаточно для restore недавних компакций, не свалка. */
 const MAX_ARCHIVE_ENTRIES = 50
+/** Сколько резюме прошлых сжатий храним для recall (старые не нужны). */
+const MAX_COMPACT_SUMMARIES = 12
 
 function stateFile(userDataPath: string, chatId: string): string {
   const safe = chatId.replace(/[^a-zA-Z0-9_-]/g, '_')
@@ -54,9 +73,24 @@ export function loadAssistantState(userDataPath: string, chatId: string): Loaded
       version: ASSISTANT_STATE_VERSION,
       constitution: [],
       janitorArchive: raw.janitorArchive ?? [],
+      compactSummaries: raw.compactSummaries ?? [],
       migrated: true,
     }
   } catch { /* битый файл — считаем пустым состоянием */ return null }
+}
+
+/**
+ * Добавляет резюме сжатия в историю чата (dedup по id — повторный коммит
+ * того же divider'а не плодит запись). Текст ограничен 24k символов:
+ * recall-поиск не должен раздувать файл состояния.
+ */
+export function mergeCompactSummaries(
+  existing: CompactSummaryEntry[] | undefined,
+  entry: CompactSummaryEntry,
+): CompactSummaryEntry[] {
+  const list = (existing ?? []).filter(e => e && e.id !== entry.id)
+  list.push({ ...entry, text: String(entry.text ?? '').slice(0, 24_000) })
+  return list.slice(-MAX_COMPACT_SUMMARIES)
 }
 
 export function saveAssistantState(userDataPath: string, chatId: string, state: AssistantState): void {
@@ -66,6 +100,7 @@ export function saveAssistantState(userDataPath: string, chatId: string, state: 
       version: ASSISTANT_STATE_VERSION,
       constitution: state.constitution ?? [],
       janitorArchive: (state.janitorArchive ?? []).slice(-MAX_ARCHIVE_ENTRIES),
+      compactSummaries: (state.compactSummaries ?? []).slice(-MAX_COMPACT_SUMMARIES),
     }
     writeFileSync(stateFile(userDataPath, chatId), JSON.stringify(payload))
   } catch { /* персист не критичен */ }

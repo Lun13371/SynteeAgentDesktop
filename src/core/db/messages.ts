@@ -19,8 +19,8 @@ export function setMessageSavedCallback(cb: (chatId: string) => void): void { _o
 /** Write the message row only. Callers own the surrounding transaction and side effects. */
 function writeMessageRow(msg: Message): void {
   getDB().prepare(`
-    INSERT OR REPLACE INTO messages (id, chat_id, role, content, created_at, is_pinned, model, tool_steps, thinking, thinking_ms, slash_command, iterations, plan_data, todo, compact_summary, compact_stats, attachments, attachment_result, duration_ms, prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, tool_calls_count, thinking_blocks, finish_reason, streaming_ms, reply_to, hidden_from_context, orchestration)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT OR REPLACE INTO messages (id, chat_id, role, content, created_at, is_pinned, model, tool_steps, thinking, thinking_ms, slash_command, iterations, plan_data, todo, compact_summary, compact_stats, compact_boundary_at, attachments, attachment_result, duration_ms, prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, tool_calls_count, thinking_blocks, finish_reason, streaming_ms, reply_to, hidden_from_context, orchestration)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     msg.id, msg.chatId, msg.role, msg.content, msg.createdAt, msg.isPinned, msg.model ?? null,
     msg.toolSteps ? JSON.stringify(msg.toolSteps) : null,
@@ -31,6 +31,8 @@ function writeMessageRow(msg: Message): void {
     msg.todo ? JSON.stringify(msg.todo) : null,
     msg.compactSummary ?? null,
     msg.compactStats ? JSON.stringify(msg.compactStats) : null,
+    // Граница AI-контекста (см. Message.compactBoundaryAt): только у разделителей.
+    msg.compactBoundaryAt ?? null,
     // base64 вложений в БД не храним: файл уже лежит на диске (path), renderer
     // рендерит его через file://, AI-пайплайн читает файл по path. Иначе PNG
     // 2.4 МБ раздувается до 13 МБ base64 и парсится на каждом чтении истории.
@@ -105,7 +107,7 @@ const MESSAGE_SELECT_COLS = `SELECT
   id, chat_id as chatId, role, content, created_at as createdAt, is_pinned as isPinned, model,
   tool_steps as toolStepsJson, thinking, thinking_ms as thinkingMs, slash_command as slashCommandJson,
   iterations as iterationsJson, plan_data as planDataJson, todo as todoJson, compact_summary as compactSummary,
-  compact_stats as compactStatsJson, attachments as attachmentsJson, attachment_result as attachmentResultJson,
+  compact_stats as compactStatsJson, compact_boundary_at as compactBoundaryAt, attachments as attachmentsJson, attachment_result as attachmentResultJson,
   duration_ms as durationMs, streaming_ms as streamingMs, prompt_tokens as promptTokens, completion_tokens as completionTokens,
   cache_read_tokens as cacheReadTokens, cache_write_tokens as cacheWriteTokens, tool_calls_count as toolCallsCount,
   finish_reason as finishReason,
@@ -123,16 +125,25 @@ export function getMessages(chatId: string): Message[] {
 
 /**
  * Read only AI-live messages after latest compact divider. Full history remains
- * available through getMessages for UI/export/undo. Match divider ordering by
- * (created_at, id), same as the database's deterministic chronology.
+ * available through getMessages for UI/export/undo.
+ *
+ * Граница берётся из compact_boundary_at (актуальные разделители) с откатом
+ * на created_at (старые разделители, где поле NULL). Позиция самой плашки в
+ * ленте — её created_at, и она больше не совпадает с границей: плашка стоит
+ * в конце переписки, а отсечка истории — на стыке middle|tail.
  */
 export function getMessagesAfterLatestCompact(chatId: string, excludeMessageId?: string): Message[] {
   const db = getDB()
+  // Границей live-истории считается только divider ПОЛНОЙ компакции.
+  // Плашка лёгкой очистки инструментов (`args` = 'light' / 'light-auto') —
+  // просто маркер в ленте: она ничего не убирает из контекста, двигать
+  // границу ею нельзя.
   const divider = db.prepare(`
-    SELECT MAX(created_at) AS createdAt
+    SELECT MAX(COALESCE(compact_boundary_at, created_at)) AS createdAt
     FROM messages
     WHERE chat_id = ? AND role = 'system' AND slash_command IS NOT NULL
       AND CASE WHEN json_valid(slash_command) THEN json_extract(slash_command, '$.name') END = 'compact'
+      AND COALESCE(CASE WHEN json_valid(slash_command) THEN json_extract(slash_command, '$.args') END, '') NOT LIKE 'light%'
   `).get(chatId) as { createdAt: number | null }
   const hasDivider = divider.createdAt != null
   const where = hasDivider

@@ -253,6 +253,13 @@ export const IPC_EVENTS = {
   CHAT_FILES_RESTORED: 'chat:files:restored',
   CHAT_COMPACTED: 'chat:compacted',
   CHAT_COMPACT_STREAM: 'chat:compact-stream',
+  /**
+   * Единое состояние операции сжатия контекста:
+   * CompactStatePayload { chatId, active, runId?, trigger?, phase?, tokensBefore? }.
+   * Приходит на входе, на каждой смене фазы и на выходе. Renderer НЕ держит
+   * собственных догадок «идёт ли сжатие» — только отражает это событие.
+   */
+  CHAT_COMPACT_STATE: 'chat:compact-state',
   /** Умное автосжатие: { chatId, active } — начало/конец фонового сжатия. */
   CHAT_SMART_COMPACT: 'chat:smart-compact',
   CONTEXT_USAGE: 'context:usage',

@@ -6,7 +6,8 @@ import AppIcon from '../AppIcon/AppIcon'
 import ContextManager from '../ContextManager/ContextManager'
 import { chatColumnRight } from '../../../utils/popupAnchor'
 import { useSettingsStore } from '../../../store/settings.store'
-import { getCompactThresholds, readCompactPrefs } from '../../../utils/compactThresholds'
+import { getCompactThresholds, readCompactPrefs, suggestCompact } from '../../../utils/compactThresholds'
+import { COMPACT_PHASE_LABELS } from '../../../../../shared/compactState'
 import './ContextRing.css'
 
 interface ContextRingProps {
@@ -17,6 +18,12 @@ interface ContextRingProps {
   onGoalChange?: (goal: import('../../../../../shared/types/goal').ChatGoal | null) => void
   /** Запуск существующего /compact из панели (черновик не трогается). */
   onCompact?: (args?: string) => void | Promise<void>
+  /** Отмена идущего сжатия — та же операция, что Stop и кнопка в карточке. */
+  onCompactCancel?: () => void
+  /** В этом чате прямо сейчас идёт сжатие (manual или фоновое). */
+  compactActive?: boolean
+  compactPhase?: import('../../../../../shared/compactState').CompactPhase
+  compactTrigger?: import('../../../../../shared/compactState').CompactTrigger
 }
 
 
@@ -36,7 +43,10 @@ function formatCost(cents: number): string {
 
 const PANEL_WIDTH = 300
 
-export default function ContextRing({ info, compactSessionStats, chatId, goal, onCompact }: ContextRingProps) {
+export default function ContextRing({
+  info, compactSessionStats, chatId, goal, onCompact,
+  onCompactCancel, compactActive, compactPhase, compactTrigger,
+}: ContextRingProps) {
   const [panelOpen, setPanelOpen] = useState(false)
   const [managerChatId, setManagerChatId] = useState<string | null>(null)
   const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(null)
@@ -54,6 +64,9 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal, o
   const compactRecommended = thresholds.recommendAt > 0 && totalTokens >= thresholds.recommendAt
   const compactCritical = thresholds.autoAt > 0 && totalTokens >= thresholds.autoAt
   const tokensToRecommend = Math.max(0, thresholds.recommendAt - totalTokens)
+  // Кнопка говорит, что именно произойдёт при текущем объёме контекста
+  // (режим выбирает main по своему замеру — подпись по тем же порогам).
+  const compactSuggestion = suggestCompact(totalTokens, thresholds)
 
   const enableAutoCompact = () => {
     const store = useSettingsStore.getState()
@@ -284,20 +297,37 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal, o
                     </span>
                   </div>
                   <div className="ctx-compact-advice-sub">
-                    Рекомендация — {formatNum(thresholds.recommendAt)} tok · авто — {formatNum(thresholds.autoAt)} tok
+                    Рекомендация — {formatNum(thresholds.recommendAt)} tok · очистка инструментов — {formatNum(thresholds.lightAt)} tok · полное сжатие — {formatNum(thresholds.autoAt)} tok
                     {compactPrefs.smartAutoCompact ? ' · авто включено' : ' · авто выключено'}
                   </div>
                   <div className="ctx-compact-advice-actions">
-                    <button
-                      type="button"
-                      className="context-manager-launch ctx-compact-advice-btn"
-                      onClick={() => { setPanelOpen(false); void onCompact?.() }}
-                      disabled={!onCompact}
-                      title={onCompact ? 'Сжать контекст (/compact) — черновик сохранится' : 'Сжатие недоступно в этом окне'}
-                    >
-                      Сжать сейчас
-                    </button>
-                    {!compactPrefs.smartAutoCompact && (
+                    {compactActive ? (
+                      // Пока сжатие идёт, кнопка НЕ запускает второе: она
+                      // отменяет текущее. Раньше здесь висело «Сжать сейчас»
+                      // без блокировки — повторный клик отправлял второй IPC,
+                      // main отвечал «сжатие уже идёт», а renderer в своём
+                      // finally гасил индикатор и отмену ПЕРВОЙ операции.
+                      <button
+                        type="button"
+                        className="context-manager-launch ctx-compact-advice-btn ctx-compact-advice-btn--cancel"
+                        onClick={() => { setPanelOpen(false); onCompactCancel?.() }}
+                        disabled={!onCompactCancel}
+                        title="Отменить сжатие — контекст останется без изменений"
+                      >
+                        Отменить сжатие
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="context-manager-launch ctx-compact-advice-btn"
+                        onClick={() => { setPanelOpen(false); void onCompact?.() }}
+                        disabled={!onCompact}
+                        title={onCompact ? compactSuggestion.hint : 'Сжатие недоступно в этом окне'}
+                      >
+                        {compactSuggestion.label}
+                      </button>
+                    )}
+                    {!compactActive && !compactPrefs.smartAutoCompact && (
                       <button
                         type="button"
                         className="ctx-compact-advice-toggle"
@@ -308,6 +338,16 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal, o
                       </button>
                     )}
                   </div>
+                  {compactActive && (
+                    // Реальный этап операции, а не выдуманный процент.
+                    <div className="ctx-compact-advice-phase">
+                      <AppIcon name="refreshCw" size="xs" tone="accent" animation="spin" />
+                      <span>
+                        {compactTrigger === 'auto' ? 'Фоновое сжатие' : 'Сжатие'}
+                        {compactPhase ? ` · ${COMPACT_PHASE_LABELS[compactPhase]}` : ''}
+                      </span>
+                    </div>
+                  )}
                 </section>
               )}
 

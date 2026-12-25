@@ -110,8 +110,13 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
     workingMemory = includeMemory && memorySettings.chat
       ? withRetrySync('workingMemory', () => chatId ? getWorkingMemory(chatId) : '', '')
       : ''
-    summary = includeMemory && memorySettings.chat
-      ? withRetrySync('chatSummary', () => chatId ? getChatSummary(chatId) : '', '')
+    // Резюме сжатия — часть ИСТОРИИ этого чата, а не долговременной памяти:
+    // после /compact full живые сообщения выпадают из контекста, и если
+    // привязать резюме к тумблеру памяти, модель осталась бы вообще без
+    // прошлого (история исключена, резюме не подгружено). Зависит только от
+    // приватности (инкогнито) и от источника «История сообщений».
+    summary = !isIncognito && chatId && contextPrefs.sources.history
+      ? withRetrySync('chatSummary', () => getChatSummary(chatId), '')
       : ''
 
     // Live-read project instructions: авто-дискавери AGENTS.md/CLAUDE.md +
@@ -158,9 +163,10 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
     }
 
     const promptWorkingMemory = compactWorkingMemoryForPrompt(workingMemory)
-    const mergedWorkingMemory = summary
-      ? `${promptWorkingMemory ? promptWorkingMemory + '\n\n' : ''}## Earlier conversation summary\n${summary}`
-      : promptWorkingMemory
+    // Резюме больше не склеивается с рабочей памятью: оно уходит в промпт
+    // отдельной секцией (compactionSummary) и живёт независимо от тумблера
+    // памяти. Иначе при выключенной памяти sources.memory обнулял и его.
+    const mergedWorkingMemory = promptWorkingMemory
 
     // Global system prompt from Settings → AI → Parameters (or /sys command)
     const customSystemPrompt = (store.get('modelParams') as { systemPrompt?: string } | undefined)?.systemPrompt
@@ -254,12 +260,12 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
       inspection.sources = [
         { key: 'instructions', label: 'Дополнительные инструкции', enabled: sources.instructions, detail: 'Custom system prompt, инструкции проекта и статические секции плагинов. Базовые правила и режимы остаются.', characters: (customSystemPrompt?.length ?? 0) + projectInstructions.reduce((n, f) => n + f.content.length, 0) + pluginSections.reduce((n, f) => n + f.content.length, 0) },
         { key: 'projectFiles', label: 'Контекст проекта и файлы', enabled: sources.projectFiles, detail: 'Скан проекта, файлы инструкций и живой контекст плагинов. Workdir и доступ к файлам остаются.', characters: (projectContext?.length ?? 0) + projectInstructions.reduce((n, f) => n + f.content.length, 0) + pluginContext.reduce((n, f) => n + f.content.length, 0) },
-        { key: 'memory', label: 'Память в system prompt', enabled: includeMemory, detail: 'Curated memory, working memory, summary и граф. Явные вызовы recall_memory не блокируются.', characters: memoryContext.length + mergedWorkingMemory.length },
+        { key: 'memory', label: 'Память в system prompt', enabled: includeMemory, detail: 'Curated memory, working memory, summary и граф. Явные вызовы recall_memory не блокируются.', characters: memoryContext.length + mergedWorkingMemory.length + (sources.history ? summary.length : 0) },
         { key: 'history', label: 'История сообщений', enabled: sources.history, detail: 'После последнего сжатия. Закреплённые сообщения включаются даже при выключенной истории.', characters: 0 },
         { key: 'tools', label: 'История инструментов', enabled: sources.tools, detail: 'Прошлые tool calls и результаты. Доступность инструментов текущего запуска не меняется.', characters: 0 },
       ]
     }
-    let systemPrompt = perfPhase('chat.system_prompt.build', () => buildSystemPrompt({ userName, memoryContext: sources.memory ? memoryContext : '', memoryStats: sources.memory ? memoryStats : undefined, graphStats: sources.memory ? graphStats : undefined, projectMap: projectMapInfo, workingMemory: sources.memory ? mergedWorkingMemory : '', customSystemPrompt: sources.instructions ? customSystemPrompt : undefined, workdir, projectContext: sources.projectFiles ? projectContext : undefined, projectInstructions: includedFiles, activeSkills, activePlugins, oneShotSkill, globalSkillsDir, globalPluginsDir, browserMode: promptBrowserMode, imageMode: promptImageMode, maxParallelSubAgents: (store.get('agentSettings', DEFAULT_AGENT_SETTINGS) as AgentSettings)?.maxParallelSubAgents, pluginContext: sources.projectFiles ? pluginContext : [], pluginSections: sources.instructions ? pluginSections : [], protectedVars }))
+    let systemPrompt = perfPhase('chat.system_prompt.build', () => buildSystemPrompt({ userName, memoryContext: sources.memory ? memoryContext : '', memoryStats: sources.memory ? memoryStats : undefined, graphStats: sources.memory ? graphStats : undefined, projectMap: projectMapInfo, workingMemory: sources.memory ? mergedWorkingMemory : '', compactionSummary: summary, customSystemPrompt: sources.instructions ? customSystemPrompt : undefined, workdir, projectContext: sources.projectFiles ? projectContext : undefined, projectInstructions: includedFiles, activeSkills, activePlugins, oneShotSkill, globalSkillsDir, globalPluginsDir, browserMode: promptBrowserMode, imageMode: promptImageMode, maxParallelSubAgents: (store.get('agentSettings', DEFAULT_AGENT_SETTINGS) as AgentSettings)?.maxParallelSubAgents, pluginContext: sources.projectFiles ? pluginContext : [], pluginSections: sources.instructions ? pluginSections : [], protectedVars }))
 
     // Хук prompt:before-build — последняя точка вмешательства плагинов
     // в system prompt (modify → новый текст).

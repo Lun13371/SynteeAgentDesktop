@@ -122,12 +122,25 @@ export function getChatSummary(chatId: string): string {
   return row?.content ?? ''
 }
 
+/**
+ * Жёсткий потолок на случай аномалии — НЕ рабочий лимит резюме.
+ *
+ * Раньше здесь стоял `content.slice(0, 12000)`: резюме (до 6000 токенов,
+ * т.е. ~12–24k символов на кириллице) молча обрывалось ПОСЛЕ того, как
+ * суммаризатор и адаптивный бюджет уже согласовали размер. При структуре
+ * шаблона обрезался хвост — Relevant Files / Remaining Work / In Progress,
+ * ровно то, по чему модель продолжает работу, и без маркера об обрезке.
+ * Реальный размер теперь ограничивает fitSummaryToBudgetAsync (по секциям,
+ * с маркером), а БД хранит резюме целиком.
+ */
+export const CHAT_SUMMARY_HARD_CAP_CHARS = 200_000
+
 export function setChatSummary(chatId: string, content: string): void {
   getDB().prepare(`
     INSERT INTO chat_summaries (chat_id, content, updated_at)
     VALUES (?, ?, ?)
     ON CONFLICT(chat_id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at
-  `).run(chatId, content.slice(0, 12000), Date.now())
+  `).run(chatId, content.slice(0, CHAT_SUMMARY_HARD_CAP_CHARS), Date.now())
 }
 
 export function clearChatSummary(chatId: string): void {

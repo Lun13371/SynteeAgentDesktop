@@ -1,6 +1,10 @@
 import { motion } from 'framer-motion'
 import AppIcon from '../AppIcon/AppIcon'
 import type { CompactThresholds } from '../../../utils/compactThresholds'
+import { suggestCompact } from '../../../utils/compactThresholds'
+import {
+  COMPACT_PHASE_LABELS, COMPACT_PHASE_ORDER, compactPhaseIndex,
+} from '../../../../../shared/compactState'
 import './CompactReminderCard.css'
 
 /** 12345 → «12.3k». Только для отображения, никакой арифметики по этим числам. */
@@ -19,10 +23,12 @@ export interface CompactReminderCardProps {
   thresholds: CompactThresholds
   /** smartAutoCompact включён — карточка не предлагает «включить авто». */
   autoEnabled: boolean
-  /** Фоновое smart-сжатие реально идёт (событие onSmartCompact active). */
+  /** Фоновое smart-сжатие реально идёт (событие chat:compact-state, trigger=auto). */
   smartActive: boolean
   /** Ручное /compact идёт. */
   compacting: boolean
+  /** Текущий этап операции — карточка показывает ровно его, без «процентов». */
+  phase?: import('../../../../../shared/compactState').CompactPhase
   /** Можно ли запустить сжатие прямо сейчас. */
   canRun: boolean
   /** Почему нельзя (ход идёт / очередь не пуста). */
@@ -52,6 +58,7 @@ export default function CompactReminderCard({
   autoEnabled,
   smartActive,
   compacting,
+  phase,
   canRun,
   blockedReason,
   onCompact,
@@ -63,6 +70,14 @@ export default function CompactReminderCard({
   const busy = smartActive || compacting
   const pct = Math.max(0, Math.min(100, Math.round(percent)))
   const critical = thresholds.autoAt > 0 && tokens >= thresholds.autoAt
+  // Кнопка не просто «сжать», а говорит, что именно произойдёт при текущем
+  // объёме контекста. Режим всё равно выбирает main по своему замеру — подпись
+  // считается по тем же порогам, поэтому разойтись с реальностью не может.
+  const suggestion = suggestCompact(tokens, thresholds)
+  // Реальные этапы операции вместо выдуманного прогресс-бара: какие пройдены,
+  // какой идёт сейчас. Порядок задан в shared/compactState — тот же, что
+  // эмитит main, поэтому карточка не может «отстать» от реальности.
+  const activePhaseIdx = compactPhaseIndex(phase)
 
   return (
     <motion.div
@@ -86,9 +101,23 @@ export default function CompactReminderCard({
             <span className="compact-reminder__title">
               {smartActive ? 'AI сжимает контекст…' : 'Сжатие контекста…'}
             </span>
-            <span className="compact-reminder__sub">
-              Резюме пишется в фоне — историю и черновик это не затронет.
-            </span>
+            {phase ? (
+              <ol className="compact-reminder__steps" aria-label="Этапы сжатия">
+                {COMPACT_PHASE_ORDER.map((p, i) => {
+                  const state = i < activePhaseIdx ? 'done' : i === activePhaseIdx ? 'active' : 'pending'
+                  return (
+                    <li key={p} className={`compact-reminder__step compact-reminder__step--${state}`}>
+                      <span className="compact-reminder__step-dot" />
+                      <span className="compact-reminder__step-label">{COMPACT_PHASE_LABELS[p]}</span>
+                    </li>
+                  )
+                })}
+              </ol>
+            ) : (
+              <span className="compact-reminder__sub">
+                Резюме пишется в фоне — историю и черновик это не затронет.
+              </span>
+            )}
           </>
         ) : (
           <>
@@ -99,7 +128,9 @@ export default function CompactReminderCard({
             <span className="compact-reminder__sub">
               {critical
                 ? `Достигнут порог авто-сжатия (${fmt(thresholds.autoAt)} tok) — старые сообщения уйдут в резюме.`
-                : `Сжатие уберёт лишнее из истории и освободит контекст. Рекомендация — с ${fmt(thresholds.recommendAt)} tok.`}
+                : thresholds.lightAt > 0 && tokens >= thresholds.lightAt
+                  ? `Результаты инструментов чистятся автоматически (с ${fmt(thresholds.lightAt)} tok), полное сжатие с резюме — с ${fmt(thresholds.autoAt)} tok.`
+                  : `Сжатие уберёт лишнее из истории и освободит контекст. Рекомендация — с ${fmt(thresholds.recommendAt)} tok.`}
             </span>
           </>
         )}
@@ -117,9 +148,11 @@ export default function CompactReminderCard({
               className="compact-reminder__btn compact-reminder__btn--primary"
               onClick={onCompact}
               disabled={!canRun}
-              title={canRun ? 'Сжать контекст (/compact) — черновик сохранится' : (blockedReason ?? 'Недоступно')}
+              title={canRun
+                ? `${suggestion.hint} — черновик сохранится`
+                : (blockedReason ?? 'Недоступно')}
             >
-              Сжать сейчас
+              {suggestion.label}
             </button>
             {!autoEnabled && (
               <button

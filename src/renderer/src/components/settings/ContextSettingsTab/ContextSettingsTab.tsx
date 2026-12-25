@@ -217,7 +217,7 @@ export default function ContextSettingsTab() {
           id="ctx-compactThresholds"
           label="Пороги сжатия"
           block
-          description="Адаптивно — считается от окна активной модели: рекомендация появляется на половине заполнения (но не позже 150k), авто-сжатие — на 70% (но не позже 250k). Ручные пороги — фиксированные значения в токенах."
+          description="Адаптивно — считается от окна активной модели: рекомендация на 50% (не позже 220k), лёгкая очистка инструментов без AI — на 70% (не позже 200k), полное сжатие с резюме — на 80% (не позже 500k). Ручной порог «Авто-сжатие» задаёт именно полное сжатие; лёгкая чистка идёт раньше автоматически."
         >
           <div className="ctx-threshold">
             <div className="ctx-threshold-head">
@@ -226,8 +226,9 @@ export default function ContextSettingsTab() {
             </div>
             {adaptiveThresholds ? (
               <span className="ctx-hint ctx-hint--inline">
-                По умолчанию. Для больших окон (500k–1M) проценты ниже: держать в контексте сотни тысяч
-                токенов «мусора» дороже и хуже для качества ответов.
+                По умолчанию. Автосжатие двухступенчатое: сначала на 70% (не позже 200k) чистятся
+                повторные и устаревшие результаты инструментов — без вызова AI; полное сжатие с
+                резюме включается только на 80% (не позже 500k). На окне 1M это 200k и 500k.
               </span>
             ) : (
               <>
@@ -253,7 +254,7 @@ export default function ContextSettingsTab() {
                     <span className="ctx-slider-val">{fmtTokens(s.compactAutoTokens || MANUAL_THRESHOLD_DEFAULTS.compactAutoTokens)}</span>
                     <ResetButton current={s.compactAutoTokens} defaultValue={MANUAL_THRESHOLD_DEFAULTS.compactAutoTokens} onReset={() => upd({ compactAutoTokens: MANUAL_THRESHOLD_DEFAULTS.compactAutoTokens })} />
                   </div>
-                  <span className="ctx-hint ctx-hint--inline">Должно быть выше порога рекомендации.</span>
+                  <span className="ctx-hint ctx-hint--inline">Порог полного сжатия (AI-резюме). Лёгкая очистка инструментов срабатывает раньше — на 70% окна (не позже 200k).</span>
                 </div>
               </>
             )}

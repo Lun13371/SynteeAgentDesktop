@@ -281,14 +281,14 @@ User focus (optional): ${args || '(none — cover everything)'}
     label: '/compact',
     description: 'Сжать контекст чата',
     icon: 'layers',
-    argumentHint: '[full | last] [фокус]',
+    argumentHint: '[full | last | smart | light] [фокус]',
     placeholder: 'фокус сжатия — что обязательно сохранить (необязательно)...',
     source: 'builtin',
     arguments: [
       {
         name: 'mode',
-        description: 'full — сжать ВСЮ историю в резюме, живым не остаётся ничего (по умолчанию). last — сжать всё, кроме последнего сообщения агента',
-        choices: ['full', 'last'],
+        description: 'full — сжать ВСЮ историю в резюме (по умолчанию). last — всё, кроме последнего сообщения агента. smart — умное сжатие со свежим хвостом. light — очистить только инструменты (повторы, перечитывания, устаревшие результаты) без AI-резюме',
+        choices: ['full', 'last', 'smart', 'light'],
         default: 'full',
       },
       {
@@ -562,7 +562,7 @@ export function resolveSlashContext(text: string, customCommands: SlashCommand[]
 
 // ─── /compact — разбор аргументов ───────────────────────────────────────────
 
-export type CompactMode = 'full' | 'last'
+export type CompactMode = 'full' | 'last' | 'smart' | 'light'
 
 export interface CompactArgs {
   mode: CompactMode
@@ -574,20 +574,27 @@ export interface CompactArgs {
 export const COMPACT_FOCUS_MAX_CHARS = 500
 
 /**
- * Разбирает аргументы `/compact [full|last] [фокус...]`.
+ * Разбирает аргументы `/compact [full|last|smart|light] [фокус...]`.
  *
- * Первый токен считается режимом ТОЛЬКО если это ровно `full` или `last`.
+ * Первый токен считается режимом ТОЛЬКО если это ровно одно из имён режимов.
  * Иначе весь текст — фокус (как `/compact <instructions>` в Claude Code),
  * а режим остаётся дефолтным `full`. Так опечатка не переключает режим молча:
  * `/compact lst` → full + фокус «lst» (видно в divider'е), а не «сжал по-другому».
+ *
+ * Режимы:
+ *   full  — вся live-история в резюме (tail пустой);
+ *   last  — всё, кроме последнего сообщения агента;
+ *   smart — свежий связный хвост + relevance-гейт (то же, что у автосжатия);
+ *   light — лёгкая очистка ИНСТРУМЕНТОВ без AI-резюме (повторы, перечитывания,
+ *           устаревшие тяжёлые результаты → архив с [recall:id]).
  */
 export function parseCompactArgs(args?: string): CompactArgs {
   const raw = (args ?? '').trim()
   if (!raw) return { mode: 'full', focus: '' }
-  const head = /^(full|last)(?:\s+|$)/i.exec(raw)
+  const head = /^(full|last|smart|light)(?:\s+|$)/i.exec(raw)
   if (!head) return { mode: 'full', focus: raw.slice(0, COMPACT_FOCUS_MAX_CHARS) }
   return {
-    mode: head[1].toLowerCase() === 'last' ? 'last' : 'full',
+    mode: head[1].toLowerCase() as CompactMode,
     focus: raw.slice(head[0].length).trim().slice(0, COMPACT_FOCUS_MAX_CHARS),
   }
 }

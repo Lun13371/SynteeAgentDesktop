@@ -216,6 +216,21 @@
   flex: 0 1 auto;
 }
 .ctx-compact-advice-btn:disabled { opacity: .55; cursor: not-allowed; }
+/* Пока сжатие идёт, кнопка отмены — не «призыв к действию», а выход из
+   операции: приглушённый контур вместо акцентной заливки. */
+.ctx-compact-advice-btn--cancel {
+  border-color: color-mix(in srgb, var(--color-danger, #ef4444) 45%, var(--border));
+  background: color-mix(in srgb, var(--color-danger, #ef4444) 12%, transparent);
+  color: var(--text-primary);
+}
+.ctx-compact-advice-phase {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+  color: var(--text-secondary);
+  font-size: 10px;
+}
 .ctx-compact-advice-toggle {
   border: 1px solid var(--border);
   border-radius: 7px;

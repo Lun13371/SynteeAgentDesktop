@@ -639,7 +639,18 @@ declare const synteeAPI: {
             createdAt: number;
         } | null>;
         compact: (chatId: string, args?: string) => Promise<any>;
+        compactSuggested: (chatId: string) => Promise<any>;
         compactCancel: (chatId: string) => Promise<any>;
+        compactCanRestore: (chatId: string, dividerMessageId: string) => Promise<boolean>;
+        compactRestore: (chatId: string, dividerMessageId?: string) => Promise<any>;
+        /**
+         * Единое состояние операции сжатия (manual и auto — одинаково):
+         * приходит на входе, на каждой смене фазы и на выходе (active:false).
+         * Renderer не держит собственных догадок «идёт ли сжатие» — только
+         * отражает это событие, поэтому повторный клик больше не может стереть
+         * состояние чужой операции.
+         */
+        onCompactState: (cb: (data: import("../shared/compactState").CompactStatePayload) => void) => () => Electron.IpcRenderer;
         fork: (chatId: string, title?: string) => Promise<any>;
         snapshotCreate: (chatId: string, name: string) => Promise<any>;
         snapshotList: (chatId: string) => Promise<any>;
@@ -811,7 +822,10 @@ declare const synteeAPI: {
         estimateInput: (params: {
             text: string;
         }) => Promise<any>;
-        calculate: (chatId: string) => Promise<any>;
+        calculate: (chatId: string) => Promise<{
+            done: boolean;
+        }>;
+        getLast: (chatId: string) => Promise<import("../shared/contextUsage").ContextUsagePayload | null>;
     };
     models: {
         getAll: () => Promise<any>;

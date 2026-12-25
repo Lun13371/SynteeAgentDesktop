@@ -32,7 +32,10 @@ const tokens = {
     return { estimated, pct: Math.round(estimated / maxTokens * 100), limit: maxTokens, breakdown: {} }
   },
 }
-const janitorModule = load('src/core/context/janitor.ts', { '../tokens/usageTracker': tokens, '../../shared/assistants': assistants })
+const recallModule = load('src/core/context/contextRecall.ts')
+const janitorModule = load('src/core/context/janitor.ts', {
+  '../tokens/usageTracker': tokens, '../../shared/assistants': assistants, './contextRecall': recallModule,
+})
 const state = load('src/core/context/assistantState.ts')
 const constitution = load('src/core/context/constitution.ts', { '../../shared/assistants': assistants })
 const { PlanProgress } = load('src/core/context/planProgress.ts')

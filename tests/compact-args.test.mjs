@@ -44,6 +44,16 @@ test('режим распознаётся как отдельный первый
   assert.deepEqual(parse('  last  '), { mode: 'last', focus: '' })
 })
 
+test('новые режимы: light (очистка инструментов) и smart (как автосжатие)', () => {
+  assert.deepEqual(parse('light'), { mode: 'light', focus: '' })
+  assert.deepEqual(parse('smart'), { mode: 'smart', focus: '' })
+  assert.deepEqual(parse('LIGHT'), { mode: 'light', focus: '' })
+  assert.deepEqual(parse('light оставь пути файлов'), { mode: 'light', focus: 'оставь пути файлов' })
+  assert.deepEqual(parse('smart не потеряй решения'), { mode: 'smart', focus: 'не потеряй решения' })
+  // Слово-режим внутри фокуса не переключает режим.
+  assert.deepEqual(parse('full light'), { mode: 'full', focus: 'light' })
+})
+
 test('фокус идёт после режима', () => {
   assert.deepEqual(parse('last сохрани решения по схеме БД'), {
     mode: 'last',
@@ -77,20 +87,20 @@ test('/compact объявляет free-text аргумент focus после п
   const cmd = shared.SLASH_COMMANDS.find(c => c.name === 'compact')
   assert.ok(cmd, '/compact not found')
   assert.deepEqual(Array.from(cmd.arguments, a => a.name), ['mode', 'focus'])
-  assert.deepEqual(Array.from(cmd.arguments[0].choices), ['full', 'last'])
+  assert.deepEqual(Array.from(cmd.arguments[0].choices), ['full', 'last', 'smart', 'light'])
   assert.equal(cmd.arguments[1].choices, undefined, 'focus must be free text, not an enum')
   assert.match(cmd.argumentHint, /фокус/i)
 })
 
 test('фокус доходит до промпта суммаризации', () => {
   const cm = fs.readFileSync(path.join(root, 'src/core/context/contextManager.ts'), 'utf8')
-  assert.match(cm, /buildSummaryPrompt\(middleMessages, prevSummary, focus\)/)
+  assert.match(cm, /buildSummaryPrompt\(middleMessages, prevSummary, focus, options\)/)
   assert.match(cm, /USER FOCUS FOR THIS COMPACTION/)
   // Тело /compact переехало в chatCompactRun.ts (его же зовёт автосжатие).
   const run = fs.readFileSync(path.join(root, 'src/main/ipc/chatCompactRun.ts'), 'utf8')
   assert.match(
     run,
-    /applyRollingWindowAsync\(\s*rawHistory, rollingSettings, summaryFn, storedSummary \|\| undefined,\s*true, compactMode, focus \|\| undefined,/,
+    /applyRollingWindowAsync\(\s*measured\.rawHistory, rollingSettings, summaryFn, storedSummary \|\| undefined,\s*true, compactMode, focus \|\| undefined,/,
     'manual /compact must pass the parsed focus through',
   )
 })

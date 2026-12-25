@@ -1,4 +1,12 @@
 import type { ChatMessage } from './contextManager'
+
+// recall-поиск по прошлому контексту (архив оригиналов + резюме прошлых
+// сжатий). Живёт рядом с архивом, чтобы не тянуть новый модуль в Agent: там
+// уже импортирован janitor, а лишний import ломал бы стенды тестов.
+export {
+  formatCompactSummaryList, formatRecallSearch, readCompactSummary, searchContextRecall,
+  type RecallHit, type RecallSearchResult,
+} from './contextRecall'
 import { estimateTokensCalibrated } from '../tokens/usageTracker'
 import { JANITOR_MARKER, type JanitorAction, type JanitorActionKind, type JanitorReport, type AssistantsSettings } from '../../shared/assistants'
 
@@ -199,11 +207,30 @@ export function summarizeToolResult(toolName: string, content: string, detail?: 
     return `[search] ${detailPart} ${content.length} симв, ${lines} строк${notePart}: ${headTail(content)}`
   }
   if (toolName === 'run_command' || toolName === 'execute_code') {
-    const errLines = content.split('\n').filter(l => /error|failed|exception|не найден|not found/i.test(l)).slice(0, 3)
+    // Раньше сводка брала первые 3 строки с «error» и хвост 200 символов:
+    // терялись exit code, итог тестов и самое полезное — строка ошибки с
+    // файлом и номером (TS2339 src/...:1421), которая обычно идёт ПОСЛЕ
+    // слова error, а не содержит его в начале.
+    const exitMatch = content.match(/\[exit: (\d+)\]/)
+    const exitCode = exitMatch?.[1] ?? null
+    const errLines = content.split('\n')
+      .map(l => l.trim())
+      .filter(l => /\b(?:error|failed|exception|traceback|not found|не найден|cannot)\b/i.test(l) || /^\S+\.\w+:\d+/.test(l))
+      .slice(0, 4)
+      .map(l => l.slice(0, 180))
+    const passed = content.match(/(\d+)\s+pass(?:ed)?\b/i)?.[0]
+    const failed = content.match(/(\d+)\s+fail(?:ed)?\b/i)?.[0]
+    const totals = [passed, failed].filter(Boolean).join(', ')
+    const verdict = exitCode === '0' && errLines.length === 0 ? 'успех' : exitCode !== null ? `exit ${exitCode}` : ''
     const tail = content.slice(-200).replace(/\n/g, ' ').trim()
     const cmdPart = detail ? `${detail.slice(0, 120)} — ` : ''
-    const errPart = errLines.length ? ` ошибки: ${errLines.join(' | ').slice(0, 200)};` : ''
-    return `[cmd] ${cmdPart}${lines} строк вывода;${errPart} хвост: ${tail}`
+    const parts = [
+      `${lines} строк вывода`,
+      verdict ? `итог: ${verdict}` : '',
+      totals ? `тесты: ${totals}` : '',
+      errLines.length ? `ошибки: ${errLines.join(' | ')}` : '',
+    ].filter(Boolean)
+    return `[cmd] ${cmdPart}${parts.join('; ')}; хвост: ${tail}`
   }
   if (toolName === 'edit_file' || toolName === 'write_file') {
     const fileMatch = content.match(/([^\s]+\.[a-z]+)/i)
@@ -211,6 +238,42 @@ export function summarizeToolResult(toolName: string, content: string, detail?: 
   }
   const namePart = detail ? `${detail.slice(0, 80)} — ` : ''
   return `[${toolName}] ${namePart}${content.length} симв, ${lines} строк: ${headTail(content, 150, 0)}…`
+}
+
+/**
+ * Грубая оценка ЦЕННОСТИ tool-результата для сжатия (P1).
+ *
+ * Раньше глубокая очистка сворачивала всё, что старше хвоста и длиннее
+ * 1200 символов, не различая вывод сборки и причину найденного бага. В итоге
+ * модель получала «[cmd] 124 строк вывода; …хвост», не зная, что именно
+ * потеряла, и не догадывалась позвать recall_context.
+ *
+ * critical — ошибки, стектрейсы, диагностика с file:line: уникальны и дороги
+ *            для восстановления → не сворачиваем (кроме emergency).
+ * noise    — успешная команда без ошибок: воспроизводима повтором → сжимаем
+ *            максимально агрессивно.
+ */
+export type ToolResultValue = 'critical' | 'normal' | 'noise'
+
+export function classifyToolResultValue(toolName: string, content: string): ToolResultValue {
+  const text = content ?? ''
+  if (!text) return 'noise'
+  // «critical» — это НЕ «в тексте встретилось слово error» (оно есть и в
+  // исходниках, и в больших логах), а компактный отчёт о сбое: диагностика
+  // компилятора/тестов/стектрейс. Такой отчёт дёшево оставить дословно, а
+  // восстановление через recall стоит модели лишнего хода. Крупные выводы
+  // (> 6000 симв) остаются обычными кандидатами: сжимаются с [recall:id].
+  const errLines = text.split('\n').filter(l =>
+    /\b(?:error|exception|traceback|failed|failure|fatal)\b/i.test(l) || /^\S+\.\w+:\d+:/.test(l)).length
+  const looksLikeFailureReport = errLines >= 2
+    || /\[exit: [1-9]\d*\]/.test(text)
+    || /\bTS\d{4}\b/.test(text)
+    || /traceback/i.test(text)
+  if (looksLikeFailureReport && text.length <= 6000) return 'critical'
+  if (toolName === 'run_command' || toolName === 'execute_code') {
+    return /\[exit: 0\]/.test(text) ? 'noise' : 'normal'
+  }
+  return 'normal'
 }
 
 /** Граница «активного хвоста»: индекс последнего из N ходов (assistant-сообщений
@@ -545,6 +608,9 @@ export class Janitor {
         if (PINNED_TOOLS.has(info.name) || FILE_MUTATORS.has(info.name)) continue
         const content = contentOf(i)
         if (content.length < STALE_MIN_CHARS) continue
+        // Ошибки/диагностика — не сворачиваем: модель не знает, что именно
+        // потеряла, и не восстанавливает их через recall (только emergency).
+        if (!emergency && classifyToolResultValue(info.name, content) === 'critical') continue
         if (READ_TOOLS.has(info.name)) {
           const sections = readCandidates.get(i)
           if (!sections || sections.some(section => !exactRows(section))) continue

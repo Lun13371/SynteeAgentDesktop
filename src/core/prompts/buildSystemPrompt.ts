@@ -71,6 +71,12 @@ export interface SystemPromptParams {
   userName?: string
   memoryContext?: string
   workingMemory?: string
+  /**
+   * Резюме сжатия ЭТОГО чата (chat_summaries): старая переписка заменена им.
+   * Идёт отдельной секцией и НЕ зависит от тумблера долговременной памяти:
+   * без него после /compact full история пропадала бы целиком.
+   */
+  compactionSummary?: string
   /** Memory counters for the system prompt — agent sees how much memory it has. */
   memoryStats?: { globalCount: number; projectCount: number; globalByKind: Record<string, number>; projectByKind: Record<string, number> }
   /** Knowledge graph stats of the project — agent sees project structure. */
@@ -130,7 +136,7 @@ export interface SystemPromptParts {
  * SYSTEM_PROMPT_CACHE_BREAK (см. buildSystemPrompt).
  */
 export function buildSystemPromptParts(params: SystemPromptParams): SystemPromptParts {
-  const { userName, memoryContext, memoryStats, graphStats, projectMap, workingMemory, customSystemPrompt, workdir, projectContext, projectInstructions, activeSkills, activePlugins, oneShotSkill, globalSkillsDir, globalPluginsDir, browserMode, imageMode, maxParallelSubAgents, pluginContext, pluginSections, protectedVars } = params
+  const { userName, memoryContext, memoryStats, graphStats, projectMap, workingMemory, compactionSummary, customSystemPrompt, workdir, projectContext, projectInstructions, activeSkills, activePlugins, oneShotSkill, globalSkillsDir, globalPluginsDir, browserMode, imageMode, maxParallelSubAgents, pluginContext, pluginSections, protectedVars } = params
   const dateStr = new Date().toLocaleString('ru')
 
   const modeBlock = buildCodeModeBlock(workdir, projectContext, projectInstructions)
@@ -210,7 +216,7 @@ ${memoryStatsBlock}
 ${graphStatsBlock}
 ${projectMapBlock}
 ${secretsBlock}
-${memoryContext ? '\n' + memoryContext : ''}${workingMemory ? `\n## Working memory (what was done in this chat)\n${workingMemory}\n` : ''}`
+${memoryContext ? '\n' + memoryContext : ''}${workingMemory ? `\n## Working memory (what was done in this chat)\n${workingMemory}\n` : ''}${compactionSummary ? `\n## Earlier conversation summary\nThis summary REPLACES the earlier messages of this chat — they are no longer in the message history below. Treat it as the record of what was already said and done.\n${compactionSummary}\n` : ''}`
 
   return { staticPart, dynamicPart }
 }

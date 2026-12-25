@@ -23,6 +23,9 @@ function load(file, dependencies, globals = {}) {
 // Единый контракт счётчика контекста (пороги/процент/overhead) — реальный
 // модуль, а не копия констант: иначе тесты закрепят устаревшие значения.
 const contextUsage = load('src/shared/contextUsage.ts', {})
+// Контракт состояния сжатия (фазы/подписи) — реальный модуль: кольцо
+// показывает текущий этап операции, подписи должны совпадать с main.
+const compactState = load('src/shared/compactState.ts', {})
 const usage = load('src/core/tokens/usageTracker.ts', {
   './modelCatalog': {},
   './gatewayModelsCache': {},
@@ -50,7 +53,9 @@ test('billing panel shows incomplete totals even when every accepted request lac
     // пороги 0 отключают блок рекомендации, не влияя на суммы.
     '../../../utils/compactThresholds': {
       readCompactPrefs: () => ({ smartAutoCompact: true, compactReminders: true, showCompactResult: true, compactRelevance: true, compactRecommendTokens: 0, compactAutoTokens: 0 }),
-      getCompactThresholds: () => ({ recommendAt: 0, repeatAt: 0, autoAt: 0 }),
+      getCompactThresholds: () => ({ recommendAt: 0, repeatAt: 0, lightAt: 0, autoAt: 0 }),
+      // Подпись кнопки «Сжать сейчас» — кольцо берёт её из того же модуля.
+      suggestCompact: () => ({ mode: 'light', label: 'Сжать по-умному', hint: '' }),
     },
     '../../../store/settings.store': {
       useSettingsStore: Object.assign(
@@ -59,6 +64,7 @@ test('billing panel shows incomplete totals even when every accepted request lac
       ),
     },
     './ContextRing.css': {},
+    '../../../../../shared/compactState': compactState,
   }, { document: { body: {} } })
   const markup = renderToStaticMarkup(React.createElement(ContextRing, { info: {
     total: 174500, limit: 1000000, percent: 17.45, modelId: 'audit', source: 'real',

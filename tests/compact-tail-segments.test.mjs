@@ -44,6 +44,13 @@ function loadContextManager() {
         ROLLING_TRIGGER_PCT: 85,
       }
     }
+    if (resolved.endsWith('context/summaryQuality')) {
+      const sqSrc = fs.readFileSync(path.join(root, 'src/core/context/summaryQuality.ts'), 'utf8')
+      const sqJs = ts.transpileModule(sqSrc, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
+      const sqModule = { exports: {} }
+      vm.runInNewContext(sqJs, { module: sqModule, exports: sqModule.exports, require: requireShim })
+      return sqModule.exports
+    }
     if (resolved.endsWith('tokens/modelCatalog')) return { getCatalogModel: () => undefined }
     if (resolved.endsWith('tokens/ModelContextLimits')) return { getContextLimit: () => 200000 }
     if (resolved.endsWith('shared/data/builtinModels')) return { BUILTIN_MODELS: [] }
@@ -91,8 +98,33 @@ const aAgentTodo = (text, nTools) => {
   return out
 }
 
+const GOOD_SUMMARY = [
+  '## Active Task',
+  'Проверить сжатие контекста: свежий хвост сохранён, старая история в резюме.',
+  '',
+  '## Goal',
+  'Прогон юнит-тестов компакции.',
+  '',
+  '## User Constraints',
+  '— тестовые данные, ограничений нет.',
+  '',
+  '## Completed',
+  'Собрана история сообщений и вызвана компакция.',
+  '',
+  '## Key Decisions',
+  'Хвост — 10% окна контекста; резюме проверяется на качество.',
+  '',
+  '## Relevant Files',
+  'src/core/context/contextManager.ts',
+  '',
+  '## Remaining Work',
+  'Проверить результат сжатия и хвост.',
+  '',
+  '## In Progress',
+  '—',
+].join('\n')
 const SETTINGS = { rollingKeepFirst: 2, rollingKeepLast: 20, rollingTriggerPct: 85, contextLimitTokens: 200000 }
-const summaryFn = async () => 'SUMMARY'
+const summaryFn = async () => GOOD_SUMMARY
 
 const compact = (messages, mode) =>
   applyRollingWindowAsync(messages, SETTINGS, summaryFn, undefined, true, mode)
@@ -189,7 +221,7 @@ test('summary строится из middle: контент tail не попад�
     ...u('вопрос 2'),
     ...aText('ответ 2'),
   ]
-  await applyRollingWindowAsync(history, SETTINGS, async (_sys, user) => { captured = user; return 'SUMMARY' }, undefined, true, 'last')
+  await applyRollingWindowAsync(history, SETTINGS, async (_sys, user) => { captured = user; return GOOD_SUMMARY }, undefined, true, 'last')
   assert.match(captured, /старый вопрос про миграции/)
   assert.match(captured, /вопрос 2/, 'вопрос 2 в middle — суммаризуется')
   assert.doesNotMatch(captured, /ответ 2/, 'ответ 2 — это tail, в summary не попадает')

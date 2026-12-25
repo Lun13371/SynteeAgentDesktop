@@ -171,11 +171,12 @@ export const activeRuns = new Map<string, ActiveRun>()
 // спрашивает chat:getActive чтобы предложить "спросить в текущем чате".
 export let lastActiveChatId: string | null = null
 export function setLastActiveChatId(id: string | null): void { lastActiveChatId = id }
-// AbortController-ы для отмены /compact. Один на chatId — компакция и
-// chat:send взаимоисключающи (chat:compact отклоняет если activeRuns.has).
-// Используется chat:compact:cancel чтобы прервать LLM-стрим резюме БЕЗ
-// применения частичного/пустого результата к чату.
-export const compactRuns = new Map<string, AbortController>()
+// Слоты сжатия контекста (один на chatId) — живут в compactOps.ts, потому что
+// операция теперь несёт не только AbortController, но и trigger/phase/runId.
+// Реэкспорт сохранён: busy-проверки (activeRuns/compactRuns) разбросаны по
+// memory.ipc/chatFork/chatRunSupport/chatSendEngine и должны видеть один Map.
+export { compactRuns } from './compactOps'
+
 // Метаданные активного запуска для UI очереди (preview/userMsgId/startedAt).
 // Дублирует часть ActiveRun, но хранится отдельно — т.к. ActiveRun содержит
 // тяжёлые буферы токенов/шагов, а meta нужна для лёгкого снапшота в renderer.

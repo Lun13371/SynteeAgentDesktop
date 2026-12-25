@@ -59,13 +59,16 @@ import type { OrchestrationModel } from '../../shared/orchestration'
 import { sanitizeToolInstructions, splitSystemPromptForCache } from '../prompts/buildSystemPrompt'
 import { executeCode, EphemeralArtifactStore } from '../codeMode'
 import type { CodeTraceEntry } from '../codeMode'
-import { Janitor } from '../context/janitor'
+import {
+  formatCompactSummaryList, formatRecallSearch, Janitor, readCompactSummary, searchContextRecall,
+} from '../context/janitor'
 import { PlanProgress } from '../context/planProgress'
 import { runOrderedTools } from './toolSchedule'
 import { runWithSubagentBatches } from './subagentBatches'
 import { DeferredMcpTools } from './deferredMcpTools'
 import { McpResultPages, MCP_INLINE_CHARS, READ_MCP_RESULT, readMcpResultSchema } from './mcpResultPages'
-import { loadAssistantState, saveAssistantState, ASSISTANT_STATE_VERSION } from '../context/assistantState'
+import { loadAssistantState, saveAssistantState, mergeCompactSummaries, ASSISTANT_STATE_VERSION, type CompactSummaryEntry } from '../context/assistantState'
+
 import { Constitution } from '../context/constitution'
 import { consumeHintBudget, MAX_PENDING_HINTS } from '../context/hintBudget'
 import { CONSTITUTION_MARKER, BRIEFING_MARKER, DEFAULT_ASSISTANTS_SETTINGS, type AssistantsSettings, type HintCandidate } from '../../shared/assistants'
@@ -226,6 +229,8 @@ export class Agent {
   private hintCooldown = 0
   private recentHintIds = new Set<string>()
   private janitor: Janitor
+  /** Резюме прошлых сжатий чата — индекс для recall_context (mode='search'/'summary'). */
+  private compactSummaries: CompactSummaryEntry[] = []
   private assistantsSettings: AssistantsSettings = { ...DEFAULT_ASSISTANTS_SETTINGS }
   private janitorRoundCounter = 0
   private constitution = new Constitution()
@@ -327,9 +332,18 @@ export class Agent {
    *  умирают между сообщениями чата. */
   private persistStateNow(): void {
     if (!this.persistAssistantState || !this.chatId || !this.userDataPath) return
+    // Резюме сжатий пишет main (во время рана туда могло добавиться новое) —
+    // объединяем с диском, иначе наша запись затёрла бы свежее резюме.
+    let summaries = this.compactSummaries
+    try {
+      const disk = loadAssistantState(this.userDataPath, this.chatId)?.compactSummaries ?? []
+      for (const entry of disk) summaries = mergeCompactSummaries(summaries, entry)
+    } catch { /* диск недоступен — пишем как есть */ }
+    this.compactSummaries = summaries
     saveAssistantState(this.userDataPath, this.chatId, {
       constitution: this.constitution.list(),
       janitorArchive: this.janitor.getArchiveEntries(),
+      compactSummaries: summaries,
     })
   }
 
@@ -625,6 +639,7 @@ export class Agent {
       if (st) {
         this.constitution.hydrate(st.constitution ?? [])
         this.janitor.hydrateArchive(st.janitorArchive ?? [])
+        this.compactSummaries = st.compactSummaries ?? []
         // Миграция схемы: старые авто-пункты вычищены — фиксируем на диск,
         // чтобы они не вернулись и не разбирались заново.
         if (st.migrated) {
@@ -720,15 +735,26 @@ export class Agent {
     const filteredSchemas = filterToolSchemas(activeSchemas, toolSettings)
     activeSchemas.splice(0, activeSchemas.length, ...filteredSchemas)
     if (!activeSchemas.some(schema => schema.function.name === 'recall_context')
-      && (this.janitor.getArchiveSize() > 0 || (this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled))) {
+      && (this.janitor.getArchiveSize() > 0 || this.compactSummaries.length > 0
+        || (this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled))) {
       activeSchemas.push({
         type: 'function',
         function: {
           name: 'recall_context',
-          description: 'Read an original tool result replaced by a [recall:id] summary. Paginated; use the returned next offset for more.',
+          description: 'Recover context that is no longer in the message history. '
+            + 'mode="archive" (default, needs archive_id) reads the original tool result behind a [recall:id] summary, paginated. '
+            + 'mode="search" (needs query) searches archived tool originals AND summaries of previous compactions — use it to recover an old requirement, decision or reason after compaction. '
+            + 'mode="summary" without compact_id lists previous compaction summaries; with compact_id reads one (paginated).',
           parameters: {
-            type: 'object', required: ['archive_id'],
-            properties: { archive_id: { type: 'string' }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 8000 } },
+            type: 'object',
+            properties: {
+              mode: { type: 'string', enum: ['archive', 'search', 'summary'] },
+              archive_id: { type: 'string' },
+              compact_id: { type: 'string' },
+              query: { type: 'string' },
+              offset: { type: 'integer', minimum: 0 },
+              limit: { type: 'integer', minimum: 1, maximum: 8000 },
+            },
           },
         },
       })
@@ -2639,9 +2665,25 @@ export class Agent {
     signal?: AbortSignal,
   ): Promise<ToolResult> {
     if (name === 'recall_context') {
+      const mode = String(args.mode ?? (args.archive_id ? 'archive' : args.compact_id ? 'summary' : args.query ? 'search' : 'archive'))
+      if (mode === 'search') {
+        const query = String(args.query ?? '').trim()
+        if (!query) return { success: false, output: '', error: 'recall_context mode="search" needs a query (file name, function, value or the wording of the requirement).' }
+        const limit = Math.min(12, Math.max(1, Number(args.limit ?? 6)))
+        const result = searchContextRecall(query, this.janitor.getArchiveEntries(), this.compactSummaries, limit)
+        return { success: true, output: formatRecallSearch(result) }
+      }
+      if (mode === 'summary') {
+        const compactId = String(args.compact_id ?? '')
+        if (!compactId) return { success: true, output: formatCompactSummaryList(this.compactSummaries) }
+        const page = readCompactSummary(this.compactSummaries, compactId, { offset: Number(args.offset ?? 0), limit: Number(args.limit ?? 8000) })
+        return page === null
+          ? { success: false, output: '', error: `Compaction summary ${compactId} not found. Call recall_context({ mode: "summary" }) to list available ones.` }
+          : { success: true, output: page }
+      }
       const output = this.janitor.recallPage(String(args.archive_id ?? ''), Number(args.offset ?? 0), Number(args.limit ?? 4000))
       return output === null
-        ? { success: false, output: '', error: 'Context archive entry not found. Repeat the original read/search if available.' }
+        ? { success: false, output: '', error: 'Context archive entry not found. Repeat the original read/search if available, or use recall_context({ mode: "search", query }).' }
         : { success: true, output }
     }
     return this.toolDispatcher.executeTool(name, args, callbacks, dryRun, callId, signal)

@@ -150,6 +150,12 @@ export interface Message {
   /** Статистика сжатия (заполняется только у compact-разделителей).
    *  Используется ContextRing для показа кол-ва сжатий и сэкономленных токенов. */
   compactStats?: { removedCount: number; tokensBefore: number; tokensAfter: number; tokensSaved: number }
+  /** Граница AI-контекста для compact-разделителя: сообщения с createdAt
+   *  больше этого значения попадают в live-историю, меньшие — отсечены
+   *  резюме. Вынесена отдельно от createdAt, чтобы плашка стояла В КОНЦЕ
+   *  ленты (там, где смотрит пользователь), а не над последними сообщениями.
+   *  undefined у старых разделителей → границей служит их createdAt. */
+  compactBoundaryAt?: number
   /** Полная длительность ответа (мс от начала запроса до завершения стрима/агента).
    *  Заполняется только у assistant-сообщений; для user/system — undefined. */
   durationMs?: number

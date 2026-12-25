@@ -1,6 +1,8 @@
 import type { BrowserWindow } from 'electron'
 import { v4 as uuid } from 'uuid'
 import { deleteMessageById } from '../../core/db'
+import { getDB } from '../../core/db/handle'
+import type { TrimmedMessageSnapshot } from '../../core/db/compactHistory'
 import { updateMessageToolSteps } from '../../core/db/messages'
 import { IPC_EVENTS } from '../../shared/constants'
 import type { Message } from '../../shared/types'
@@ -23,7 +25,13 @@ export function createCompactDivider(chatId: string, opts: {
   tokensBefore: number
   tokensAfter: number
   summaryContent: string
+  /** Позиция плашки В ЛЕНТЕ (createdAt). По умолчанию — «сейчас». */
   createdAt?: number
+  /**
+   * Граница AI-контекста: live-история = сообщения с createdAt > boundaryAt.
+   * Не задана → границей служит createdAt (старое поведение, для legacy-пути).
+   */
+  boundaryAt?: number
   /** Пометка ручного /compact: 'last' | 'full', при фокусе — 'last + фокус'. */
   modeLabel?: string
   /**
@@ -52,7 +60,26 @@ export function createCompactDivider(chatId: string, opts: {
       tokensAfter: opts.tokensAfter,
       tokensSaved,
     },
+    ...(opts.boundaryAt != null ? { compactBoundaryAt: opts.boundaryAt } : {}),
   }
+}
+
+/**
+ * createdAt для плашки в ленте: строго после последнего сообщения чата.
+ *
+ * Раньше разделитель ставился на границу middle|tail — то есть НАД последними
+ * сообщениями (там, где сохранённый хвост), и пользователь его не видел.
+ * Теперь плашка всегда последняя в ленте, а отсечка контекста живёт в
+ * compactBoundaryAt. MAX(created_at)+1 — чтобы при совпадении миллисекунд
+ * (светлая очистка + полное сжатие подряд) порядок остался детерминированным.
+ */
+export function chatFeedTailAt(chatId: string): number {
+  let last = 0
+  try {
+    const row = getDB().prepare('SELECT MAX(created_at) AS mx FROM messages WHERE chat_id = ?').get(chatId) as { mx: number | null } | undefined
+    last = row?.mx ?? 0
+  } catch { /* БД ещё не поднята (тесты/превью) — просто «сейчас» */ }
+  return Math.max(Date.now(), last + 1)
 }
 
 export function emitChatCompacted(win: BrowserWindow | null, payload: {
@@ -61,9 +88,85 @@ export function emitChatCompacted(win: BrowserWindow | null, payload: {
   removedCount: number
   tokensBefore: number
   tokensAfter: number
-  trigger: 'auto' | 'manual'
+  trigger: 'auto' | 'manual' | 'restore'
+  /**
+   * Вид сжатия. 'light' — очистка инструментов без AI-резюме: в контексте
+   * ничего не выпадает, меняются только содержимые tool-результатов.
+   * Не задано → полная компакция (как раньше).
+   */
+  kind?: 'full' | 'light'
 }): void {
   win?.webContents.send(IPC_EVENTS.CHAT_COMPACTED, { ...payload, ts: Date.now() })
+}
+
+// ─── Лёгкая очистка инструментов: плашка в ленте ─────────────────────────────
+// Плашка лёгкой очистки — тот же system-разделитель (role='system',
+// slashCommand.name='compact'), чтобы UI рисовал её ровно так же, как
+// разделитель сжатия: иконка, текст со статистикой, кнопка «Вернуть контекст».
+// НО она НЕ является границей live-истории: args начинается с 'light' — по
+// нему getMessagesAfterLatestCompact (и getLiveMessages) отличают её от
+// divider'а полной компакции. Иначе плашка «сдвинула» бы границу и весь
+// диалог выпал бы из контекста модели.
+//
+//   'light'      — ручной `/compact light`: плашка видна всегда;
+//   'light-auto' — первая ступень автосжатия: скрывается вместе с остальными
+//                  результатами автосжатия (showCompactResult=false).
+export const LIGHT_DIVIDER_ARGS = 'light'
+export const LIGHT_AUTO_DIVIDER_ARGS = 'light-auto'
+
+export function isCompactDividerMessage(message: Message): boolean {
+  return message.role === 'system' && message.slashCommand?.name === 'compact'
+}
+
+/** Плашка лёгкой очистки инструментов (не граница live-истории). */
+export function isLightCleanupDivider(message: Message): boolean {
+  return isCompactDividerMessage(message) && (message.slashCommand?.args ?? '').startsWith(LIGHT_DIVIDER_ARGS)
+}
+
+/**
+ * Граница live-истории: divider полной компакции. Синтетический индикатор
+ * «идёт сжатие» (args='pending') и плашка лёгкой очистки ('light'/'light-auto')
+ * в неё не входят — они ничего не убирают из контекста.
+ */
+export function isCompactBoundaryDivider(message: Message): boolean {
+  if (!isCompactDividerMessage(message)) return false
+  const args = message.slashCommand?.args ?? ''
+  return args !== 'pending' && !args.startsWith(LIGHT_DIVIDER_ARGS)
+}
+
+/**
+ * Разделитель лёгкой очистки: «свёрнуто N результатов инструментов,
+ * X→Y токенов». Резюме не пишется (compactSummary отсутствует) → у плашки
+ * нет кнопки «Развернуть», но есть статистика и откат.
+ */
+export function createLightCleanupDivider(chatId: string, opts: {
+  collapsedCount: number
+  tokensBefore: number
+  tokensAfter: number
+  /** Кто инициировал: ручной режим виден всегда, авто — по showCompactResult. */
+  trigger?: 'auto' | 'manual'
+  createdAt?: number
+}): Message {
+  const tokensSaved = Math.max(0, opts.tokensBefore - opts.tokensAfter)
+  const content = `Результаты инструментов очищены • свёрнуто ${opts.collapsedCount} • ${fmtTokensK(opts.tokensBefore)}→${fmtTokensK(opts.tokensAfter)} токенов • сэкономлено ~${fmtTokensK(tokensSaved)}`
+  return {
+    id: uuid(),
+    chatId,
+    role: 'system',
+    content,
+    createdAt: opts.createdAt ?? Date.now(),
+    isPinned: 0,
+    slashCommand: {
+      name: 'compact',
+      args: opts.trigger === 'auto' ? LIGHT_AUTO_DIVIDER_ARGS : LIGHT_DIVIDER_ARGS,
+    },
+    compactStats: {
+      removedCount: opts.collapsedCount,
+      tokensBefore: opts.tokensBefore,
+      tokensAfter: opts.tokensAfter,
+      tokensSaved,
+    },
+  }
 }
 
 /**
@@ -119,37 +222,43 @@ export function deleteMiddleMessagesFromDB(history: Message[], keepFirst: number
  */
 // Legacy in-memory filter for caller-owned ephemeral histories (side/incognito).
 // Keep its divider boundary semantics while applying context visibility.
+// Плашка лёгкой очистки (args='light') в историю не идёт, но и границей НЕ
+// является — она ничего не убирает из контекста.
 export function getLiveMessages(history: Message[]): Message[] {
   let latestDividerAt = -Infinity
   for (const message of history) {
-    if (message.role === 'system' && message.slashCommand?.name === 'compact') {
-      latestDividerAt = Math.max(latestDividerAt, message.createdAt)
+    if (isCompactBoundaryDivider(message)) {
+      // Граница контекста — compactBoundaryAt; у старых разделителей её нет,
+      // и границей служит их created_at (позиция в ленте тогда совпадала).
+      latestDividerAt = Math.max(latestDividerAt, message.compactBoundaryAt ?? message.createdAt)
     }
   }
   return history.filter(message =>
-    !(message.role === 'system' && message.slashCommand?.name === 'compact')
+    !isCompactDividerMessage(message)
     && message.createdAt > latestDividerAt,
   )
 }
 
 /**
- * createdAt для divider'а ручного /compact.
+ * Граница AI-контекста для divider'а /compact (поле compactBoundaryAt).
  *
- * Divider — это граница AI-контекста: getMessagesAfterLatestCompact берёт
- * сообщения с created_at > divider.created_at. Значит divider обязан стоять
- * ровно ПЕРЕД сохранённым tail'ом (createdAt первого tail Message − 1) —
- * как в авто-компакции внутри runChatSend. Если поставить его на Date.now()
- * (как было раньше), из live-подмножества выпадает и tail, который
+ * Live-история = сообщения с createdAt > границы, поэтому граница обязана
+ * стоять ровно ПЕРЕД сохранённым tail'ом (createdAt первого tail Message − 1).
+ * Если взять вместо неё «сейчас», из live-подмножества выпадает tail, который
  * applyRollingWindowAsync только что сохранил, причём в summary он тоже не
  * попадает (middle его исключает) — последние сообщения исчезают из контекста
  * модели молча.
  *
- * Tail теперь выбирается по целым Message (сегментам), поэтому boundary всегда
+ * ВАЖНО: это НЕ позиция плашки в ленте. Плашку ставит chatFeedTailAt (конец
+ * переписки), иначе разделитель висел бы над последними сообщениями, где
+ * пользователь его не видит.
+ *
+ * Tail выбирается по целым Message (сегментам), поэтому граница всегда
  * совпадает с первым tail-Message: округления вверх (и дублирования
  * «часть хода в summary И в live») больше не возникает.
  *
- * Пустой tail (история из одного сообщения) — divider уходит в конец ленты:
- * сохранять нечего, всё ушло в summary.
+ * Пустой tail (история из одного сообщения) — сохранять нечего, всё ушло
+ * в summary, граница уходит в «сейчас».
  */
 export function compactDividerCreatedAt(tail: ChatMessage[], liveMessages: Message[]): number {
   const firstTailMsgId = tail.find(m => m.messageId)?.messageId
@@ -193,13 +302,35 @@ export function applyToolTrimToSteps(
  * дёргает saved-callback → invalidateHistoryCache → следующий запрос перечитает
  * уже ужатые шаги. Возвращает кол-во обновлённых Message.
  */
+export interface PersistedTailTrim {
+  /** Сколько Message обновлено. */
+  count: number
+  /** Снимок прежних значений — для отката сжатия (chat_compact_history). */
+  snapshots: TrimmedMessageSnapshot[]
+}
+
 export function persistTailToolTrim(tailMessages: ChatMessage[], liveMessages: Message[]): number {
+  return persistTailToolTrimWithSnapshot(tailMessages, liveMessages).count
+}
+
+/**
+ * То же, что persistTailToolTrim, но возвращает снимки прежних tool_steps —
+ * без них откат сжатия не мог бы вернуть ужатые tool-результаты обратно.
+ *
+ * `synthesizedContent` (суффикс `[History: …]` у старых analyze_image,
+ * синтетический «нет результата» у битой итерации) в БД НЕ пишется: это
+ * текст, дорисованный рендерером истории, а не реальный tool-результат.
+ * Раньше он затирал оригинал в tool_steps и дублировался при каждом
+ * повторном сжатии.
+ */
+export function persistTailToolTrimWithSnapshot(tailMessages: ChatMessage[], liveMessages: Message[]): PersistedTailTrim {
   // Ужатые содержимые, сгруппированные по родительскому Message:
   // messageId → (callId → ужатый content)
   const edits = new Map<string, Map<string, string>>()
   for (const cm of tailMessages) {
     if (cm.role !== 'tool' || !cm.messageId || !cm.tool_call_id) continue
     if (typeof cm.content !== 'string') continue
+    if (cm.synthesizedContent) continue
     let byCall = edits.get(cm.messageId)
     if (!byCall) {
       byCall = new Map()
@@ -207,10 +338,10 @@ export function persistTailToolTrim(tailMessages: ChatMessage[], liveMessages: M
     }
     byCall.set(cm.tool_call_id, cm.content)
   }
-  if (edits.size === 0) return 0
+  if (edits.size === 0) return { count: 0, snapshots: [] }
 
   const rowsById = new Map(liveMessages.map(m => [m.id, m]))
-  let updated = 0
+  const snapshots: TrimmedMessageSnapshot[] = []
   for (const [msgId, trimByCallId] of edits) {
     const row = rowsById.get(msgId)
     if (!row?.toolSteps?.length) continue
@@ -218,9 +349,14 @@ export function persistTailToolTrim(tailMessages: ChatMessage[], liveMessages: M
     // бы других потребителей кэша.
     const cloned = JSON.parse(JSON.stringify(row.toolSteps)) as NonNullable<Message['toolSteps']>
     if (applyToolTrimToSteps(cloned, trimByCallId)) {
+      // Снимок делаем ДО записи: это единственная копия оригиналов.
+      snapshots.push({
+        id: msgId,
+        toolSteps: JSON.parse(JSON.stringify(row.toolSteps)),
+        iterations: row.iterations ? JSON.parse(JSON.stringify(row.iterations)) : null,
+      })
       updateMessageToolSteps(msgId, cloned, row.iterations)
-      updated++
     }
   }
-  return updated
+  return { count: snapshots.length, snapshots }
 }

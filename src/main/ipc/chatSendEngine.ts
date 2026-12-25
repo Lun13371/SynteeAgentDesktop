@@ -63,7 +63,7 @@ import { getMessagesAfterLatestCompactCached } from './historyCache'
 import { buildContextHistory, countToolCalls, formatReplyQuote } from './chatContextHelpers'
 import { buildContextUsagePayload, type ContextUsageBreakdown, type ContextUsagePayload } from '../../shared/contextUsage'
 import { rememberContextUsage } from './contextUsageCache'
-import { scheduleSmartCompact } from './chatCompactRun'
+import { scheduleSmartCompact, yieldCompactSlotForSend } from './chatCompactRun'
 import { slimMessageForUI } from './slimMessages'
 import { log, withLogPrivacy } from '../../core/logger'
 import { perfMark, perfEvent, perfPhaseAsync } from '../../core/performanceDiagnostics'
@@ -375,13 +375,27 @@ async function runChatSendScoped(
 
     const assistantsSettingsSnapshot = getAssistantsSettings()
     const calibration = calibrationKey(mainAssignment?.providerId, mainAssignment?.modelId)
+    // ── Один движок сжатия ────────────────────────────────────────────────
+    // Пока включено умное автосжатие (smartAutoCompact), этот (legacy) путь
+    // в pre-send ОТКЛЮЧЁН: две независимые компании сжатия на одном чате
+    // давали двойную работу и непредсказуемый учёт токенов — pre-send резал
+    // историю по 85% окна СЫРОЙ оценки, а фон следом сжимал тем же по
+    // реальному замеру. Роль «когда сжимать» теперь одна: getCompactThresholds
+    // + scheduleSmartCompact после хода. Legacy остаётся рабочим для тех, у
+    // кого smart-режим выключен (и для incognito-чатов, куда фон не заходит).
+    const legacyRollingActive = ctxSettings.rollingEnabled
+      && !ctxSettings.smartAutoCompact
+      && rawHistory.length > 0
+    if (ctxSettings.rollingEnabled && ctxSettings.smartAutoCompact && rawHistory.length > 0) {
+      log('[chat:send] pre-send rolling window пропущен: включено умное автосжатие (chatId=%s)', params.chatId)
+    }
     // Repeated results should not trigger a paid automatic summary. Keep the
     // original history for the worker, which projects the final request itself.
-    const duplicateOnlyHistory = ctxSettings.rollingEnabled
+    const duplicateOnlyHistory = legacyRollingActive
       ? projectRequestHistory(rawHistory, assistantsSettingsSnapshot, calibration) : undefined
     let processedHistory = rawHistory
     let contextCompressed = false
-    if (ctxSettings.rollingEnabled && rawHistory.length > 0) {
+    if (legacyRollingActive) {
       const realContextWindow = getModelContextWindow(storeData)
       const rollingSettings = { ...ctxSettings, contextLimitTokens: realContextWindow }
 
@@ -3009,6 +3023,15 @@ export async function chatSendHandler(store: Store, mainWindow: IpcMainWindow, p
     // запуске (ниже) activeRuns.set может задержаться (runChatSend выполняется
     // синхронно только до первого await), а activeRunMeta устанавливается
     // синхронно тут — надёжный индикатор занятости слота.
+    //
+    // Фоновое (auto) сжатие НЕ заставляет сообщение ждать: пользователь важнее
+    // оптимизации. Прерываем его до коммита и ждём освобождения слота (с
+    // таймаутом) — иначе сообщение уходило в очередь и висело, пока модель
+    // дописывала резюме. Ручной /compact, наоборот, не трогаем: его запустил
+    // сам пользователь и ждёт результата.
+    if (compactRuns.has(params.chatId)) {
+      await yieldCompactSlotForSend(params.chatId)
+    }
     if (activeRuns.has(params.chatId) || activeRunMeta.has(params.chatId) || compactRuns.has(params.chatId)) {
       log('[chat:send] chatId=%s уже работает (или идёт сжатие) — ставим в очередь', params.chatId)
       emitRunStatus(win, params.chatId, 'queued', assistantMsgId)

@@ -39,6 +39,13 @@ function loadContextManager() {
         ROLLING_TRIGGER_PCT: 85,
       }
     }
+    if (resolved.endsWith('context/summaryQuality')) {
+      const sqSrc = fs.readFileSync(path.join(root, 'src/core/context/summaryQuality.ts'), 'utf8')
+      const sqJs = ts.transpileModule(sqSrc, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
+      const sqModule = { exports: {} }
+      vm.runInNewContext(sqJs, { module: sqModule, exports: sqModule.exports, require: requireShim })
+      return sqModule.exports
+    }
     if (resolved.endsWith('tokens/modelCatalog')) return { getCatalogModel: () => undefined }
     if (resolved.endsWith('tokens/ModelContextLimits')) return { getContextLimit: () => 200000 }
     if (resolved.endsWith('shared/data/builtinModels')) return { BUILTIN_MODELS: [] }
@@ -80,31 +87,75 @@ const aAgent = (text, nTools, resultChars = 50) => {
 
 // Окно 20k → бюджет хвоста = max(3000, 10%) = 3000 токенов (12000 символов).
 const SETTINGS = { rollingKeepFirst: 2, rollingKeepLast: 20, rollingTriggerPct: 85, contextLimitTokens: 20000 }
-const SUMMARY = '## Active Task — ## Goal — ## Completed — ## Remaining Work —'
+const GOOD_SUMMARY = [
+  '## Active Task',
+  'Проверить сжатие контекста: свежий хвост сохранён, старая история в резюме.',
+  '',
+  '## Goal',
+  'Прогон юнит-тестов компакции.',
+  '',
+  '## User Constraints',
+  '— тестовые данные, ограничений нет.',
+  '',
+  '## Completed',
+  'Собрана история сообщений и вызвана компакция.',
+  '',
+  '## Key Decisions',
+  'Хвост — 10% окна контекста; резюме проверяется на качество.',
+  '',
+  '## Relevant Files',
+  'src/core/context/contextManager.ts',
+  '',
+  '## Remaining Work',
+  'Проверить результат сжатия и хвост.',
+  '',
+  '## In Progress',
+  '—',
+].join('\n')
+const SUMMARY = GOOD_SUMMARY
 const smart = (messages, settings, summaryFn, prevSummary) =>
   applyRollingWindowAsync(messages, settings ?? SETTINGS, summaryFn, prevSummary, true, 'smart')
 
 // ── getCompactThresholds ────────────────────────────────────────────────────
 
-test('пороги: min(50%,150k) / min(65%,200k) / min(70%,250k)', () => {
+test('пороги: 50%/220k · 60%/280k · light 70%/200k · auto 80%/500k', () => {
   const j = (t) => JSON.stringify(t)
-  assert.equal(j(getCompactThresholds(1_000_000, {})), j({ recommendAt: 150000, repeatAt: 200000, autoAt: 250000 }))
-  assert.equal(j(getCompactThresholds(200_000, {})), j({ recommendAt: 100000, repeatAt: 130000, autoAt: 140000 }))
-  assert.equal(j(getCompactThresholds(128_000, {})), j({ recommendAt: 64000, repeatAt: 83200, autoAt: 89600 }))
+  // 1M-окно: рекомендация 220k (20%), повтор 280k, тихая чистка инструментов
+  // 200k (успевает РАНЬШЕ карточки), полное сжатие 500k.
+  assert.equal(j(getCompactThresholds(1_000_000, {})), j({ recommendAt: 220000, repeatAt: 280000, lightAt: 200000, autoAt: 500000 }))
+  assert.equal(j(getCompactThresholds(200_000, {})), j({ recommendAt: 100000, repeatAt: 120000, lightAt: 140000, autoAt: 160000 }))
+  assert.equal(j(getCompactThresholds(128_000, {})), j({ recommendAt: 64000, repeatAt: 76800, lightAt: 89600, autoAt: 102400 }))
+})
+
+test('пороги: рекомендация выше «пола» контекста после сжатия', () => {
+  // «Пол» после сжатия = системный промпт + схемы тулов + резюме + свежий
+  // хвост ≈ 150-160k. Если recommendAt ниже, карточка «Контекст заполнен»
+  // возвращается сразу после каждого сжатия, хотя сжимать уже нечего.
+  const POST_COMPACT_FLOOR = 165_000
+  for (const window of [500_000, 1_000_000, 1_100_000]) {
+    const t = getCompactThresholds(window, {})
+    assert.ok(t.recommendAt > POST_COMPACT_FLOOR, `${window}: recommendAt=${t.recommendAt} должен быть выше пола`)
+    assert.ok(t.recommendAt <= 220_000, `${window}: потолок рекомендации не должен разгоняться`)
+    assert.ok(t.repeatAt <= 280_000)
+    // Тихая бесплатная ступень отрабатывает раньше карточки.
+    assert.ok(t.lightAt <= t.recommendAt, `${window}: lightAt=${t.lightAt} должен идти до рекомендации`)
+    assert.ok(t.lightAt < t.autoAt)
+  }
 })
 
 test('пороги: валидные переопределения учитываются', () => {
   const t = getCompactThresholds(200_000, { compactRecommendTokens: 90_000, compactAutoTokens: 180_000 })
   assert.equal(t.recommendAt, 90000)
   assert.equal(t.autoAt, 180000)
-  assert.ok(t.recommendAt < t.repeatAt && t.repeatAt < t.autoAt)
+  assert.equal(t.lightAt, 140000, 'light — авто-ступень, ручной порог её не сдвигает')
+  assert.ok(t.recommendAt < t.repeatAt && t.repeatAt < t.lightAt && t.lightAt < t.autoAt)
 })
 
 test('пороги: мусорные переопределения (0/NaN/отрицательные) → авто', () => {
   for (const bad of [0, -1, NaN, undefined, null, 'x']) {
     assert.equal(
       JSON.stringify(getCompactThresholds(200_000, { compactRecommendTokens: bad, compactAutoTokens: bad })),
-      JSON.stringify({ recommendAt: 100000, repeatAt: 130000, autoAt: 140000 }),
+      JSON.stringify({ recommendAt: 100000, repeatAt: 120000, lightAt: 140000, autoAt: 160000 }),
       `override=${String(bad)}`,
     )
   }
@@ -113,11 +164,12 @@ test('пороги: мусорные переопределения (0/NaN/от�
 test('пороги: переопределения сверх окна клампятся, порядок сохраняется', () => {
   const big = getCompactThresholds(200_000, { compactRecommendTokens: 900_000, compactAutoTokens: 900_000 })
   assert.ok(big.recommendAt <= 200_000 && big.autoAt <= 200_000)
-  assert.ok(big.recommendAt < big.repeatAt && big.repeatAt < big.autoAt)
+  assert.ok(big.recommendAt < big.repeatAt && big.repeatAt < big.lightAt && big.lightAt < big.autoAt)
 
   const reversed = getCompactThresholds(200_000, { compactRecommendTokens: 190_000, compactAutoTokens: 100_000 })
   assert.ok(reversed.recommendAt < reversed.repeatAt, `${reversed.recommendAt} < ${reversed.repeatAt}`)
-  assert.ok(reversed.repeatAt < reversed.autoAt, `${reversed.repeatAt} < ${reversed.autoAt}`)
+  assert.ok(reversed.repeatAt < reversed.lightAt, `${reversed.repeatAt} < ${reversed.lightAt}`)
+  assert.ok(reversed.lightAt < reversed.autoAt, `${reversed.lightAt} < ${reversed.autoAt}`)
   assert.ok(reversed.autoAt <= 200_000)
 })
 
@@ -150,14 +202,14 @@ test('smart: хвост — целые свежие обмены, всё ста�
   assert.doesNotMatch(captured, /вопрос 3/, 'свежий обмен не суммаризуется')
 })
 
-test('smart: tail не мутируется и не тримится (БД перезагрузит историю)', async () => {
-  // Два старых обмена (~4000 ток каждый) + свежий мега-ход (~15000 ток):
-  // middle — заметная доля контекста, поэтому гейты пропускают сжатие.
+test('smart: свежий мега-ход ужимает старые tool-результаты хвоста, последние 8 — дословно', async () => {
+  // Два старых обмена (~4000 ток каждый) + свежий мега-ход на 10 tool-результатов
+  // по 6000 символов (~15000 ток при бюджете хвоста 3000) — «сжатие этапов
+  // внутри огромного агентского хода» (P2).
   const stale = [
     ...u('старый вопрос ' + 'a'.repeat(11800)), ...aText('старый ответ ' + 'b'.repeat(3900)),
     ...u('ещё вопрос ' + 'a'.repeat(11800)), ...aText('ещё ответ ' + 'b'.repeat(3900)),
   ]
-  // Мега-ход: 10 tool-результатов по 6000 символов — обычный режим их бы ужал.
   const fresh = [...u('сделай задачу'), ...aAgent('поехали', 10, 6000)]
   const history = [...stale, ...fresh]
   const before = history.map(m => m.content)
@@ -165,8 +217,11 @@ test('smart: tail не мутируется и не тримится (БД пе�
   const result = await smart(history, SETTINGS, async () => SUMMARY)
 
   assert.equal(result.compressed, true)
-  assert.equal(result.trimmedToolResults, 0)
-  assert.equal(JSON.stringify(result.messages.map(m => m.content)), JSON.stringify(fresh.map(m => m.content)))
+  assert.ok(result.trimmedToolResults > 0, 'старые tool-результаты хвоста ужаты')
+  const tools = result.messages.filter(m => m.role === 'tool')
+  // свежие 8 — дословно, самые старые — укорочены
+  for (const m of tools.slice(-8)) assert.ok(m.content.length > 5000, 'свежий результат дословно')
+  for (const m of tools.slice(0, -8)) assert.ok(m.content.length < 2000, 'старый результат ужат')
   assert.equal(JSON.stringify(history.map(m => m.content)), JSON.stringify(before), 'вход не мутирован')
 })
 
@@ -235,7 +290,9 @@ test('smart: пустое/заглушечное резюме → отказ', a
 test('smart: неправдоподобное резюме (регургитация) → отказ', async () => {
   const history = twoExchanges()
   // middle ~3000 токенов; резюме почти того же размера — это не сжатие.
-  const result = await smart(history, SETTINGS, async () => 'x'.repeat(11000))
+  // Сырой ответ модели — валидный шаблон, но размером почти с middle.
+  const huge = GOOD_SUMMARY + '\n\n## Completed\n' + 'x'.repeat(11000)
+  const result = await smart(history, SETTINGS, async () => huge)
   assert.equal(result.compressed, false)
   assert.equal(result.skipReason, 'summary-implausible')
 })

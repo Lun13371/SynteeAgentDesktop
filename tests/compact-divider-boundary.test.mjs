@@ -90,7 +90,12 @@ test('manual chat:compact handler places the divider through the boundary helper
   const start = runSource.indexOf('const divider = createCompactDivider(')
   assert.ok(start >= 0, 'createCompactDivider call not found in chatCompactRun.ts')
   const slice = runSource.slice(start, runSource.indexOf('const db = getDB()', start))
-  assert.match(slice, /createdAt: compactDividerCreatedAt\(result\.messages, liveMessages\)/)
+  // liveMessages берётся из единого замера (chatContextMeasure): граница
+  // divider'а + скрытые сообщения + настройки источников контекста.
+  // Граница AI-контекста идёт в boundaryAt (compactBoundaryAt), а createdAt —
+  // это позиция плашки в ленте (конец переписки, chatFeedTailAt).
+  assert.match(slice, /boundaryAt: compactDividerCreatedAt\(result\.messages, measured\.liveMessages\)/)
+  assert.match(slice, /createdAt: chatFeedTailAt\(chatId\)/)
   assert.doesNotMatch(slice, /createdAt: Date\.now\(\)/)
   // И хендлер обязан делегировать в общую реализацию.
   const handlerStart = chatSource.indexOf("ipcMain.handle('chat:compact'")

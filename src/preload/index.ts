@@ -682,16 +682,34 @@ const synteeAPI = {
     // dividerMessageId, mode, focus } для toast'а. При активном чате / пустом
     // чате — { error: string }.
     compact: (chatId: string, args?: string) => ipcRenderer.invoke('chat:compact', chatId, args),
-    // Отмена ручной /compact по Stop-кнопке. Прерывает LLM-стрим резюме
-    // БЕЗ применения частичного результата к чату (summary/divider не
-    // пишутся). Возвращает { cancelled: boolean }.
+    // «Умная» кнопка «Сжать сейчас»: main сам выбирает ступень по замеру
+    // контекста (чистка инструментов → при необходимости smart-компакция с
+    // резюме). Возвращает тот же результат, что и chat:compact.
+    compactSuggested: (chatId: string) => ipcRenderer.invoke('chat:compactSuggested', chatId),
+    // Отмена идущего сжатия (Stop, карточка-напоминание, индикатор). Прерывает
+    // LLM-стрим резюме БЕЗ применения частичного результата (summary/divider не
+    // пишутся). Возвращает { cancelled, runId?, reason? }: reason='saving' —
+    // отмена опоздала (идёт коммит), прерывать транзакцию нельзя.
     compactCancel: (chatId: string) => ipcRenderer.invoke('chat:compact:cancel', chatId),
-    // Умное автосжатие: { chatId, active } — фоновое сжатие началось/закончилось.
-    // Нужно для прогресса и кнопки «Отменить» (отмена — через compactCancel).
-    onSmartCompact: (cb: (data: { chatId: string; active: boolean }) => void) => {
-      const handler = (_: unknown, data: unknown) => cb(data as { chatId: string; active: boolean })
-      ipcRenderer.on('chat:smart-compact', handler)
-      return () => ipcRenderer.removeListener('chat:smart-compact', handler)
+    // Можно ли откатить конкретное сжатие (кнопка в разделителе).
+    compactCanRestore: (chatId: string, dividerMessageId: string) =>
+      ipcRenderer.invoke('chat:compact:canRestore', chatId, dividerMessageId) as Promise<boolean>,
+    // Вернуть контекст до сжатия: прежнее резюме, прежняя граница live-истории
+    // и ужатые tool-результаты. Возвращает обновлённую ленту сообщений.
+    compactRestore: (chatId: string, dividerMessageId?: string) =>
+      ipcRenderer.invoke('chat:compact:restore', chatId, dividerMessageId),
+    /**
+     * Единое состояние операции сжатия (manual и auto — одинаково):
+     * приходит на входе, на каждой смене фазы и на выходе (active:false).
+     * Renderer не держит собственных догадок «идёт ли сжатие» — только
+     * отражает это событие, поэтому повторный клик больше не может стереть
+     * состояние чужой операции.
+     */
+    onCompactState: (cb: (data: import('../shared/compactState').CompactStatePayload) => void) => {
+      const handler = (_: unknown, data: unknown) =>
+        cb(data as import('../shared/compactState').CompactStatePayload)
+      ipcRenderer.on('chat:compact-state', handler)
+      return () => ipcRenderer.removeListener('chat:compact-state', handler)
     },
     // ── /fork — дублировать чат с этого места ──
     // Создаёт новый чат, копируя сообщения+working memory+summary+project.

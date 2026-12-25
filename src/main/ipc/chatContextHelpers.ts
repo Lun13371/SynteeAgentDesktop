@@ -110,7 +110,7 @@ export function messageToContextMessages(message: Message, includeTodo = true): 
   type Iteration = {
     textBefore?: string
     calls: Array<{ callId: string; toolName: string; toolArgs: Record<string, unknown> }>
-    results: Map<string, { content: string; success?: boolean; toolName?: string; imagePaths?: string[]; janitorProtected?: boolean }>
+    results: Map<string, { content: string; success?: boolean; toolName?: string; imagePaths?: string[]; janitorProtected?: boolean; synthesized?: boolean }>
   }
 
   const iterations: Iteration[] = []
@@ -159,11 +159,17 @@ export function messageToContextMessages(message: Message, includeTodo = true): 
         iterations.push(currentIter)
       }
       const callId = step.callId || pendingCall?.callId || `call_${iterations.length}_${currentIter.results.size}`
+      // Суффикс [History: …] — это ТЕКСТ ДЛЯ МОДЕЛИ, а не содержимое
+      // tool-результата. Помечаем synthesizedContent, чтобы персистентный трим
+      // tail'а не записал его в tool_steps: иначе он дублировался там при
+      // каждом повторном сжатии и оригинал в БД дрейфовал.
+      const historySuffix = step.toolName === 'analyze_image' && !step.imagePaths?.length && step.content?.includes('приложено к этому результату')
       currentIter.results.set(callId, {
-        content: step.toolName === 'analyze_image' && !step.imagePaths?.length && step.content?.includes('приложено к этому результату')
+        content: historySuffix
           ? `${step.content}\n[History: this old tool record contains only text; the image is NOT attached. Call analyze_image again if pixels are needed.]`
           : step.content || '',
         success: step.success,
+        synthesized: historySuffix,
         janitorProtected: !!message.isPinned || step.success === false
           || !!(step.diff || step.imageUrl || step.imagePaths?.length || step.visualAnalysis),
         imagePaths: step.imagePaths,
@@ -250,8 +256,10 @@ export function messageToContextMessages(message: Message, includeTodo = true): 
         result.push({
           role: 'tool',
           content: `[No result was captured for this tool call — it was likely interrupted or failed before a result was saved. Do not retry blindly: check the current state of the file/project first.]`,
-          tool_call_id: call.callId,
+          // Синтетический текст: в БД такого tool_result'а нет и быть не должно.
+          synthesizedContent: true,
           janitorProtected: true,
+          tool_call_id: call.callId,
           name: call.toolName,
         })
       }
@@ -306,6 +314,7 @@ export function messageToContextMessages(message: Message, includeTodo = true): 
       result.push({
         role: 'tool',
         content: toolResult.content ?? '',
+        ...(toolResult.synthesized ? { synthesizedContent: true } : {}),
         ...(toolResult.janitorProtected ? { janitorProtected: true } : {}),
         ...(toolResult.imagePaths?.length ? { imagePaths: toolResult.imagePaths } : {}),
         tool_call_id: call.callId,
@@ -336,7 +345,11 @@ export function buildContextHistory(messages: Message[]): ChatMessage[] {
   }
   return messages.flatMap((message, index) =>
     messageToContextMessages(message, index === latestTodo)
-      .map(entry => ({ ...entry, messageId: message.id })),
+      // sourceRole — роль РЕАЛЬНОГО Message из БД. Один Message может
+      // развернуться в несколько ChatMessage (tool-раунды, §steer-реплики
+      // с ролью 'user', todo-маркеры), поэтому по `role` нельзя понять,
+      // где начинается новый обмен. См. ChatMessage.sourceRole.
+      .map(entry => ({ ...entry, messageId: message.id, sourceRole: message.role })),
   )
 }
 

@@ -15,6 +15,19 @@ import { readCompactPrefs } from '../../../utils/compactThresholds'
 // разделители при скролле — без кэша каждый remount дёргал IPC canRedo.
 // Инвалидируется целиком при chat:rewound (событие редкое).
 const redoStatusCache = new Map<string, boolean>()
+// Кэш «можно ли откатить сжатие» (chat_compact_history в main). Тот же приём:
+// разделители перемонтируются при скролле, без кэша каждый remount дёргал IPC.
+// Инвалидируется целиком после любого сжатия/отката.
+const restoreStatusCache = new Map<string, boolean>()
+let restoreCacheSubscribed = false
+/** Одна подписка на всё окно: любое сжатие/откат меняет доступность отката. */
+function ensureRestoreCacheSubscription(): void {
+  if (restoreCacheSubscribed) return
+  restoreCacheSubscribed = true
+  try {
+    window.syntee.on('chat:compacted', () => { restoreStatusCache.clear() })
+  } catch { /* preload недоступен (тесты/SSR) — кэш просто живёт до перезагрузки */ }
+}
 
 // Компактный формат кол-ва символов live-резюме: 850 → «850», 12340 → «12.3k».
 function fmtChars(n: number): string {
@@ -43,14 +56,27 @@ export function SystemDivider({ message, isRewind, isCompact, isCompacting, time
 }) {
   const [canRedo, setCanRedo] = useState(false)
   const [redoing, setRedoing] = useState(false)
+  // Начальное значение берём из кэша сразу в инициализаторе состояния: так
+  // эффект не делает синхронный setState (правило set-state-in-effect), а
+  // remount разделителя при скролле по-прежнему не дёргает IPC.
+  const [canRestore, setCanRestore] = useState(() => {
+    if (!isCompact || !message.chatId) return false
+    return restoreStatusCache.get(`${message.chatId}:${message.id}`) ?? false
+  })
+  const [restoring, setRestoring] = useState(false)
   const [expanded, setExpanded] = useState(false)
   // showCompactResult=false скрывает ТОЛЬКО результат автоматического сжатия
   // (smart/auto). Ручной /compact остаётся видимым всегда, а из БД ничего не
   // удаляется: разделитель — граница middle|tail, без него лента «рвётся».
   const contextSettingsRaw = useSettingsStore(s => s.settings.contextSettings)
   const showCompactResult = readCompactPrefs(contextSettingsRaw).showCompactResult
+  const compactArgs = message.slashCommand?.args ?? ''
+  // Плашка лёгкой очистки инструментов ('light' — ручная, 'light-auto' — первая
+  // ступень автосжатия). Границей истории она не является, но рисуется тем же
+  // разделителем со статистикой и кнопкой отката.
+  const lightDivider = message.slashCommand?.name === 'compact' && compactArgs.startsWith('light')
   const autoCompactResult = message.slashCommand?.name === 'compact'
-    && (message.slashCommand?.args === 'smart' || message.slashCommand?.args === 'auto')
+    && (compactArgs === 'smart' || compactArgs === 'auto' || compactArgs === 'light-auto')
   const hideCompactResult = autoCompactResult && !showCompactResult
   // Перемер ряда виртуализатора после settle. Анимация height:0→'auto' ниже
   // может оставить в кэше промежуточную высоту → следующий ряд налезает на этот.
@@ -114,6 +140,52 @@ export function SystemDivider({ message, isRewind, isCompact, isCompacting, time
     if (!message.chatId) return
     window.syntee.chat.compactCancel(message.chatId).catch(() => {})
   }, [message.chatId])
+
+  // ── Откат сжатия ────────────────────────────────────────────────────────
+  // Сообщения при сжатии не удаляются, поэтому «Вернуть контекст» возвращает
+  // прежнее резюме, прежнюю границу live-истории и ужатые tool-результаты.
+  // Доступность спрашиваем у main (там chat_compact_history) и кэшируем:
+  // виртуализатор монтирует/демонтирует разделители при скролле.
+  useEffect(() => {
+    // Ранний выход без setState: состояние привязано к конкретному сообщению
+    // (компонент не переиспользуется между id), а в рендере кнопка и так под
+    // условием isCompact — «протухшее» true показать нечего.
+    if (!isCompact || !message.chatId || !message.compactSummary) return
+    ensureRestoreCacheSubscription()
+    let cancelled = false
+    const key = `${message.chatId}:${message.id}`
+    // Уже известно (кэш прочитан в инициализаторе состояния) — IPC не нужен.
+    if (restoreStatusCache.has(key)) return
+    window.syntee.chat.compactCanRestore(message.chatId, message.id).then((ok: boolean) => {
+      restoreStatusCache.set(key, !!ok)
+      if (!cancelled) setCanRestore(!!ok)
+    }).catch(() => { /* нет данных — кнопку не показываем */ })
+    return () => { cancelled = true }
+  }, [isCompact, message.chatId, message.id, message.compactSummary])
+
+  const handleRestore = useCallback(async () => {
+    if (!message.chatId || restoring) return
+    const confirmed = window.confirm(
+      lightDivider
+        ? 'Вернуть результаты инструментов к состоянию до очистки?\n\n'
+          + 'Свёрнутые результаты инструментов вернутся как были. Сообщения не удаляются.'
+        : 'Вернуть контекст к состоянию до этого сжатия?\n\n'
+          + 'Резюме, граница истории и ужатые результаты инструментов вернутся как были. '
+          + 'Сообщения не удаляются.',
+    )
+    if (!confirmed) return
+    setRestoring(true)
+    try {
+      const res = await window.syntee.chat.compactRestore(message.chatId, message.id) as { error?: string }
+      if (res?.error) window.alert(res.error)
+      // Ленту перезагрузит событие chat:compacted (trigger='restore').
+    } catch (e) {
+      window.alert(String((e as Error)?.message ?? e))
+    } finally {
+      restoreStatusCache.clear()
+      setRestoring(false)
+    }
+  }, [message.chatId, message.id, restoring, lightDivider])
 
   // Скрываем результат автоматического сжатия целиком (не «свернуть»):
   // пользователь отключил показ, но boundary в БД остаётся.
@@ -181,6 +253,17 @@ export function SystemDivider({ message, isRewind, isCompact, isCompacting, time
           >
             <AppIcon name={expanded ? 'chevronUp' : 'chevronDown'} size="xs" />
             <span>{expanded ? 'Свернуть' : 'Развернуть'}</span>
+          </button>
+        )}
+        {isCompact && canRestore && (
+          <button
+            className="message-system-divider__restore"
+            onClick={handleRestore}
+            disabled={restoring}
+            title="Вернуть контекст к состоянию до этого сжатия (сообщения не удаляются)"
+          >
+            <AppIcon name="rewind" size="xs" animation={restoring ? 'spin' : 'none'} />
+            <span>{restoring ? 'Возвращаю…' : 'Вернуть контекст'}</span>
           </button>
         )}
         {isRewind && canRedo && (

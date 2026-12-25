@@ -172,6 +172,7 @@ test('per-provider context limits do not mix same-model IDs across assignments o
       GATEWAY_PROVIDER_ID: 'syntee-gateway',
       getGatewayModelsCache: () => [{ id: 'routed', contextWindow: 1_048_576 }],
     },
+    './summaryQuality': load('src/core/context/summaryQuality.ts', { '../tokens/usageTracker': usage }),
   })
   const store = {
     modelAssignments: [{ role: 'main', modelId: 'routed', providerId: 'syntee-gateway' }],

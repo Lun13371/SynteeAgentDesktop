@@ -129,6 +129,52 @@
   color: var(--text-primary);
 }
 
+/* ── Этапы сжатия: реальные фазы операции из main (без процентов) ───────── */
+.compact-reminder__steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.compact-reminder__step {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  line-height: 1.2;
+  color: var(--text-muted, var(--text-secondary));
+  transition: color .18s ease;
+}
+
+.compact-reminder__step-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--text-muted, var(--text-secondary)) 55%, transparent);
+  transition: background .18s ease, box-shadow .18s ease;
+}
+
+.compact-reminder__step--done {
+  color: var(--text-secondary);
+}
+
+.compact-reminder__step--done .compact-reminder__step-dot {
+  background: color-mix(in srgb, var(--accent) 70%, transparent);
+}
+
+.compact-reminder__step--active {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.compact-reminder__step--active .compact-reminder__step-dot {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
 @media (max-width: 720px) {
   .compact-reminder {
     width: calc(100% - 16px);

@@ -15,12 +15,28 @@ const compactionSource = fs.readFileSync(path.join(root, 'src/main/ipc/chatCompa
 const sendEngineSource = fs.readFileSync(path.join(root, 'src/main/ipc/chatSendEngine.ts'), 'utf8')
 const dbSource = fs.readFileSync(path.join(root, 'src/core/db/messages.ts'), 'utf8')
 
+/** Вырезает функцию по имени и снимает TS-аннотации (для vm-прогона). */
+function sliceFn(src, name) {
+  const start = src.indexOf(`export function ${name}(`)
+  assert.ok(start >= 0, `${name} not found in chatCompaction.ts`)
+  const end = src.indexOf('\n}', start) + 2
+  assert.ok(end > start)
+  return src.slice(start, end)
+    .replace(/^export function/, 'function')
+    .replace(/\(([A-Za-z_$][\w$]*): Message\)/g, '($1)')
+    .replace(/\): boolean \{/g, ') {')
+    .replace(/: Message\[\]/g, '')
+}
+
 function ephemeralFilter() {
-  const start = compactionSource.indexOf('export function getLiveMessages(')
-  const end = compactionSource.indexOf('\n}', start) + 2
-  assert.ok(start >= 0 && end > start)
-  const fn = compactionSource.slice(start, end).replace(/: Message\[\]/g, '')
-  return vm.runInNewContext(`(${fn.replace(/^export function getLiveMessages/, 'function')})`)
+  const prelude = [
+    "const LIGHT_DIVIDER_ARGS = 'light'",
+    sliceFn(compactionSource, 'isCompactDividerMessage'),
+    sliceFn(compactionSource, 'isLightCleanupDivider'),
+    sliceFn(compactionSource, 'isCompactBoundaryDivider'),
+    sliceFn(compactionSource, 'getLiveMessages'),
+  ].join('\n')
+  return vm.runInNewContext(`${prelude}\n;getLiveMessages`)
 }
 
 test('ephemeral history preserves passed messages and filters compact boundary', () => {
@@ -32,6 +48,15 @@ test('ephemeral history preserves passed messages and filters compact boundary',
     { id: 'current', role: 'user', createdAt: 4 },
   ]
   assert.deepEqual(Array.from(filter(msgs), m => m.id), ['tail', 'current'])
+
+  // Плашка лёгкой очистки инструментов (args='light') в историю не идёт, но и
+  // границей не является: весь диалог остаётся в контексте.
+  const withLight = [
+    { id: 'u1', role: 'user', createdAt: 1 },
+    { id: 'a1', role: 'assistant', createdAt: 2 },
+    { id: 'light', role: 'system', createdAt: 3, slashCommand: { name: 'compact', args: 'light' } },
+  ]
+  assert.deepEqual(Array.from(filter(withLight), m => m.id), ['u1', 'a1'])
 })
 
 test('persistent scoped SQL excludes just-saved current user and retains system rows with null name', () => {

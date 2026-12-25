@@ -11,8 +11,12 @@ export {
   truncateToTokensAsync, TOOL_SCHEMAS_OVERHEAD,
   getHardLimitTokens, getHardLimitTargetTokens, ROLLING_TRIGGER_PCT,
 } from '../tokens/usageTracker'
-import { estimateMessagesTokensAsync, truncateToTokensAsync } from '../tokens/usageTracker'
+import { estimateMessagesTokensAsync } from '../tokens/usageTracker'
 import { getCatalogModel } from '../tokens/modelCatalog'
+import {
+  carryOverUserConstraints, checkSummaryQuality, clipPreservingEdges, fitSummaryToBudgetAsync,
+  summaryBudgetTokens,
+} from './summaryQuality'
 
 // ─── ПОЛУЧЕНИЕ contextWindow ОТ АКТИВНОЙ МОДЕЛИ ──────────────────────────────
 // Единый источник истины — делегируем в ModelContextLimits
@@ -112,7 +116,12 @@ export interface ContextSettings {
   compactRelevance: boolean
   /** Порог «рекомендуется сжать», токены. 0 = авто (min(50%, 150k)). */
   compactRecommendTokens: number
-  /** Порог автосжатия, токены. 0 = авто (min(70%, 250k)). */
+  /**
+   * Порог ПОЛНОЙ авто-компакции (AI-резюме), токены.
+   * 0 = авто (min(80% окна, 500k)). Лёгкая очистка инструментов (без AI)
+   * идёт раньше — на lightAt = min(70%, 200k), и только если она не сняла
+   * давление, запускается полное сжатие.
+   */
   compactAutoTokens: number
 }
 
@@ -134,7 +143,7 @@ export const DEFAULT_CONTEXT_SETTINGS: ContextSettings = {
   showCompactResult: true,
   compactRelevance: true,
   compactRecommendTokens: 0,   // 0 = авто: min(50% окна, 150k)
-  compactAutoTokens: 0,        // 0 = авто: min(70% окна, 250k)
+  compactAutoTokens: 0,        // 0 = авто: min(80% окна, 500k)
 }
 
 export function getContextSettings(input: Record<string, unknown> | Partial<ContextSettings>): ContextSettings {
@@ -145,30 +154,50 @@ export function getContextSettings(input: Record<string, unknown> | Partial<Cont
   return { ...DEFAULT_CONTEXT_SETTINGS, ...saved }
 }
 
-// ─── Пороги умной компакции ───────────────────────────────────────────────────
-// Три ступени относительно окна модели, каждая с абсолютным потолком:
-//   recommend — «пора подумать о сжатии»:  min(50% окна, 150k)
-//   repeat    — «напомнить ещё раз»:       min(65% окна, 200k)
-//   auto      — «сжимать автоматически»:   min(70% окна, 250k)
-// Абсолютные потолки важны для моделей с 1M+ контекста: 70% от 1M = 700k —
-// это уже не «рабочий» контекст, а свалка, поэтому auto упирается в 250k.
+// ─── Пороги сжатия ───────────────────────────────────────────────────────────
+// Четыре ступени относительно окна модели, каждая с абсолютным потолком:
+//   recommend — «пора подумать о сжатии»:    min(50% окна, 220k)
+//   repeat    — «напомнить ещё раз»:         min(60% окна, 280k)
+//   light     — лёгкая очистка инструментов: min(70% окна, 200k)
+//   auto      — полная smart-компакция (AI): min(80% окна, 500k)
+//
+// Двухступенчатость: на light контекст чистится БЕЗ вызова суммаризатора
+// (повторы, перечитывания, устаревшие тяжёлые tool-результаты → резюме в
+// архиве), и только если после этого контекст всё ещё выше auto, запускается
+// полная smart-компакция с резюме. Раньше уже на 250k (1M-окно) сжималась
+// вся старая история — теперь на 1M-окне резюме пишется только с 500k.
+//
+// Абсолютные потолки важны для моделей с 1M+ контекста: 80% от 1M = 800k —
+// это уже не «рабочий» контекст, а свалка, поэтому auto упирается в 500k.
 // Переопределения пользователя (compactRecommendTokens / compactAutoTokens,
 // 0 = авто) валидируются: нечисловые/отрицательные → авто, слишком большие →
-// clamp по окну. Порядок recommend < repeat < auto сохраняется всегда,
-// насколько это позволяет окно.
+// clamp по окну. Ступени сжатия упорядочены light < auto, напоминания —
+// recommend < repeat; жёсткой связки «repeat < light» больше нет (см. ниже).
+//
+// Почему потолки напоминаний подняты (было 150k / 180k): «пол» контекста
+// после сжатия — системный промпт + схемы инструментов + резюме + свежий
+// хвост — это те же ~150-160k. Порог рекомендации оказывался НИЖЕ пола,
+// поэтому карточка «Контекст заполнен» возвращалась сразу после каждого
+// сжатия, хотя освобождать было нечего. Теперь на 1M-окне рекомендация
+// начинается с 220k (20%), а тихая бесплатная чистка инструментов остаётся
+// на 200k — то есть отрабатывает РАНЬШЕ карточки, как и должна.
 const COMPACT_RECOMMEND_PCT = 50
-const COMPACT_RECOMMEND_CAP = 150_000
-const COMPACT_REPEAT_PCT = 65
-const COMPACT_REPEAT_CAP = 200_000
-const COMPACT_AUTO_PCT = 70
-const COMPACT_AUTO_CAP = 250_000
+const COMPACT_RECOMMEND_CAP = 220_000
+const COMPACT_REPEAT_PCT = 60
+const COMPACT_REPEAT_CAP = 280_000
+const COMPACT_LIGHT_PCT = 70
+const COMPACT_LIGHT_CAP = 200_000
+const COMPACT_AUTO_PCT = 80
+const COMPACT_AUTO_CAP = 500_000
 
 export interface CompactThresholds {
   /** Порог, после которого пользователю показывается напоминание. */
   recommendAt: number
   /** Порог повторного напоминания (настойчивее). */
   repeatAt: number
-  /** Порог, после которого сжатие выполняется автоматически. */
+  /** Порог лёгкой очистки инструментов (janitor, без вызова AI). */
+  lightAt: number
+  /** Порог полной smart-компакции (резюме старой части истории). */
   autoAt: number
 }
 
@@ -185,22 +214,24 @@ export function getCompactThresholds(
   }
 
   let recommendAt = pick(settings.compactRecommendTokens, base(COMPACT_RECOMMEND_PCT, COMPACT_RECOMMEND_CAP))
-  let autoAt = pick(settings.compactAutoTokens, base(COMPACT_AUTO_PCT, COMPACT_AUTO_CAP))
-  // Порядок: recommend < repeat < auto. Если пользователь задал recommend и
-  // auto наоборот (или вплотную) — разводим их на минимальный зазор внутри
-  // окна, чтобы repeat вообще имел куда встать.
-  const gap = window >= 3 ? 1 : 0
-  if (autoAt - recommendAt < 2 * gap) {
-    autoAt = Math.min(window, recommendAt + 2 * gap)
-    if (autoAt - recommendAt < 2 * gap) recommendAt = Math.max(1, autoAt - 2 * gap)
-  }
+  const autoAt = pick(settings.compactAutoTokens, base(COMPACT_AUTO_PCT, COMPACT_AUTO_CAP))
+  const gap = window >= 4 ? 1 : 0
+  // Ступени втискиваются сверху вниз: light всегда < auto, recommend < repeat.
+  // Ручной порог auto ниже авто-значения не ломает порядок — он просто сдвигает
+  // младшие ступени вниз (как и раньше).
+  const below = (value: number, upper: number): number => Math.max(1, Math.min(value, upper - gap))
+  const lightAt = below(base(COMPACT_LIGHT_PCT, COMPACT_LIGHT_CAP), autoAt)
+  // Напоминание (repeat) НЕ обязано быть ниже тихой чистки инструментов: на
+  // больших окнах (500k+) бесплатная чистка успевает отработать раньше, чем
+  // вообще появляется карточка, — это правильный порядок «сначала бесплатно,
+  // потом спрашиваем». Связка «repeat < light» оставлена только для случая,
+  // когда repeat и так ниже light (малые окна и ручные пороги) — иначе она
+  // загоняла repeat под light и роняла recommend на «пол» контекста.
+  const repeatBase = below(base(COMPACT_REPEAT_PCT, COMPACT_REPEAT_CAP), autoAt)
+  const repeatAt = repeatBase > lightAt ? repeatBase : below(repeatBase, lightAt)
+  recommendAt = below(recommendAt, repeatAt)
 
-  // repeat — авто-значение, втиснутое строго между ними.
-  let repeatAt = base(COMPACT_REPEAT_PCT, COMPACT_REPEAT_CAP)
-  repeatAt = Math.min(repeatAt, autoAt - gap)
-  repeatAt = Math.max(repeatAt, recommendAt + gap)
-
-  return { recommendAt, repeatAt, autoAt }
+  return { recommendAt, repeatAt, lightAt, autoAt }
 }
 
 // ─── 1. TOOL RESULT TRUNCATION ───────────────────────────────────────────────
@@ -234,6 +265,20 @@ export interface ChatMessage {
    *  без удаления из БД: по tail-messageIds находим createdAt граничного
    *  Message и ставим divider.createdAt = boundary - 1. */
   messageId?: string
+  /**
+   * Роль исходного Message из БД. Отдельно от `role`, потому что одна запись
+   * ChatMessage может быть искусственной: §steer-реплики и todo-маркеры
+   * вставляются с ролью 'user' внутрь assistant-сообщения. Без этого признака
+   * smart-сжатие принимало такой сегмент за начало нового обмена и резало
+   * историю посреди одного хода агента.
+   */
+  sourceRole?: 'user' | 'assistant' | 'system' | 'tool'
+  /**
+   * Текст дорисован рендерером истории (например, суффикс `[History: …]` у
+   * старых analyze_image или синтетический «нет результата»). В БД такой
+   * content писаться НЕ должен — он не является реальным tool-результатом.
+   */
+  synthesizedContent?: boolean
   /** Anthropic extended thinking blocks (with signatures). Echoed back in
    *  subsequent rounds alongside tool_use — Anthropic API rejects the next
    *  request with 400 if thinking blocks are stripped from the assistant
@@ -282,7 +327,9 @@ function smartSummarizeToolResult(toolName: string, content: string): string {
   // read_file / read_files — файл + первые ~300 символов содержимого
   // (сигнатуры, импорты, структура — чтобы суммаризатор знал что в файле)
   if (toolName === 'read_file' || toolName === 'read_files') {
-    const fileMatch = content.match(/\[Файл: ([^\]|]+)/)
+    // Заголовки бывают и русские, и английские: раньше регулярка знала только
+    // «[Файл: …]», а «[File: …]» превращался в «?» — резюме теряло путь.
+    const fileMatch = content.match(/\[(?:Файл|File): ([^\]|]+)/)
     const totalMatch = content.match(/из (\d+) строк/)
     const file = fileMatch?.[1]?.trim() ?? '?'
     const total = totalMatch?.[1] ?? lines
@@ -312,12 +359,25 @@ function smartSummarizeToolResult(toolName: string, content: string): string {
     const snippet = body.slice(0, 200).replace(/\n/g, ' ').trim()
     return `[write_file] ${file} (${chars} симв): ${snippet}${body.length > 200 ? '…' : ''}`
   }
-  // run_command — exit code + последние ~300 символов (ошибки обычно в конце)
-  if (toolName === 'run_command') {
+  // run_command / execute_code — exit code + значимые строки ошибок + хвост.
+  // Раньше сводка брала только хвост: важно было начало ошибки (TS-код,
+  // файл:строка), а не последние 300 символов стека.
+  if (toolName === 'run_command' || toolName === 'execute_code') {
     const exitMatch = content.match(/\[exit: (\d+)\]/)
     const exitCode = exitMatch?.[1] ?? '?'
+    const errLines = content.split('\n')
+      .map(l => l.trim())
+      .filter(l => /\b(?:error|failed|exception|not found|не найден|cannot|traceback)\b/i.test(l))
+      .slice(0, 5)
+      .map(l => l.slice(0, 160))
+    const passed = content.match(/(\d+)\s+pass(?:ed)?\b/i)?.[0]
+    const failed = content.match(/(\d+)\s+fail(?:ed)?\b/i)?.[0]
+    const resultLine = passed || failed
+      ? `; итог: ${[passed, failed].filter(Boolean).join(', ')}`
+      : ''
+    const errPart = errLines.length ? `; ошибки: ${errLines.join(' | ')}` : ''
     const tail = content.slice(-300).replace(/\n/g, ' ').trim()
-    return `[run_command] exit ${exitCode}: …${tail}`
+    return `[${toolName}] exit ${exitCode}${resultLine}${errPart}: …${tail}`
   }
   // search_code — имена файлов с совпадениями (до 10)
   if (toolName === 'search_code') {
@@ -403,6 +463,7 @@ PRESERVE SPECIFICS — this is critical for continuing work:
 - Specific values: ports, versions, package names, settings
 - Unfinished tasks and their current status (what is done, what is not)
 - User decisions and their reasons ("user wants X because Y")
+- User CONSTRAINTS verbatim: anything the user forbade, limited or required ("не трогай X", "без коммита", "только Windows", "не меняй API"). A constraint is NEVER paraphrased away — it goes into "User Constraints" in the user's own words.
 
 IGNORE:
 - Greetings, farewells, minor trivialities
@@ -416,6 +477,9 @@ Use EXACTLY this template:
 
 ## Goal
 [The overall session goal in 1-2 sentences. If unclear — "—"]
+
+## User Constraints
+[Everything the user FORBADE, LIMITED or REQUIRED for this work — in their own words, verbatim: "не менять API", "без коммита", "только PowerShell", "не трогать Sidecar". If none — "—"]
 
 ## Completed
 [What is already done — specific files, functions, components with details of what exactly. If nothing — "—"]
@@ -432,7 +496,8 @@ Use EXACTLY this template:
 ## In Progress
 [If something was started but not completed — at which step it stopped. If nothing started — "—"]
 
-Budget: ~5000 tokens. Be dense, but do not lose important details. Empty sections — "—", do not skip any section.`
+UNDER A TIGHT BUDGET, PRIORITIZE IN THIS ORDER: Active Task → User Constraints → Remaining Work → In Progress → Key Decisions → Relevant Files. Goal / Completed may be compressed hard, one line each.
+Be dense, but do not lose important details. Empty sections — "—", do not skip any section.`
 
 export interface SummaryPromptResult {
   systemPrompt: string
@@ -445,6 +510,11 @@ export interface SummaryPromptOptions {
   pendingTasks?: boolean
 }
 
+/** Лимиты входа суммаризатора (символы). Пользователь важнее всего. */
+const USER_MESSAGE_SUMMARY_CHARS = 8_000
+const ASSISTANT_MESSAGE_SUMMARY_CHARS = 2_500
+const TOOL_RESULT_SUMMARY_CHARS = 1_500
+
 export function buildSummaryPrompt(
   messages: ChatMessage[],
   prevSummary?: string,
@@ -454,16 +524,26 @@ export function buildSummaryPrompt(
   // Pruning перед суммаризацией — убираем лишние токены из tool results
   const pruned = pruneToolOutputsForSummary(messages)
 
-  // Адаптивные лимиты обрезки: пользовательские сообщения важнее (дословно),
-  // ассистентские короче (код/рассуждения можно ужать)
+  // Вход суммаризатора. Раньше всё резалось `content.slice(0, limit)`:
+  // сообщение пользователя — 2000 символов, ответ — 1500, args тулов не
+  // передавались вовсе. Длинное ТЗ обрывалось на середине, а его конец
+  // («не трогай API», «без коммита») — самая ценная часть — не доезжал до
+  // модели. Теперь: начало + конец (clipPreservingEdges), лимиты выше, у
+  // вызовов инструментов есть аргументы.
   const text = pruned
     .map(m => {
       const role = m.role === 'user' ? 'User' : m.role === 'tool' ? `Tool(${m.name ?? '?'})` : 'Assistant'
-      const limit = m.role === 'user' ? 2000 : 1500
-      let content = m.content.slice(0, limit)
-      // Сохраняем tool_calls — какие тулы вызывались
+      const cap = m.role === 'user' ? USER_MESSAGE_SUMMARY_CHARS
+        : m.role === 'tool' ? TOOL_RESULT_SUMMARY_CHARS
+        : ASSISTANT_MESSAGE_SUMMARY_CHARS
+      const raw = typeof m.content === 'string' ? m.content : ''
+      let content = clipPreservingEdges(raw, cap, m.role === 'user' ? 0.55 : 0.6)
       if (m.tool_calls?.length) {
-        const tools = m.tool_calls.map(tc => tc.function.name).join(', ')
+        const tools = m.tool_calls.map(tc => {
+          const rawArgs = String(tc.function?.arguments ?? '').replace(/\s+/g, ' ').trim()
+          const args = rawArgs.length > 160 ? clipPreservingEdges(rawArgs, 160, 0.6).replace(/\s+/g, ' ').trim() : rawArgs
+          return args ? `${tc.function.name}(${args})` : tc.function.name
+        }).join(', ')
         content += `\n[Tools called: ${tools}]`
       }
       return `${role}: ${content}`
@@ -530,10 +610,30 @@ const TAIL_TOOL_CAP_CHARS = 400
 const SMART_SUMMARY_MIN_CHARS = 40
 /** Резюме не может быть почти всем middle — это регургитация, не сжатие. */
 const SMART_SUMMARY_MAX_MIDDLE_RATIO = 0.9
+/** Ниже этого middle «регургитацию» не проверяем: там решает no-real-gain. */
+const SMART_IMPLAUSIBLE_MIN_MIDDLE = 1000
 /** Реальный выигрыш: после сжатия должно остаться < 90% исходного объёма. */
 const SMART_MIN_GAIN_RATIO = 0.9
 /** Tool-вывод длиннее этого в middle считается «старым и тяжёлым». */
 const SMART_STALE_TOOL_CHARS = 600
+/**
+ * Повторным чтением считается только содержательный tool-результат: короткие
+ * `ok` / `[exit: 0]` от разных вызовов совпадают постоянно и раньше поднимали
+ * stale-сигнал, снижая планку «есть ли польза вообще».
+ */
+const SMART_REPEAT_MIN_CHARS = 200
+
+/**
+ * Отмена операции сжатия — это НЕ сбой суммаризатора. Проверка по форме
+ * ошибки (без импорта main-модулей): contextManager — core, он не должен
+ * зависеть от ipc. Отмену пробрасываем наверх, чтобы вызывающий вернул
+ * «cancelled», а не «summary-failed + run status error».
+ */
+function isCompactAbortLike(e: unknown): boolean {
+  if (!e || typeof e !== 'object') return false
+  const err = e as { name?: string; code?: string }
+  return err.name === 'AbortError' || err.name === 'CompactAbortedError' || err.code === 'COMPACT_ABORTED'
+}
 
 export interface SmartCompactAssessment {
   /** Есть ли смысл сжимать сейчас. */
@@ -557,16 +657,26 @@ export interface SmartCompactAssessment {
  * Граница tail для smart-режима: свежий хвост из ЦЕЛЫХ обменов.
  * Новейший обмен берётся всегда (даже если он один больше бюджета — это
  * рабочее «сейчас» модели), более старые добавляются, пока влезают в бюджет.
- * Граница всегда падает на начало обмена (user-сегмент), поэтому tool-раунды
+ * Граница всегда падает на начало обмена, поэтому tool-раунды
  * и пары question→answer не рвутся.
+ *
+ * Начало обмена определяется по роли ИСХОДНОГО Message (sourceRole), а не по
+ * роли первого ChatMessage: §steer-реплика и todo-маркер вставляются с ролью
+ * 'user' внутрь assistant-сообщения, и по `role` граница вставала посреди
+ * одного хода агента (tail начинался с «вопроса», которого не было).
  */
 async function selectSmartTailStart(segments: ChatMessage[][], budgetTokens: number): Promise<number> {
   const n = segments.length
   if (n === 0) return 0
+  const isExchangeStart = (seg: ChatMessage[]): boolean => {
+    const source = seg[0]?.sourceRole
+    if (source) return source === 'user'
+    return seg[0]?.role === 'user'
+  }
   // Начала обменов: сегмент 0 и каждый user-сегмент.
   const starts: number[] = []
   for (let i = 0; i < n; i++) {
-    if (i === 0 || segments[i][0].role === 'user') starts.push(i)
+    if (i === 0 || isExchangeStart(segments[i])) starts.push(i)
   }
   const weights: number[] = []
   for (let k = 0; k < starts.length; k++) {
@@ -586,17 +696,30 @@ async function selectSmartTailStart(segments: ChatMessage[][], budgetTokens: num
   return starts[chosen]
 }
 
-/** Оценка пользы сжатия для smart-режима (relevance-гейт). */
+/**
+ * Оценка пользы сжатия для smart-режима (relevance-гейт).
+ *
+ * Сигналы устаревания взвешены: тяжёлый tool-вывод (сотни строк лога или
+ * исходника, прочитанного один раз) — самый сильный признак того, что в
+ * middle лежит уже не нужное. Повторные чтения и закрытые ходы — слабее.
+ * Раньше все три складывались как равные, и любой завершённый обмен включал
+ * «низкую планку» — строгая ветка не достигалась почти никогда.
+ */
 async function assessSmartCompact(
   segments: ChatMessage[][],
   tailStart: number,
   totalTokens: number,
 ): Promise<SmartCompactAssessment> {
+  const isExchangeStart = (seg: ChatMessage[]): boolean => {
+    const source = seg[0]?.sourceRole
+    if (source) return source === 'user'
+    return seg[0]?.role === 'user'
+  }
   const middleSegments = segments.slice(0, tailStart)
   const middleMessages = middleSegments.flat()
   const middleTokens = middleMessages.length > 0 ? await estimateMessagesTokensAsync(middleMessages) : 0
   const tailTokens = Math.max(0, totalTokens - middleTokens)
-  const exchanges = segments.filter((s, i) => i === 0 || s[0].role === 'user').length
+  const exchanges = segments.filter((s, i) => i === 0 || isExchangeStart(s)).length
 
   // Стейл-сигналы в middle: тяжёлые tool-выводы, повторные чтения, закрытые ходы.
   let staleToolOutputs = 0
@@ -604,8 +727,13 @@ async function assessSmartCompact(
   const seen = new Set<string>()
   for (const m of middleMessages) {
     if (m.role !== 'tool') continue
-    if (typeof m.content === 'string' && m.content.length > SMART_STALE_TOOL_CHARS) staleToolOutputs++
-    const key = `${m.name ?? 'tool'}|${(m.content ?? '').slice(0, 120)}`
+    const content = typeof m.content === 'string' ? m.content : ''
+    if (content.length > SMART_STALE_TOOL_CHARS) staleToolOutputs++
+    // Повторным чтением считаем только содержательный результат. Короткие
+    // `ok` / `[exit: 0]` от разных команд совпадают постоянно — раньше они
+    // поднимали stale-сигнал и снижали планку «есть ли польза».
+    if (content.length < SMART_REPEAT_MIN_CHARS) continue
+    const key = `${m.name ?? 'tool'}|${content.slice(0, 120)}`
     if (seen.has(key)) repeatedReads++
     else seen.add(key)
   }
@@ -622,7 +750,7 @@ async function assessSmartCompact(
     group = []
   }
   for (let i = 0; i < tailStart; i++) {
-    if (i > 0 && segments[i][0].role === 'user') flush()
+    if (i > 0 && isExchangeStart(segments[i])) flush()
     group.push(...segments[i])
   }
   flush()
@@ -630,17 +758,17 @@ async function assessSmartCompact(
   // Новейший обмен — «свежая задача»: если он доминирует, сжимать почти нечего.
   let newestStart = 0
   for (let i = 0; i < segments.length; i++) {
-    if (i === 0 || segments[i][0].role === 'user') newestStart = i
+    if (i === 0 || isExchangeStart(segments[i])) newestStart = i
   }
   const newestTokens = await estimateMessagesTokensAsync(segments.slice(newestStart).flat())
 
   const staleSignal = staleToolOutputs + repeatedReads + completedTurns
-  // Планка «мало пользы»: без стейл-сигналов middle должен быть заметной
-  // долей контекста; при явно устаревшем содержимом планка ниже — именно
-  // такой middle и надо сжимать, даже если он не гигантский.
-  const minBenefit = staleSignal > 0
-    ? Math.max(1000, Math.floor(totalTokens * 0.08))
-    : Math.max(2000, Math.floor(totalTokens * 0.15))
+  // Планка «мало пользы» зависит от СИЛЫ сигнала, а не от его наличия:
+  // тяжёлые старые tool-выводы — сжимаем охотно (8%), только закрытые ходы —
+  // осторожнее (12%), чистый middle — строго (15%).
+  const staleWeight = staleToolOutputs * 2 + repeatedReads + completedTurns
+  const benefitPct = staleToolOutputs > 0 ? 0.08 : staleWeight > 0 ? 0.12 : 0.15
+  const minBenefit = Math.max(1000, Math.floor(totalTokens * benefitPct))
 
   let worthwhile: boolean
   let reason: string
@@ -649,12 +777,14 @@ async function assessSmartCompact(
     reason = 'nothing-to-compact'
   } else if (exchanges < 2 || (middleSegments.length < 2 && staleSignal === 0)) {
     // Истории мало: сжимать одинокий фрагмент — только потеря деталей.
-    // Но если в нём лежит явно устаревшее (тяжёлые tool-выводы/повторы) —
-    // это ровно тот случай, ради которого сжатие и существует.
+    // Но если в нём лежит явно устаревшее (тяжёлые tool-выводы/повторы) — это
+    // ровно тот случай, ради которого сжатие и существует.
     worthwhile = false
     reason = 'insufficient-history'
-  } else if (newestTokens >= totalTokens * 0.7 && middleTokens < totalTokens * 0.3) {
-    // Одна свежая большая задача: всё живое, сжимать нечего.
+  } else if (newestTokens >= totalTokens * 0.7 && middleTokens < totalTokens * 0.3 && staleToolOutputs === 0) {
+    // Одна свежая большая задача и middle без тяжёлого устаревшего: всё живое,
+    // сжимать нечего. Если в middle лежат старые тяжёлые tool-выводы — это
+    // исключение из правила (раньше проверка стояла раньше и глушила его).
     worthwhile = false
     reason = 'fresh-single-task'
   } else if (middleTokens < minBenefit) {
@@ -669,6 +799,89 @@ async function assessSmartCompact(
     worthwhile, reason, totalTokens, middleTokens, tailTokens,
     exchanges, staleToolOutputs, repeatedReads, completedTurns,
   }
+}
+
+/**
+ * Ужимает старые tool-результаты хвоста до head+хвоста, когда хвост тяжелее
+ * своего бюджета. Свежие TAIL_VERBATIM_TOOL_RESULTS остаются дословно.
+ * Структура пар tool_call→tool_result и тексты user/assistant не меняются,
+ * поэтому провайдерная валидация не ломается; ужатое персистится в
+ * tool_steps (persistTailToolTrimWithSnapshot).
+ */
+async function trimTailToolResults(
+  tailMessages: ChatMessage[],
+  tailBudgetTokens: number,
+): Promise<{ messages: ChatMessage[]; trimmed: number }> {
+  if (await estimateMessagesTokensAsync(tailMessages) <= tailBudgetTokens) {
+    return { messages: tailMessages, trimmed: 0 }
+  }
+  const next = tailMessages.slice()
+  let trimmed = 0
+  let verbatim = 0
+  for (let i = next.length - 1; i >= 0; i--) {
+    const m = next[i]
+    if (m.role !== 'tool' || typeof m.content !== 'string') continue
+    verbatim++
+    if (verbatim <= TAIL_VERBATIM_TOOL_RESULTS) continue
+    if (m.content.length > TAIL_TOOL_CAP_CHARS) {
+      next[i] = { ...m, content: truncateToolResult(m.content, TAIL_TOOL_CAP_CHARS) }
+      trimmed++
+    }
+  }
+  return { messages: next, trimmed }
+}
+
+/**
+ * Суммаризация с проверкой качества (P2) и ОДНОЙ повторной попыткой.
+ *
+ * Механика: модель пишет резюме → checkSummaryQuality смотрит, на месте ли
+ * обязательные секции и не потеряны ли технические якоря предыдущего резюме
+ * (пути, идентификаторы, значения). Провал → одна попытка-исправление с
+ * точным списком потерянного; повторный провал → отказ от сжатия
+ * (`summary-failed` / `summary-empty` / `summary-low-quality`).
+ *
+ * Отмена пользователя (CompactAbortedError) пробрасывается — это не отказ.
+ */
+async function generateCheckedSummary(
+  summaryFn: (systemPrompt: string, userContent: string) => Promise<string>,
+  middleMessages: ChatMessage[],
+  prevSummary: string | undefined,
+  focus: string | undefined,
+  options: SummaryPromptOptions,
+): Promise<{ summary?: string; skipReason?: string; attempts?: number }> {
+  const { systemPrompt, userContent } = buildSummaryPrompt(middleMessages, prevSummary, focus, options)
+  let repairNote = ''
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    let raw: string
+    try {
+      const content = repairNote ? `${userContent}\n\n${repairNote}` : userContent
+      raw = (await summaryFn(systemPrompt, content) ?? '').trim()
+    } catch (e) {
+      if (isCompactAbortLike(e)) throw e
+      return { skipReason: 'summary-failed' }
+    }
+    if (raw.length < SMART_SUMMARY_MIN_CHARS) {
+      if (attempt === 1) {
+        repairNote = 'Your previous answer was empty or too short. Output the FULL summary template now.'
+        continue
+      }
+      return { skipReason: 'summary-empty' }
+    }
+    const report = checkSummaryQuality(raw, prevSummary)
+    if (report.ok) return { summary: raw, attempts: attempt }
+    if (attempt === 2) return { skipReason: 'summary-low-quality', attempts: attempt }
+    const lines = [
+      'Your previous attempt FAILED the quality check. Rewrite the FULL summary.',
+      report.missingSections.length
+        ? `Missing required sections — include them even if empty ("—"): ${report.missingSections.map(s => `## ${s}`).join(', ')}.`
+        : '',
+      report.missingFacts.length
+        ? `These facts from the existing summary were dropped — restore them verbatim: ${report.missingFacts.join('; ')}.`
+        : '',
+    ].filter(Boolean)
+    repairNote = `---\nQUALITY RETRY — ${lines.join('\n')}`
+  }
+  return { skipReason: 'summary-low-quality', attempts: 2 }
 }
 
 /** Smart-компакция. Вызывается только при compactMode==='smart'. */
@@ -687,7 +900,33 @@ async function applySmartCompaction(
   // Бюджет свежего хвоста тот же, что токен-кап обычного tail: 10% окна (min 3000).
   const tailBudget = Math.max(3000, Math.floor(limitTokens * TAIL_MAX_TOKENS_PCT / 100))
   const tailStart = await selectSmartTailStart(segments, tailBudget)
-  if (tailStart <= 0 || tailStart >= segments.length) return skip('nothing-to-compact')
+
+  // ── Мега-ход (P2) ────────────────────────────────────────────────────────
+  // Весь живой контекст — ОДИН агентский ход (сотня вызовов инструментов).
+  // Резюмировать middle нечего (его нет), но и оставлять 500k токенов живыми
+  // нельзя: ужимаем старые tool-результаты этого хода до head+хвоста, свежие
+  // TAIL_VERBATIM_TOOL_RESULTS остаются дословно. Ужатое персистится в
+  // tool_steps (persistTailToolTrimWithSnapshot) — следующий запрос не вернёт
+  // полный вес; пары tool_call→tool_result не ломаются.
+  if (tailStart <= 0) {
+    const tailFlat = segments.flat()
+    const trim = await trimTailToolResults(tailFlat, tailBudget)
+    const beforeTokens = await estimateMessagesTokensAsync(messages)
+    const afterTokens = await estimateMessagesTokensAsync(trim.messages)
+    if (trim.trimmed > 0 && beforeTokens > 0 && afterTokens < beforeTokens * SMART_MIN_GAIN_RATIO) {
+      return {
+        messages: trim.messages,
+        compressed: true,
+        removedCount: 0,
+        trimmedToolResults: trim.trimmed,
+        summaryAdded: false,
+        headCount: 0,
+        tailCount: trim.messages.length,
+      }
+    }
+    return skip('nothing-to-compact')
+  }
+  if (tailStart >= segments.length) return skip('nothing-to-compact')
 
   // Relevance-гейт: включён по умолчанию (compactRelevance !== false).
   if (settings.compactRelevance !== false) {
@@ -704,45 +943,57 @@ async function applySmartCompaction(
   const middleTokens = await estimateMessagesTokensAsync(middleMessages)
   const totalTokens = await estimateMessagesTokensAsync(messages)
 
-  let summaryContent: string
-  try {
-    const { systemPrompt, userContent } = buildSummaryPrompt(middleMessages, prevSummary, focus, { pendingTasks: true })
-    summaryContent = (await summaryFn(systemPrompt, userContent) ?? '').trim()
-  } catch {
-    // Сбой суммаризации — НЕ коммитим: история остаётся как была.
-    return skip('summary-failed')
-  }
+  // Хвост тяжелее бюджета (например, последний обмен — мега-ход, а до него
+  // была история): ужимаем старые tool-результаты хвоста, свежие — дословно.
+  const tailTrim = await trimTailToolResults(tailMessages, tailBudget)
+  const tailOut = tailTrim.messages
+  const trimmedToolResults = tailTrim.trimmed
 
-  // Пустое/заглушечное резюме — тоже отказ (никакого fallback).
-  if (summaryContent.length < SMART_SUMMARY_MIN_CHARS) return skip('summary-empty')
+  const generated = await generateCheckedSummary(summaryFn, middleMessages, prevSummary, focus, { pendingTasks: true })
+  if (!generated.summary) return skip(generated.skipReason ?? 'summary-failed')
+  let summaryContent = generated.summary
 
-  // Кап на размер резюме — тот же, что у обычной компакции.
-  const SUMMARY_MAX_TOKENS = 6000
-  const cappedSummary = await truncateToTokensAsync(summaryContent, SUMMARY_MAX_TOKENS)
-  if (cappedSummary.truncated) {
-    summaryContent = cappedSummary.text + '\n[…резюме обрезано до ~6000 токенов]'
-  }
-  const summaryTokens = Math.ceil(summaryContent.length / 4)
-
-  // Неправдоподобно: резюме почти не меньше сжатого middle (регургитация).
-  if (middleTokens > 0 && summaryTokens >= middleTokens * SMART_SUMMARY_MAX_MIDDLE_RATIO) {
+  // Регургитация проверяется по СЫРОМУ ответу модели (до укладки в бюджет):
+  // укладка сама по себе режет резюме, и после неё проверка потеряла бы смысл.
+  // Для крошечного middle проверка не применяется — там вердикт даёт
+  // no-real-gain/little-benefit, а не «модель пересказала всё».
+  const rawSummaryTokens = await estimateMessagesTokensAsync([{ role: 'assistant', content: summaryContent }])
+  if (middleTokens >= SMART_IMPLAUSIBLE_MIN_MIDDLE
+    && rawSummaryTokens >= middleTokens * SMART_SUMMARY_MAX_MIDDLE_RATIO) {
     return skip('summary-implausible')
   }
+
+  // Ограничения пользователя переносятся механически (P1): модель не может
+  // «забыть» запрет или лимит при пересжатии.
+  summaryContent = carryOverUserConstraints(summaryContent, prevSummary)
+
+  // Адаптивный бюджет резюме (P1): фиксированные 6000 токенов на 500k-истории
+  // резали хвост шаблона (Relevant Files / Remaining Work / In Progress).
+  // Теперь бюджет зависит от объёма middle, а укладка — по секциям.
+  const budget = summaryBudgetTokens(middleTokens)
+  const fitted = await fitSummaryToBudgetAsync(summaryContent, budget)
+  summaryContent = fitted.text
+  // Вес резюме — тем же токенизатором, что и middle/tail. Раньше здесь было
+  // `length / 4`: для кириллицы и JSON реальный BPE даёт ~2–2.5 символа на
+  // токен, т.е. вес резюме занижался вдвое и гейты «неправдоподобно»/«нет
+  // выигрыша» пропускали резюме, которое фактически не уменьшало контекст.
+  const summaryTokens = await estimateMessagesTokensAsync([{ role: 'assistant', content: summaryContent }])
+
   // Нет реального выигрыша: tail + резюме не дают заметного уменьшения.
-  const afterTokens = (await estimateMessagesTokensAsync(tailMessages)) + summaryTokens
+  const afterTokens = (await estimateMessagesTokensAsync(tailOut)) + summaryTokens
   if (totalTokens > 0 && afterTokens >= totalTokens * SMART_MIN_GAIN_RATIO) return skip('no-real-gain')
 
-  // tail отдаётся как есть: без трима и без мутаций — БД перезагрузит историю,
-  // и правленый tail разъехался бы с тем, что лежит в базе.
+  // tail отдаётся как есть (кроме ужима старых tool-результатов мега-хода):
+  // БД перезагрузит историю, поэтому трим персистится в tool_steps.
   return {
-    messages: tailMessages,
+    messages: tailOut,
     compressed: true,
     removedCount: segments.slice(0, tailStart).length,
-    trimmedToolResults: 0,
+    trimmedToolResults,
     summaryAdded: true,
     summaryContent,
     headCount: 0,
-    tailCount: tailMessages.length,
+    tailCount: tailOut.length,
   }
 }
 
@@ -831,69 +1082,43 @@ export async function applyRollingWindowAsync(
   }
 
   // ── Токен-кап на tail: старые tool-результаты ужимаются ────────────────────
-  // Считаем токены tail'а; если он тяжелее капа — режем содержимое tool-
-  // сообщений (кроме последних TAIL_VERBATIM_TOOL_RESULTS). Пары
-  // tool_call→tool_result и user/assistant остаются целыми, поэтому никакой
-  // ломки API и divider-механики: divider по-прежнему стоит перед первым
-  // tail-Message, а «лишний вес» хода съеден на содержимом результатов.
-  let trimmedToolResults = 0
-  if (await estimateMessagesTokensAsync(tailMessages) > tailCapTokens) {
-    let verbatim = 0
-    for (let i = tailMessages.length - 1; i >= 0; i--) {
-      const m = tailMessages[i]
-      if (m.role !== 'tool' || typeof m.content !== 'string') continue
-      verbatim++
-      if (verbatim <= TAIL_VERBATIM_TOOL_RESULTS) continue
-      if (m.content.length > TAIL_TOOL_CAP_CHARS) {
-        tailMessages[i] = { ...m, content: truncateToolResult(m.content, TAIL_TOOL_CAP_CHARS) }
-        trimmedToolResults++
-      }
-    }
-  }
+  // Та же семантика, что у мега-хода в smart: свежие
+  // TAIL_VERBATIM_TOOL_RESULTS остаются дословно, старые — до head+хвоста.
+  // Пары tool_call→tool_result и user/assistant целы, поэтому API-валидация и
+  // divider-механика не ломаются: divider стоит перед первым tail-Message, а
+  // «лишний вес» хода съеден на содержимом результатов.
+  const tailTrim = await trimTailToolResults(tailMessages, tailCapTokens)
+  const trimmedToolResults = tailTrim.trimmed
 
   // Summary строится только из middle. В trim-only компакции middle пуст —
   // новое summary не пишется (старое chat_summaries остаётся как было),
   // вес снижает трим.
   let summaryContent: string | undefined
   if (middleMessages.length > 0) {
-    if (summaryFn) {
-      try {
-        const { systemPrompt, userContent } = buildSummaryPrompt(middleMessages, prevSummary, focus)
-        summaryContent = await summaryFn(systemPrompt, userContent)
-      } catch {
-        // Fallback: извлекаем ключевые факты структурно вместо механической
-        // обрезки. Пользовательские сообщения целиком (до 800 символов),
-        // ассистентские — кратко (до 400). Бюджет 3000 символов.
-        summaryContent = middleMessages
-          .filter(m => m.role === 'user' || m.role === 'assistant')
-          .map(m => m.role === 'user'
-            ? `User: ${m.content.slice(0, 800)}`
-            : `AI: ${m.content.slice(0, 400)}`)
-          .join('\n\n')
-          .slice(0, 3000)
+    // P0: механическая выжимка УБРАНА. Раньше сбой обеих моделей
+    // (summary → main) молча коммитил первые 3000 символов обрезков как
+    // «успешное сжатие»: из 500k работы оставалось начало разговора, а
+    // остальное исчезало без recall. Теперь как в smart: нет годного
+    // резюме → сжатия нет, живая история остаётся как была.
+    if (!summaryFn) {
+      return { messages, compressed: false, removedCount: 0, summaryAdded: false, skipReason: 'no-summarizer' }
+    }
+    const middleTokens = await estimateMessagesTokensAsync(middleMessages)
+    const generated = await generateCheckedSummary(summaryFn, middleMessages, prevSummary, focus, {
+      pendingTasks: compactMode === 'last',
+    })
+    if (!generated.summary) {
+      return {
+        messages, compressed: false, removedCount: 0, summaryAdded: false,
+        skipReason: generated.skipReason ?? 'summary-failed',
       }
-    } else {
-      summaryContent = middleMessages
-        .filter(m => m.role === 'user' || m.role === 'assistant')
-        .map(m => m.role === 'user'
-          ? `User: ${m.content.slice(0, 800)}`
-          : `AI: ${m.content.slice(0, 400)}`)
-        .join('\n\n')
-        .slice(0, 3000)
     }
-
-    // Cap на размер summary: модель может выдать слишком много и
-    // иногда регургитирует вместо суммаризации. Ограничиваем ~6000 токенов
-    // (было 4000 — увеличено для сохранения больше деталей длинных диалогов).
-    // Транкейт по словам, чтобы не разрезать токен посередине.
-    const SUMMARY_MAX_TOKENS = 6000
-    // One native truncate instead of re-encoding every word: the old loop ran a
-    // BPE encode per word, which thrashed the 500-entry token cache and blocked
-    // the thread for the whole summary.
-    const cappedSummary = await truncateToTokensAsync(summaryContent, SUMMARY_MAX_TOKENS)
-    if (cappedSummary.truncated) {
-      summaryContent = cappedSummary.text + '\n[…резюме обрезано до ~6000 токенов]'
-    }
+    // Ограничения пользователя — механически, затем адаптивный бюджет +
+    // укладка по секциям (обязательные разделы первыми).
+    const carried = carryOverUserConstraints(generated.summary, prevSummary)
+    const budget = summaryBudgetTokens(middleTokens)
+    const fitted = await fitSummaryToBudgetAsync(carried, budget)
+    summaryContent = fitted.text
   }
 
   // summaryMsg НЕ добавляется в messages — summary живёт только в system
@@ -901,7 +1126,7 @@ export async function applyRollingWindowAsync(
   // дублировался: один раз в history, второй — в system prompt. Теперь
   // AI получает summary единственный раз, в system prompt.
   return {
-    messages: tailMessages,
+    messages: tailTrim.messages,
     compressed: true,
     // Кол-во РЕАЛЬНЫХ сообщений (Message), ушедших в summary — не ChatMessages:
     // один агентский ход разворачивается в десятки ChatMessages, и divider/
@@ -911,7 +1136,7 @@ export async function applyRollingWindowAsync(
     summaryAdded: middleMessages.length > 0,
     summaryContent,
     headCount: 0,
-    tailCount: tailMessages.length,
+    tailCount: tailTrim.messages.length,
   }
 }
 
