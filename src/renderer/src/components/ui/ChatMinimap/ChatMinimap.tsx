@@ -18,9 +18,10 @@ import './ChatMinimap.css'
 
 // ── ChatMinimap — миникарта сообщений (полоса слева по центру чата) ─────────
 // Одна палочка = сообщение (или группа соседних, если лента длинная).
-// Раскладка ПРОПОРЦИОНАЛЬНА весу сообщений: карта повторяет реальную ленту,
-// а индикатор вьюпорта совпадает с точками. Полоса больше не скроллится сама —
-// она всегда показывает весь диалог целиком.
+// Раскладка РАВНОМЕРНАЯ по индексам сообщений: шаг между палочками одинаковый,
+// поэтому карта читается как ровная линейка, а индикатор вьюпорта (считается по
+// индексам видимых сообщений) точно совпадает с палочками. Полоса больше не
+// скроллится сама — она всегда показывает весь диалог целиком.
 //
 // Клик — переход к сообщению (pages делают прыжок через useMessageJump:
 // beginJump → scrollToIndex → доводка → подсветка). Ховер — превью «окно ±1»
@@ -38,6 +39,8 @@ const STRIP_MAX_RATIO = 0.45
 const MAX_TRACK_H = 320
 /** Минимальный шаг между палочками (px) — ниже него начинаем группировать. */
 const MIN_SLOT_H = 4
+/** Максимальный шаг (px) — выше него полоса не растягивается (короткий чат). */
+const MAX_SLOT_H = 14
 const BAR_MIN = 6
 const BAR_MAX = 14
 /** Grace превью — успеть с точки дойти до строки соседа. */
@@ -87,14 +90,51 @@ interface ChatMinimapProps {
 }
 
 /** Позиция индикатора видимой области: прямая запись в style (без ре-рендера
- *  списка точек на каждый кадр скролла). */
-function applyViewport(view: HTMLElement, el: HTMLElement): void {
-  const sh = el.scrollHeight
-  const ch = el.clientHeight
+ *  списка точек на каждый кадр скролла).
+ *
+ *  Индикатор считается ПО ИНДЕКСАМ реально видимых сообщений, а не по пикселям
+ *  scrollTop/scrollHeight: полоса — это список сообщений, разложенный равномерно
+ *  по индексам, поэтому только индексный расчёт совпадает с палочками. Пиксельный
+ *  давал индикатор «не там» (высоты сообщений в чате не пропорциональны их
+ *  количеству — один длинный ответ занимает пол-экрана). */
+function applyViewport(
+  view: HTMLElement,
+  el: HTMLElement,
+  items: Array<{ index: number; start: number; end: number }>,
+  slots: Slot[]
+): void {
+  if (slots.length === 0 || items.length === 0) return
   const st = el.scrollTop
-  if (sh <= 0) return
-  const h = Math.max((ch / sh) * 100, 3)
-  view.style.top = `${Math.max(0, Math.min((st / sh) * 100, 100 - h))}%`
+  const ch = el.clientHeight
+  // Реально видимые ряды (без overscan-запаса виртуализатора).
+  let firstOrig = -1
+  let lastOrig = -1
+  for (const it of items) {
+    if (it.end <= st || it.start >= st + ch) continue
+    if (firstOrig < 0) firstOrig = it.index
+    lastOrig = it.index
+  }
+  if (firstOrig < 0) return
+
+  let firstSlot = 0
+  for (let i = 0; i < slots.length; i++) {
+    if (slots[i].lastOrigIndex >= firstOrig) {
+      firstSlot = i
+      break
+    }
+  }
+  let lastSlot = slots.length - 1
+  for (let i = slots.length - 1; i >= 0; i--) {
+    if (slots[i].firstOrigIndex <= lastOrig) {
+      lastSlot = i
+      break
+    }
+  }
+
+  const total = slots.length
+  const top = (firstSlot / total) * 100
+  const h = Math.max(((lastSlot - firstSlot + 1) / total) * 100, 3)
+  view.style.top = `${Math.max(0, Math.min(top, 100 - h))}%`
   view.style.height = `${h}%`
 }
 
@@ -153,66 +193,48 @@ function ChatMinimap({
     onJumpRef.current = onJumpIndex
   })
 
-  // Высота полосы: доля контейнера, но не больше потолка.
-  const trackH = useMemo(
-    () => Math.max(80, Math.min(Math.round(containerH * STRIP_MAX_RATIO), MAX_TRACK_H)),
-    [containerH]
-  )
+  // Высота полосы: доля контейнера, но не больше потолка И не больше, чем нужно
+  // под сами палочки (иначе в коротком чате они висят с огромными промежутками).
+  const trackH = useMemo(() => {
+    const byContainer = Math.min(Math.round(containerH * STRIP_MAX_RATIO), MAX_TRACK_H)
+    const byContent = dots.length * MAX_SLOT_H
+    return Math.max(60, Math.min(byContainer, byContent, MAX_TRACK_H))
+  }, [containerH, dots.length])
 
-  // ── Слоты: по одному на сообщение, а в длинной ленте — группы по весу ─────
+  // ── Слоты: РАВНОМЕРНАЯ сетка по индексам сообщений ──────────────────────
+  // Раньше раскладка шла по «весу» сообщения (длина текста) — палочки
+  // сбивались в кучи и промежутки выглядели случайными, карта не читалась.
+  // Теперь шаг между палочками одинаковый, а в длинной ленте сообщения
+  // равномерно объединяются в группы по количеству.
   const slots = useMemo<Slot[]>(() => {
     if (dots.length === 0) return []
-    const totalW = dots.reduce((s, d) => s + d.weight, 0)
     const maxSlots = Math.max(8, Math.floor(trackH / MIN_SLOT_H))
+    const groupSize = Math.max(1, Math.ceil(dots.length / maxSlots))
     const groups: Dot[][] = []
-    if (dots.length <= maxSlots) {
-      for (const d of dots) groups.push([d])
-    } else {
-      const bucket = totalW / maxSlots
-      let cur: Dot[] = []
-      let curW = 0
-      for (const d of dots) {
-        cur.push(d)
-        curW += d.weight
-        if (curW >= bucket) {
-          groups.push(cur)
-          cur = []
-          curW = 0
-        }
-      }
-      if (cur.length) {
-        const last = groups[groups.length - 1]
-        // Хвост вливаем в последнюю группу, если он слишком мал для своей.
-        if (last && curW < bucket * 0.5) last.push(...cur)
-        else groups.push(cur)
-      }
+    for (let i = 0; i < dots.length; i += groupSize) {
+      groups.push(dots.slice(i, i + groupSize))
     }
-
-    const totalSlotW = groups.reduce(
-      (s, g) => s + g.reduce((x, d) => x + d.weight, 0),
-      0
-    )
-    const out: Slot[] = []
-    let acc = 0
-    for (const g of groups) {
-      const w = g.reduce((x, d) => x + d.weight, 0)
-      out.push({
-        key: g[0].id,
-        firstOrigIndex: g[0].origIndex,
-        lastOrigIndex: g[g.length - 1].origIndex,
-        count: g.length,
-        role: g[0].role,
-        isPinned: g.some(d => d.isPinned),
-        hasCode: g.some(d => d.hasCode),
-        isError: g.some(d => d.isError),
-        hasUser: g.some(d => d.role === 'user'),
-        weight: w,
-        center: totalSlotW > 0 ? (acc + w / 2) / totalSlotW : 0
-      })
-      acc += w
-    }
-    return out
+    const n = groups.length
+    return groups.map((g, i) => ({
+      key: g[0].id,
+      firstOrigIndex: g[0].origIndex,
+      lastOrigIndex: g[g.length - 1].origIndex,
+      count: g.length,
+      role: g[0].role,
+      isPinned: g.some(d => d.isPinned),
+      hasCode: g.some(d => d.hasCode),
+      isError: g.some(d => d.isError),
+      hasUser: g.some(d => d.role === 'user'),
+      weight: g.reduce((x, d) => x + d.weight, 0),
+      center: (i + 0.5) / n
+    }))
   }, [dots, trackH])
+
+  // Свежий список слотов для скролл-хендлера (без переподписки листенера).
+  const slotsRef = useRef<Slot[]>([])
+  useEffect(() => {
+    slotsRef.current = slots
+  }, [slots])
 
   // ── Скролл ленты: активное сообщение + индикатор вьюпорта + overflow ──────
   useEffect(() => {
@@ -230,12 +252,13 @@ function ChatMinimap({
       setHasOverflow(sh - ch > 24)
       setContainerH(ch)
 
-      // Индикатор видимой области.
+      const items = virtualizer.getVirtualItems()
+
+      // Индикатор видимой области — по индексам видимых сообщений.
       const view = viewRef.current
-      if (view) applyViewport(view, e)
+      if (view) applyViewport(view, e, items, slotsRef.current)
 
       const center = st + ch / 2
-      const items = virtualizer.getVirtualItems()
       let idx = items.length ? items[items.length - 1].index : -1
       for (const it of items) {
         if (it.end >= center) {
@@ -272,11 +295,13 @@ function ChatMinimap({
 
   // Индикатор смонтировался позже первого замера (миникарта появляется только
   // при наличии скролла) — ставим его на место сразу, не дожидаясь скролла.
+  // Также пересчитываем при изменении числа сообщений/высоты полосы: слоты
+  // перестроились — индикатор должен совпадать с новой сеткой.
   useEffect(() => {
     const e = scrollContainerRef.current
     const view = viewRef.current
-    if (e && view) applyViewport(view, e)
-  }, [hasOverflow, trackH, messages.length, scrollContainerRef])
+    if (e && view) applyViewport(view, e, virtualizer.getVirtualItems(), slotsRef.current)
+  }, [hasOverflow, trackH, messages.length, slots, scrollContainerRef, virtualizer])
 
   // Геометрия «хоста» (содержащего блока .chat-main): панель и превью —
   // position: absolute, т.к. .chat-main имеет contain: layout и всё равно
@@ -402,12 +427,15 @@ function ChatMinimap({
           <Search size={11} strokeWidth={2.5} />
         </button>
 
-        {/* Полоса: пропорциональная карта всей ленты (без собственного скролла). */}
+        {/* Полоса: равномерная карта всей ленты (без собственного скролла). */}
         <div className="chat-minimap-track" style={{ height: `${trackH}px` }}>
           <div className="chat-minimap-view" ref={viewRef} />
           {slots.map((slot, i) => {
+            // Длина штриха — по СРЕДНЕМУ весу сообщений слота (в группе иначе
+            // сумма всегда упиралась бы в максимум и все палочки были бы равны).
+            const avgWeight = slot.count > 0 ? slot.weight / slot.count : 1
             const barLen = Math.round(
-              Math.max(BAR_MIN, Math.min(BAR_MAX, BAR_MIN + Math.min(slot.weight, 6) * 1.4))
+              Math.max(BAR_MIN, Math.min(BAR_MAX, BAR_MIN + Math.min(avgWeight, 5) * 1.4))
             )
             return (
               <button

@@ -65,18 +65,19 @@
 }
 
 /* Индикатор видимой области ленты (как в миникарте редактора кода).
-   top/height пишет JS прямо в style на каждом кадре скролла — без ре-рендера. */
+   top/height пишет JS прямо в style на каждом кадре скролла — без ре-рендера.
+   Считается по индексам видимых сообщений, поэтому совпадает с палочками. */
 .chat-minimap-view {
   position: absolute;
   left: 0;
   right: 0;
   top: 0;
   height: 3%;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
-  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
   pointer-events: none;
-  transition: top 0.06s linear, height 0.06s linear;
+  transition: top 0.08s linear, height 0.08s linear;
 }
 
 /* Палочка сообщения: прозрачная hit-зона, видимый штрих рисуется в ::before.
