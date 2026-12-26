@@ -64,6 +64,19 @@ Rules:
 - If there are no lessons — return {"outcomes":[]}
 - Do not invent, rely only on the provided logs`
 
+// ─── Throttle: не чаще раза в час на чат и не по тем же логам ────────────────
+
+const OUTCOME_THROTTLE_MS = 60 * 60 * 1000
+const _outcomeLastRun = new Map<string, { ts: number; topLogId: string }>()
+
+function outcomeThrottleSkip(chatKey: string, topLogId: string): boolean {
+  const last = _outcomeLastRun.get(chatKey)
+  if (!last) return false
+  // Те же самые свежие логи → повторный LLM-вызов не даст нового.
+  if (last.topLogId === topLogId) return true
+  return Date.now() - last.ts < OUTCOME_THROTTLE_MS
+}
+
 // ─── Главная функция ─────────────────────────────────────────────────────────
 
 /**
@@ -82,6 +95,14 @@ export async function extractOutcomesFromLogs(
   if (logs.length < 5) {
     return { outcomes: [] }
   }
+  // Throttle: раньше каждый idle/compaction заново читал те же 30 логов и
+  // заново звал LLM — один и тот же урок пересказывался разными словами.
+  const chatKey = chatId ?? '__all__'
+  const topLogId = logs[0]?.id ?? ''
+  if (outcomeThrottleSkip(chatKey, topLogId)) {
+    return { outcomes: [] }
+  }
+  _outcomeLastRun.set(chatKey, { ts: Date.now(), topLogId })
 
   // Формируем промпт из логов
   const logsText = formatLogsForPrompt(logs)
@@ -109,12 +130,13 @@ export async function extractOutcomesFromLogs(
 
   // Парсим JSON
   const parsed = extractJsonFromLlmResponse(raw)
-  if (!parsed || !Array.isArray(parsed.outcomes)) {
+  const parsedOutcomes = (parsed as { outcomes?: unknown[] } | null)?.outcomes
+  if (!parsed || !Array.isArray(parsedOutcomes)) {
     return { outcomes: [], error: 'invalid JSON response' }
   }
 
   const outcomes: ExtractedOutcome[] = []
-  for (const o of parsed.outcomes) {
+  for (const o of parsedOutcomes) {
     if (typeof o !== 'object' || o === null) continue
     const obj = o as Record<string, unknown>
     const content = typeof obj.content === 'string' ? obj.content.trim() : ''

@@ -205,8 +205,9 @@ Memory is disabled by the user for this chat. Do not read or write long-term, gl
     ? '\nGlobal long-term memory is disabled by the user: use project and chat memory only, and do not claim global memory is available.\n'
     : ''
   return `## Memory
-recall_memory only for a prior fact, decision or constraint missing from the conversation — not for standalone questions, model identity or small talk.
-save_memory for durable facts, decisions, conventions and outcomes; deduplicate by key; never save temporary progress. update_working_memory for progress in this chat, recall_context for archived tool results or an older requirement.
+recall_memory only for a prior fact, decision, constraint or unfinished task missing from the conversation — not for standalone questions, model identity or small talk.
+Modes: search (default) finds entries across memory/messages/summaries/agent logs/pinned/graph and prints an id for each hit; read returns the FULL text of one entry by id; resume/tasks returns unfinished project tasks; recent returns the latest work results. When the user says "продолжай/continue/дальше", call recall_memory with mode="resume" first and continue from the recorded next step.
+save_memory for durable facts, decisions, conventions and outcomes; deduplicate by key; never save temporary progress — plan progress (update_todo) is recorded automatically as a project task that survives chats. update_working_memory for progress in this chat, recall_context for archived tool results or an older requirement.
 At the end of a substantive task save a short outcome, not a transcript.${globalNote}`
 }
 

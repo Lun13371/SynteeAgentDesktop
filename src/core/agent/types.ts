@@ -196,11 +196,15 @@ export interface AgentCallbacks {
    */
   onRecallMemory?: (params: {
     query: string
+    /** search (default) | read | resume | tasks | recent */
+    mode?: string
+    /** id записи для mode=read (memory item id или message id) */
+    id?: string
     kind?: string
     scope?: string
     projectId?: string
     limit?: number
-    sources?: string[] // 'memory' | 'messages' | 'summaries' | 'agent_logs' | 'pinned'
+    sources?: string[] // 'memory' | 'messages' | 'summaries' | 'agent_logs' | 'pinned' | 'graph'
     crossProject?: boolean
   }) => Promise<{
     success: boolean
@@ -209,10 +213,13 @@ export interface AgentCallbacks {
       title: string | null
       content: string
       score: number
+      id?: string
       // memory-specific:
       kind?: string
       scope?: string
       key?: string | null
+      status?: string
+      updatedAt?: number
       // chat-specific (messages/pinned/summaries/agent_logs):
       chatId?: string
       chatTitle?: string

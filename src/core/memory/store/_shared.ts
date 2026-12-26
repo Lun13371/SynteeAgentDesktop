@@ -20,6 +20,16 @@ import type { SearchSourceName } from '../chatSearch'
 // ─── Типы ────────────────────────────────────────────────────────────────────
 
 export type MemoryScope = 'global' | 'project' | 'chat'
+/**
+ * Статус записи памяти:
+ *   active      — актуальное знание (по умолчанию)
+ *   candidate   — авто-извлечённое, ещё не подтверждённое
+ *   superseded  — заменено более новым решением
+ *   archived    — архив (не выдаётся как актуальное, доступно по id)
+ *   rejected    — ошибочная/отклонённая запись
+ */
+export type MemoryStatus = 'active' | 'candidate' | 'superseded' | 'archived' | 'rejected'
+export const NON_ACTIVE_STATUSES: MemoryStatus[] = ['superseded', 'archived', 'rejected']
 export type MemoryKind = 'user_fact' | 'project_decision' | 'convention' | 'conversation' | 'agent_outcome'
 export type MemorySource =
   | 'user_explicit'    // юзер сказал «запомни»
@@ -46,6 +56,7 @@ export interface MemoryItem {
   accessCount: number
   lastAccessedAt: number | null
   pinned: boolean
+  status: MemoryStatus
   metadata: Record<string, unknown> | null
   createdAt: number
   updatedAt: number
@@ -64,6 +75,7 @@ export interface SaveMemoryInput {
   confidence?: number // default: 1.0
   importance?: number // default: 0.5
   pinned?: boolean // default: true если source='user_explicit', иначе false
+  status?: MemoryStatus // default: 'active'
   metadata?: Record<string, unknown>
 }
 
@@ -102,7 +114,7 @@ export interface SearchResult {
  * memory items) — ассоциативные подсказки, score фиксированный.
  */
 export interface MultiSourceResult {
-  source: 'memory' | SearchSourceName | 'graph'
+  source: 'memory' | SearchSourceName | 'graph' | 'task'
   content: string
   score: number // 0..1, normalized для сравнения между источниками
   // Memory-specific (когда source='memory'):
@@ -131,6 +143,7 @@ export interface ListMemoryFilter {
   kind?: MemoryKind
   projectId?: string
   category?: string
+  status?: MemoryStatus
   search?: string // LIKE по content
   limit?: number
   offset?: number
@@ -210,6 +223,7 @@ export function rowToItem(row: Record<string, unknown>): MemoryItem {
     accessCount: (row.access_count as number) ?? 0,
     lastAccessedAt: (row.last_accessed_at as number | null) ?? null,
     pinned: Boolean(row.pinned),
+    status: ((row.status as MemoryStatus | null) ?? 'active'),
     metadata,
     createdAt: row.created_at as number,
     updatedAt: row.updated_at as number,

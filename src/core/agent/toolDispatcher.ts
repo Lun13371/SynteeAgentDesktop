@@ -549,14 +549,19 @@ export class ToolDispatcher {
         }
       }
       case 'recall_memory': {
-        const query = resolvedArgs.query as string
-        if (!query) return { success: false, output: '', error: 'query is required' }
+        const mode = (resolvedArgs.mode as string | undefined) ?? 'search'
+        const id = resolvedArgs.id as string | undefined
+        const query = (resolvedArgs.query as string | undefined) ?? ''
+        if (mode === 'read' && !id) return { success: false, output: '', error: 'id is required for mode=read' }
+        if (mode === 'search' && !query) return { success: false, output: '', error: 'query is required (or use mode=resume/tasks/recent)' }
         if (!callbacks?.onRecallMemory) {
           return { success: false, output: '', error: 'recall_memory unavailable (no memory backend)' }
         }
         try {
           const result = await callbacks.onRecallMemory({
             query,
+            mode,
+            id,
             kind: resolvedArgs.kind as string | undefined,
             scope: resolvedArgs.scope as string | undefined,
             projectId: this.projectId,
@@ -570,7 +575,7 @@ export class ToolDispatcher {
           }
           const sourceLabels: Record<string, string> = {
             memory: '🧠 Memory', messages: '💬 Messages', summaries: '📋 Summaries',
-            agent_logs: '⚡ Agent logs', pinned: '📌 Pinned', graph: '🔗 Graph',
+            agent_logs: '⚡ Agent logs', pinned: '📌 Pinned', graph: '🔗 Graph', task: '📌 Task',
           }
           const sourceCounts: Record<string, number> = {}
           for (const r of result.results) {
@@ -584,6 +589,9 @@ export class ToolDispatcher {
           let idx = 1
           // Sort by score — no source bias, pure relevance ranking
           const sorted = [...result.results].sort((a, b) => b.score - a.score)
+          // В read-режиме отдаём полный текст записи (до 12000 символов), а не
+          // первые 400 — иначе решение в конце длинной записи недостижимо.
+          const contentCap = mode === 'read' ? 12_000 : 900
           for (const r of sorted) {
             const scoreStr = r.score.toFixed(2)
             const meta: string[] = []
@@ -592,14 +600,16 @@ export class ToolDispatcher {
             if (r.date) meta.push(new Date(r.date).toISOString().slice(0, 10))
             if (r.kind && r.source === 'memory') meta.push(r.kind)
             if (r.scope && r.source === 'memory') meta.push(r.scope)
+            if (r.status && r.source === 'memory' && r.status !== 'active') meta.push(r.status)
             const metaStr = meta.length > 0 ? ` [${meta.join(', ')}]` : ''
             const titleStr = r.title ? `${r.title}: ` : ''
             const sourceLabel = sourceLabels[r.source] ?? r.source
-            // Show up to 400 chars of content for richer context
-            const contentStr = r.content.length > 400
-              ? r.content.slice(0, 400) + '…'
+            // id нужен, чтобы дочитать запись через mode=read
+            const idStr = r.id ? ` {id: ${r.id}}` : ''
+            const contentStr = r.content.length > contentCap
+              ? r.content.slice(0, contentCap) + `\n…[обрезано, всего ${r.content.length} символов — используй mode=read с id]`
               : r.content
-            lines.push(`${idx}. [${sourceLabel}] (релевантность: ${scoreStr})${metaStr}`)
+            lines.push(`${idx}. [${sourceLabel}] (релевантность: ${scoreStr})${metaStr}${idStr}`)
             lines.push(`   ${titleStr}${contentStr}`)
             idx++
           }

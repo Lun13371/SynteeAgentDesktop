@@ -85,6 +85,44 @@ export function runIncrementalMigrations(db: Database.Database): void {
     }
   }
 
+  // ── Memory 2.0: статусы записей + активные задачи проекта ──────────────────
+  // status: active | candidate | superseded | archived | rejected.
+  // Поиск и curated-сводка показывают active/candidate; superseded/archived
+  // остаются в истории, но не выдаются как актуальные знания.
+  // project_tasks — незавершённая работа проекта (переживает чаты):
+  // прогресс (completed/remaining), решения, изменённые файлы, проверки,
+  // следующий шаг. Обновляется детерминированно из update_todo, file_changed
+  // и завершения рана; читается в новом чате при продолжении работы.
+  {
+    const miCols2 = db.prepare(`PRAGMA table_info(memory_items)`).all() as { name: string }[]
+    if (!miCols2.find(c => c.name === 'status')) {
+      db.prepare(`ALTER TABLE memory_items ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`).run()
+    }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_mi_status ON memory_items(status);
+      CREATE TABLE IF NOT EXISTS project_tasks (
+        id              TEXT PRIMARY KEY,
+        project_id      TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        chat_id         TEXT,
+        title           TEXT NOT NULL,
+        goal            TEXT,
+        status          TEXT NOT NULL DEFAULT 'active',
+        completed       TEXT NOT NULL DEFAULT '[]',
+        remaining       TEXT NOT NULL DEFAULT '[]',
+        decisions       TEXT NOT NULL DEFAULT '[]',
+        modified_files  TEXT NOT NULL DEFAULT '[]',
+        verification    TEXT NOT NULL DEFAULT '{}',
+        next_action     TEXT,
+        branch          TEXT,
+        source_chats    TEXT NOT NULL DEFAULT '[]',
+        created_at      INTEGER NOT NULL,
+        updated_at      INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pt_project ON project_tasks(project_id, status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_pt_chat ON project_tasks(chat_id);
+    `)
+  }
+
   // Автомиграция: name колонка в chat_checkpoints — для именованных снапшотов
   // (/snapshot <name>). NULL у обычных чекпоинтов (auto-checkpoint на каждый turn).
   // Именованные снапшоты — поименованные точки отката, которые пользователь

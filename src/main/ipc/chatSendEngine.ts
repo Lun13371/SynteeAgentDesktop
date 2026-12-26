@@ -17,8 +17,10 @@ import {
 } from '../../core/db'
 import { getDelegatedRequest } from '../../core/db/delegatedChats'
 import { getContextPreferences, filterContextHistory } from '../../core/db/contextControls'
-import { extractMemoriesFromConversation, saveMemory } from '../../core/memory/MemoryEngine'
-import { saveMemoryItem, bumpMemoryHit, searchAllSources } from '../../core/memory/MemoryStore'
+import { extractMemoriesFromConversation } from '../../core/memory/MemoryEngine'
+import { saveMemoryItem } from '../../core/memory/MemoryStore'
+import { runRecall } from './memoryRecall'
+import { appendTaskDecision, appendTaskFiles, upsertTaskFromTodo } from '../../core/memory/projectTasks'
 import { getGlobalMemoryEnabled, getMemorySettings } from '../../core/memory/globalMemorySettings'
 import { onCompactionTrigger } from '../../core/memory/extractor'
 import { extractAndSaveOutcomes } from '../../core/memory/outcomeExtractor'
@@ -823,14 +825,33 @@ async function runChatSendScoped(
         deleteStreamingBuffer(assistantMsgId)
       }
       if (!params.incognito && !localModelAnswer) {
-        // Fast-path: regex-извлечение для явного «запомни X» / «меня зовут X»
-        // (мгновенно, без LLM). Фаза 3 добавляет LLM-extract на idle/compaction.
+        // Fast-path: явное «запомни X» / «меня зовут X».
+        // Пишем сразу в унифицированное хранилище memory_items (а не только в
+        // legacy `memories`, которое recall_memory не видит), как user_explicit
+        // → pinned: защищено от авто-перезаписи и decay.
         const facts = extractMemoriesFromConversation(params.content, fullText)
-        facts.forEach(f => saveMemory(f))
+        for (const f of facts) {
+          // Ключ нормализуем: «запомни X» и «запомни X, пожалуйста» должны
+          // обновлять одну запись, а не плодить копии.
+          const normalizedKey = String(f.key).toLowerCase().replace(/\s+/g, ' ').replace(/[.,;:!?]+$/g, '').trim().slice(0, 60)
+          void saveMemoryItem({
+            title: String(f.value).slice(0, 80),
+            content: f.value,
+            kind: 'user_fact',
+            scope: 'global',
+            category: f.category,
+            key: normalizedKey,
+            source: f.source === 'user_explicit' ? 'user_explicit' : 'agent_tool',
+            confidence: f.confidence,
+            importance: 0.9,
+            pinned: f.source === 'user_explicit',
+            status: 'active',
+            chatId: params.chatId,
+          }).catch(e => log('[chat] explicit memory save failed: %s', (e as Error).message))
+        }
 
-        // Фаза 3 + end-of-task: см. ниже — один и тот же turn не должен уходить
-        // в LLM-извлечение дважды (раньше idle-таймер и немедленный extract
-        // срабатывали ОБА и делали два одинаковых LLM-вызова на один ответ).
+        // Извлечение фактов + (отложенно) уроков из agent_logs.
+        // Дедуп по turnKey (id assistant-сообщения) — в chatShared.
         try {
           let idleProjectId: string | undefined
           const wctx = (() => { try { return getChatWorkdirContext(params.chatId) } catch { return null } })()
@@ -839,30 +860,23 @@ async function runChatSendScoped(
             idleProjectId = found?.id
           }
 
-          // End-of-task триггер: если в этом turn'е НЕ было tool_calls —
-          // задача завершена, извлекаем факты сразу (без 10 мин ожидания).
-          const hadToolCalls = Array.isArray(steps) && steps.some(
-            (s: unknown) => typeof s === 'object' && s !== null && (s as { type: string }).type === 'tool_call'
-          )
           const longEnough = params.content.trim().length >= 20 && !params.content.startsWith('/')
-          if (!hadToolCalls) {
-            // Немедленное извлечение И снятие возможного idle-таймера: без
-            // второго, отложенного вызова для этого же turn'а.
+          if (longEnough) {
+            // Факты извлекаем СРАЗУ для любого содержательного turn'а —
+            // включая агентные задачи с инструментами (правки файлов,
+            // рефакторинг, исправление ошибок). Раньше немедленный триггер
+            // срабатывал только при `!hadToolCalls`, т.е. самая содержательная
+            // работа разработки проходила мимо него.
             cancelIdleExtraction(params.chatId)
-            if (longEnough) {
-              void runTurnMemoryExtraction(store, {
-                chatId: params.chatId,
-                userMessage: params.content,
-                assistantMessage: fullText,
-                projectId: idleProjectId,
-                turnKey: assistantMsgId,
-              })
-            }
-          } else if (longEnough) {
-            // Агентный turn (были инструменты): следующий шаг может продолжить
-            // ту же задачу, поэтому извлекаем по простою через 10 минут — там
-            // же outcome-extraction из agent_logs. Тот же turn, что уже
-            // извлёкся, повторно в модель не уйдёт (дедуп по turnKey).
+            void runTurnMemoryExtraction(store, {
+              chatId: params.chatId,
+              userMessage: params.content,
+              assistantMessage: fullText,
+              projectId: idleProjectId,
+              turnKey: assistantMsgId,
+            })
+            // Idle-таймер: outcome-extraction из agent_logs по простою.
+            // Тот же turn факты повторно в LLM не отправит (turnKey занят).
             scheduleIdleExtraction(store, params.chatId, params.content, fullText, idleProjectId, assistantMsgId)
           }
         } catch { /* ok — extract опционален */ }
@@ -1672,15 +1686,27 @@ async function runChatSendScoped(
           win?.webContents.send('agent:status', { msgId: msg.msgId, chatId: msg.chatId, text: msg.text })
           break
 
-        case 'todo_update':
+        case 'todo_update': {
           run.bufferedTodo = msg.items as typeof run.bufferedTodo
           run.checkpointDirty = true
+          // Project Tasks: прогресс плана агента (completed/remaining/next)
+          // сохраняется на уровне проекта — новый чат сможет продолжить работу.
+          try {
+            if (!params.incognito) {
+              upsertTaskFromTodo({
+                projectId: chatProjectId,
+                chatId: params.chatId,
+                items: (msg.items as Array<{ text: string; status: string }>) ?? [],
+              })
+            }
+          } catch (e) { log('[chat] project task sync failed: %s', (e as Error).message) }
           if (summaryTaskId && msg.msgId === assistantMsgId) {
             const state = getTaskSummaryState(params.chatId); const task = state.tasks.find(t => t.id === summaryTaskId)
             if (task) { task.todo = run.bufferedTodo.slice(0, 100).map(x => ({ text: String(x.text).slice(0, 300), status: x.status })); task.updatedAt = Date.now(); const next = upsertTaskSummary(task); broadcastTaskSummary?.(params.chatId, next) }
           }
           win?.webContents.send('agent:todo', { msgId: msg.msgId, chatId: msg.chatId, items: msg.items })
           break
+        }
 
         case 'orchestration_progress': {
           // §orchestration — прогресс фаз one-turn оркестрации. Одно событие на
@@ -2246,6 +2272,9 @@ async function runChatSendScoped(
           const filePath = msg.path as string
           if (filePath) {
             noteBriefingChanges(chatWorkdir, [filePath])
+            try {
+              if (!params.incognito) appendTaskFiles(chatProjectId ?? '', params.chatId, [filePath])
+            } catch (e) { log('[chat] project task files failed: %s', (e as Error).message) }
             win?.webContents.send('file:changed', { path: filePath })
           }
           break
@@ -2272,6 +2301,9 @@ async function runChatSendScoped(
               })
               // Knowledge graph: heuristic extract из project_decision/convention
               if ((item.kind === 'project_decision' || item.kind === 'convention') && item.projectId) {
+                try {
+                  appendTaskDecision(item.projectId, String(msg.chatId ?? ''), item.title || item.content.slice(0, 120))
+                } catch { /* задача могла быть завершена — не критично */ }
                 try {
                   const r = incrementalUpdateDecision(item)
                   log('[chat:send] graph decision update: nodes=%d edges=%d', r.nodes, r.edges)
@@ -2322,59 +2354,29 @@ async function runChatSendScoped(
         case 'recall_memory': {
           ;(async () => {
             try {
-              const requestedScope = msg.scope as 'global' | 'project' | 'all' | undefined
-              if (!getMemorySettings().enabled) {
-                worker.postMessage({ type: 'recall_memory_reply', replyId: msg.replyId, success: false, results: [], error: 'Память Syntee выключена пользователем: чтение запрещено.' })
-                return
-              }
-              if (!getGlobalMemoryEnabled() && requestedScope === 'global') {
-                worker.postMessage({ type: 'recall_memory_reply', replyId: msg.replyId, success: false, results: [], error: 'Глобальная память выключена пользователем: чтение запрещено. Проектная память — отдельная область.' })
-                return
-              }
-              const effectiveScope = requestedScope
-              const results = await searchAllSources({
-                query: msg.query as string,
-                kind: msg.kind as 'user_fact' | 'project_decision' | 'convention' | 'conversation' | 'agent_outcome' | undefined,
-                scope: effectiveScope,
+              // Режимы search/read/resume/tasks/recent + активные задачи при
+              // «продолжить» — единая реализация в memoryRecall.ts (используется
+              // и субагентами в AgentManager).
+              const reply = await runRecall({
+                query: msg.query as string | undefined,
+                mode: msg.mode as string | undefined,
+                id: msg.id as string | undefined,
+                kind: msg.kind as string | undefined,
+                scope: msg.scope as string | undefined,
                 projectId: msg.projectId as string | undefined,
                 limit: msg.limit as number | undefined,
-                sources: msg.sources as 'all' | ('memory' | 'messages' | 'summaries' | 'agent_logs' | 'pinned')[] | undefined,
+                sources: msg.sources as string[] | undefined,
                 crossProject: msg.crossProject as boolean | undefined,
               })
-              // Feedback loop: bump access_count + importance для memory_items,
-              // которые попали в результаты. Часто вспоминаемые факты получают
-              // boost и защищены от decayPrune (access_count > 0).
-              try {
-                const hitIds = results
-                  .filter(r => r.source === 'memory' && r.item?.id)
-                  .map(r => r.item!.id)
-                if (hitIds.length > 0) {
-                  const bumped = bumpMemoryHit(hitIds)
-                  if (bumped > 0) log('[chat] memory feedback: bumped %d items (recall query="%s")', bumped, (msg.query as string).slice(0, 50))
-                }
-              } catch (e) {
-                log('[chat] memory feedback bump failed: %s', (e as Error).message)
+              if (reply.success && reply.results.length > 0) {
+                log('[chat] recall ok: %d results (mode=%s query="%s")', reply.results.length, String(msg.mode ?? 'search'), String(msg.query ?? '').slice(0, 50))
               }
               worker.postMessage({
                 type: 'recall_memory_reply',
                 replyId: msg.replyId,
-                success: true,
-                results: results.map(r => ({
-                  source: r.source,
-                  title: r.item?.title ?? null,
-                  content: r.content,
-                  score: r.score,
-                  // memory-specific:
-                  kind: r.item?.kind,
-                  scope: r.item?.scope,
-                  key: r.item?.key ?? null,
-                  // chat-specific:
-                  chatId: r.chatId,
-                  chatTitle: r.chatTitle,
-                  messageId: r.messageId,
-                  role: r.role,
-                  date: r.date,
-                })),
+                success: reply.success,
+                results: reply.results,
+                ...(reply.error ? { error: reply.error } : {}),
               })
             } catch (e) {
               worker.postMessage({

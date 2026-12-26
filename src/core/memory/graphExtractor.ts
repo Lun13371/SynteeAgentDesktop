@@ -119,6 +119,90 @@ export function extractFromDecisionHeuristic(params: {
     }
   }
 
+  // 4. Cross-link with real code map: файлы/символы, упомянутые в решении.
+  //    Раньше граф памяти не имел связи с картой кода (Project Map) и жил
+  //    отдельным подграфом decision/concept. Теперь decision ссылается на
+  //    существующие файлы/символы карты кода (best-effort, без LLM).
+  const codeLinks = linkDecisionToCodeMap(projectId, decisionLabelShort, content)
+  nodes += codeLinks.nodes
+  edges += codeLinks.edges
+
+  return { nodes, edges }
+}
+
+const CODE_FILE_RE = /[\w./@\\-]+\.(?:tsx?|jsx?|mjs|cjs|rs|json|css|md|py|cs|java|kt|go|sql|ya?ml)\b/g
+
+/**
+ * Связать decision-узел с реальными файлами/символами карты кода проекта.
+ * Ищет упомянутые в тексте пути (по суффиксу в code_map_files) и имена
+ * символов (по code_map_nodes.name). Создаёт узлы type='file'/'symbol' с
+ * source_kind='project_map' и рёбра references. Best-effort: карты кода
+ * может не быть — тогда просто ничего не делает.
+ */
+function linkDecisionToCodeMap(
+  projectId: string,
+  decisionLabel: string,
+  content: string,
+): { nodes: number; edges: number } {
+  let edges = 0
+  let nodes = 0
+  try {
+    const db = getDB()
+    const fileMentions = [...new Set((content.match(CODE_FILE_RE) ?? []).map(m => m.replace(/\\/g, '/').replace(/^\.\//, '')))].slice(0, 6)
+    const findFile = db.prepare(
+      `SELECT path FROM code_map_files
+       WHERE project_id = ? AND (path = ? OR path LIKE ?)
+       LIMIT 1`
+    )
+    for (const mention of fileMentions) {
+      try {
+        const row = findFile.get(projectId, mention, `%/${mention}`) as { path: string } | undefined
+        if (!row) continue
+        upsertEdge({
+          projectId,
+          fromType: 'decision',
+          fromLabel: decisionLabel,
+          toType: 'file',
+          toLabel: row.path,
+          type: 'references',
+          toSourceKind: 'project_map',
+          metadata: { evidence: 'code_map_file_mention' },
+        })
+        edges++
+        nodes++
+      } catch { /* отдельный файл не найден — пропускаем */ }
+      if (edges >= 6) break
+    }
+    if (edges < 6) {
+      const names = [...new Set((content.match(/\b[A-Za-z_][A-Za-z0-9_]{4,}\b/g) ?? []))]
+        .filter(n => /[a-z]/.test(n))
+        .slice(0, 6)
+      const findSymbol = db.prepare(
+        `SELECT name, file_path FROM code_map_nodes
+         WHERE project_id = ? AND name = ? AND kind != 'file'
+         LIMIT 1`
+      )
+      for (const name of names) {
+        if (edges >= 6) break
+        try {
+          const row = findSymbol.get(projectId, name) as { name: string; file_path: string } | undefined
+          if (!row) continue
+          upsertEdge({
+            projectId,
+            fromType: 'decision',
+            fromLabel: decisionLabel,
+            toType: 'symbol',
+            toLabel: row.name,
+            type: 'references',
+            toSourceKind: 'project_map',
+            metadata: { evidence: 'code_map_symbol_mention', file: row.file_path },
+          })
+          edges++
+          nodes++
+        } catch { /* пропускаем */ }
+      }
+    }
+  } catch { /* таблицы карты кода могут отсутствовать */ }
   return { nodes, edges }
 }
 

@@ -745,6 +745,24 @@ declare const synteeAPI: {
         getCategories: (projectId?: string) => Promise<any>;
         createCategory: (input: unknown) => Promise<any>;
         deleteCategory: (id: string) => Promise<any>;
+        setStatus: (id: string, status: string) => Promise<any>;
+        diagnose: (params: {
+            query: string;
+            projectId?: string;
+        }) => Promise<any>;
+        cleanup: (options?: {
+            dryRun?: boolean;
+            projectId?: string;
+        }) => Promise<any>;
+        health: () => Promise<any>;
+    };
+    tasks: {
+        list: (projectId: string, opts?: {
+            includeDone?: boolean;
+        }) => Promise<any>;
+        setStatus: (id: string, status: string) => Promise<any>;
+        update: (id: string, patch: unknown) => Promise<any>;
+        delete: (id: string) => Promise<any>;
     };
     graph: {
         get: (projectId: string, opts?: unknown) => Promise<any>;

@@ -8,6 +8,7 @@ import {
 import { getContextPreferences } from '../../core/db/contextControls'
 import type { ContextInspection } from '../../shared/types/contextControls'
 import { buildCuratedSummary } from '../../core/memory/MemoryStore'
+import { formatProjectTaskBriefing, getLatestActiveProjectTask, isContinuationQuery } from '../../core/memory/projectTasks'
 import { getGlobalMemoryEnabled, getMemorySettings } from '../../core/memory/globalMemorySettings'
 import { getToolSettings, isToolDisabled } from '../../shared/toolSettings'
 import { buildProjectGraph } from '../../core/memory/graphBuilder'
@@ -129,6 +130,19 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
     memoryContext = includeMemory
       ? withRetrySync('buildCuratedSummary', () => buildCuratedSummary(memorySettings.project ? promptProjectId : undefined, { query }), '')
       : ''
+    // Продолжение работы («продолжи/дальше/с того места»): к сводке добавляем
+    // полную карточку активной задачи проекта — что сделано, что осталось,
+    // следующий шаг, файлы, решения. В новом чате модель продолжает работу
+    // без расспросов «а что мы делали».
+    if (includeMemory && memorySettings.project && promptProjectId && isContinuationQuery(query)) {
+      try {
+        const task = getLatestActiveProjectTask(promptProjectId)
+        if (task) {
+          const card = formatProjectTaskBriefing(task, true)
+          memoryContext = `${memoryContext ? memoryContext + '\n\n' : ''}[Продолжение задачи проекта]\n${card}`
+        }
+      } catch { /* таблица задач может быть недоступна — не блокируем промпт */ }
+    }
     workingMemory = includeMemory && memorySettings.chat
       ? withRetrySync('workingMemory', () => chatId ? getWorkingMemory(chatId) : '', '')
       : ''

@@ -300,15 +300,16 @@ export function scheduleIdleExtraction(
 
   const timer = setTimeout(async () => {
     idleExtractTimers.delete(chatId)
-    // Тот же turn мог уже извлечься end-of-task триггером — тогда это no-op.
-    const ran = await runTurnMemoryExtraction(store, {
+    // Тот же turn мог уже извлечься end-of-task триггером — тогда факты не
+    // дублируем (turnKey занят → no-op), но outcome-extraction из agent_logs
+    // всё равно полезен: уроки из действий агента не зависят от фактов.
+    await runTurnMemoryExtraction(store, {
       chatId,
       userMessage: pendingUser,
       assistantMessage: pendingAssistant,
       projectId,
       turnKey,
     })
-    if (!ran) return
     // Фаза 4: outcome-extraction из agent_logs (параллельно, не блокирует)
     extractAndSaveOutcomes(store, { chatId, projectId })
       .then(r => log('[chat] idle outcome extraction: chatId=%s extracted=%d', chatId, r.extracted))

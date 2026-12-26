@@ -36,9 +36,9 @@ import { stripFinalMarkers } from '../../shared/finalAnswer'
 import { activeRuns, confirmCallbacks, questionCallbacks } from '../ipc/chatShared'
 import { extensionToolReply } from '../ipc/extensionTools'
 import { getNotificationManager } from './NotificationManager'
-import { searchAllSources, saveMemoryItem, type SaveMemoryInput } from '../../core/memory/MemoryStore'
-import { bumpMemoryHit } from '../../core/memory/store/utils'
-import { getMemorySettings, getGlobalMemoryEnabled } from '../../core/memory/globalMemorySettings'
+import { saveMemoryItem, type SaveMemoryInput } from '../../core/memory/MemoryStore'
+import { runRecall } from '../ipc/memoryRecall'
+import { getMemorySettings } from '../../core/memory/globalMemorySettings'
 import { persistApprovalGrant } from '../services/approvalAllowlist'
 import { getAssistantsSettings } from '../assistants/bridge'
 import { getBriefingContinuityWithin, noteBriefingChanges } from '../assistants/gitBriefingCache'
@@ -1327,33 +1327,19 @@ resolve({ summary: record.summary, error: record.error })
             const replyId = msg.replyId as string
             ;(async () => {
               try {
-                const scope = msg.scope as 'global' | 'project' | 'all' | undefined
-                if (!getMemorySettings().enabled) {
-                  worker.postMessage({ type: 'recall_memory_reply', replyId, success: false, results: [], error: 'Память выключена.' })
-                  return
-                }
-                if (!getGlobalMemoryEnabled() && scope === 'global') {
-                  worker.postMessage({ type: 'recall_memory_reply', replyId, success: false, results: [], error: 'Глобальная память выключена.' })
-                  return
-                }
-                const results = await searchAllSources({
-                  query: msg.query as string,
-                  kind: msg.kind as never,
-                  scope,
+                // Единая реализация (search/read/resume/tasks/recent), как в main-чате.
+                const reply = await runRecall({
+                  query: msg.query as string | undefined,
+                  mode: msg.mode as string | undefined,
+                  id: msg.id as string | undefined,
+                  kind: msg.kind as string | undefined,
+                  scope: msg.scope as string | undefined,
                   projectId: msg.projectId as string | undefined,
                   limit: msg.limit as number | undefined,
-                  sources: msg.sources as never,
+                  sources: msg.sources as string[] | undefined,
                   crossProject: msg.crossProject as boolean | undefined,
                 })
-                try {
-                  const ids = results.filter(r => r.source === 'memory' && r.item?.id).map(r => r.item!.id)
-                  if (ids.length) bumpMemoryHit(ids)
-                } catch (e) { console.warn('[AgentManager] recall feedback failed:', e) }
-                worker.postMessage({ type: 'recall_memory_reply', replyId, success: true, results: results.map(r => ({
-                  source: r.source, title: r.item?.title ?? null, content: r.content, score: r.score,
-                  kind: r.item?.kind, scope: r.item?.scope, key: r.item?.key ?? null,
-                  chatId: r.chatId, chatTitle: r.chatTitle, messageId: r.messageId, role: r.role, date: r.date,
-                })) })
+                worker.postMessage({ type: 'recall_memory_reply', replyId, success: reply.success, results: reply.results, ...(reply.error ? { error: reply.error } : {}) })
               } catch (e) {
                 worker.postMessage({ type: 'recall_memory_reply', replyId, success: false, results: [], error: e instanceof Error ? e.message : String(e) })
               }

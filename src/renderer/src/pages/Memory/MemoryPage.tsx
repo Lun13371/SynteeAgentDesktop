@@ -9,6 +9,7 @@ import Toggle from '../../components/ui/Toggle/Toggle'
 import { useSettingsStore } from '../../store/settings.store'
 import { useNavStore } from '../../store/nav.store'
 import MemoryGraphTab from './MemoryGraphTab'
+import MemoryInsightsTab from './MemoryInsightsTab'
 import { useToast } from '../../components/ui/Toast/Toast'
 import { whileHoverSm, whileTapSm, whileHoverTiny, whileTapTiny, whileHoverWide, whileTapWide, whileHoverListItem, whileTapListItem, springHover } from '../../utils/motionPresets'
 import './MemoryPage.css'
@@ -141,7 +142,7 @@ export default function MemoryPage() {
   const [newImportance, setNewImportance] = useState<number>(0.5)
   const [newCatName, setNewCatName] = useState('')
   const [newCatLabel, setNewCatLabel] = useState('')
-  const [activeTab, setActiveTab] = useState<'list' | 'graph'>('list')
+  const [activeTab, setActiveTab] = useState<'list' | 'graph' | 'insights'>('list')
   const [projects, setProjects] = useState<Array<{ id: string; name: string; workdir: string }>>([])
   const [selectedProjectId, setSelectedProjectId] = useState<string>(() => filterProjectId)
   const [expandedItems, setExpandedItems] = useState<Set<string>>(new Set())
@@ -450,9 +451,9 @@ export default function MemoryPage() {
         </div>
       )}
 
-      {/* Табы: Записи | Граф — segmented control со скользящим pill */}
+      {/* Табы: Записи | Граф | Задачи и диагностика — segmented control со скользящим pill */}
       <div className="memory-tabs" role="tablist" aria-label="Разделы памяти">
-        {(['list', 'graph'] as const).map(t => (
+        {(['list', 'graph', 'insights'] as const).map(t => (
           <motion.button
             key={t}
             role="tab"
@@ -470,8 +471,8 @@ export default function MemoryPage() {
                 transition={{ type: 'spring', stiffness: 420, damping: 34 }}
               />
             )}
-            <AppIcon name={t === 'list' ? 'listChecks' : 'gitBranch'} size="sm" />
-            <span className="memory-tab-label">{t === 'list' ? 'Записи' : 'Граф знаний'}</span>
+            <AppIcon name={t === 'list' ? 'listChecks' : t === 'graph' ? 'gitBranch' : 'activity'} size="sm" />
+            <span className="memory-tab-label">{t === 'list' ? 'Записи' : t === 'graph' ? 'Граф знаний' : 'Задачи и диагностика'}</span>
           </motion.button>
         ))}
       </div>
@@ -853,6 +854,17 @@ export default function MemoryPage() {
       {activeTab === 'graph' && (
         <div className="memory-graph-container">
           <MemoryGraphTab
+            selectedProjectId={selectedProjectId}
+            onSelectProject={setSelectedProjectId}
+            projects={projects}
+          />
+        </div>
+      )}
+
+      {/* Задачи проекта и диагностика памяти */}
+      {activeTab === 'insights' && (
+        <div className="memory-graph-container">
+          <MemoryInsightsTab
             selectedProjectId={selectedProjectId}
             onSelectProject={setSelectedProjectId}
             projects={projects}

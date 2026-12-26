@@ -836,6 +836,18 @@ const synteeAPI = {
     getCategories: (projectId?: string) => ipcRenderer.invoke('memory:getCategories', projectId),
     createCategory: (input: unknown) => ipcRenderer.invoke('memory:createCategory', input),
     deleteCategory: (id: string) => ipcRenderer.invoke('memory:deleteCategory', id),
+    setStatus: (id: string, status: string) => ipcRenderer.invoke('memory:setStatus', id, status),
+    diagnose: (params: { query: string; projectId?: string }) => ipcRenderer.invoke('memory:diagnose', params),
+    cleanup: (options?: { dryRun?: boolean; projectId?: string }) => ipcRenderer.invoke('memory:cleanup', options),
+    health: () => ipcRenderer.invoke('memory:health'),
+  },
+
+  // Project Tasks — незавершённая работа проекта (переживает чаты)
+  tasks: {
+    list: (projectId: string, opts?: { includeDone?: boolean }) => ipcRenderer.invoke('tasks:list', projectId, opts),
+    setStatus: (id: string, status: string) => ipcRenderer.invoke('tasks:setStatus', id, status),
+    update: (id: string, patch: unknown) => ipcRenderer.invoke('tasks:update', id, patch),
+    delete: (id: string) => ipcRenderer.invoke('tasks:delete', id),
   },
 
   // Knowledge Graph (per-project: узлы + рёбра, force-directed визуализация)
