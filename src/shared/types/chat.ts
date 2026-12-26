@@ -40,6 +40,8 @@ export interface Project {
   contextFiles?: string[]  // JSON-массив относительных путей к .md файлам для контекста
   autoDiscoverInstructions?: boolean  // авто-дискавери AGENTS.md/CLAUDE.md/.syntee/instructions.md
   disabledDiscoveryFiles?: string[]  // стандартные файлы, отключённые из авто-дискавери
+  /** Политика доверия к источникам проекта (MCP/скиллы/команды/плагины + уведомления). */
+  sourcesTrust?: import('./projectSources').ProjectSourcesTrust
   createdAt: number
   lastUsed: number
 }

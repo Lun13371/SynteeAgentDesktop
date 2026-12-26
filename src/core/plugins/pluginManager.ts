@@ -425,6 +425,12 @@ export class PluginManager {
     this.watchers.clear()
   }
 
+  /** Есть ли у плагина сохранённое состояние (false = плагин ещё не встречался). */
+  hasState(pluginId: string): boolean {
+    const stateMap = (this.store.get('pluginsState') as Record<string, PluginState> | undefined) ?? {}
+    return Object.prototype.hasOwnProperty.call(stateMap, pluginId)
+  }
+
   /** Состояние плагина (по умолчанию выключен — явный opt-in). */
   getState(pluginId: string): PluginState {
     const stateMap = (this.store.get('pluginsState') as Record<string, PluginState> | undefined) ?? {}

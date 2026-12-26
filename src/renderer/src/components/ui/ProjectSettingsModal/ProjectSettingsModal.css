@@ -19,7 +19,7 @@
 }
 
 .psm-modal {
-  width: 560px;
+  width: 780px;
   max-width: calc(100vw - 48px);
   max-height: calc(100vh - 60px);
   display: flex;
@@ -665,4 +665,474 @@
   font-size: 12px;
   color: var(--text-muted);
   font-weight: 500;
+}
+
+/* ─────────────────────────────────────────────────────────────────────
+   Вкладки «Источники проекта»: боковая навигация + секции MCP/скиллов/
+   команд/плагинов/доверия/глобальных источников.
+   ───────────────────────────────────────────────────────────────────── */
+
+.psm-shell {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.psm-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 168px;
+  flex-shrink: 0;
+  padding: 14px 10px;
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+}
+
+.psm-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.psm-nav-item:hover {
+  background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+  color: var(--text-primary);
+}
+.psm-nav-item--active {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.psm-nav-label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.psm-nav-count {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--text-muted) 15%, transparent);
+  padding: 1px 5px;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+.psm-tab-mobile-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.psm-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.psm-tab-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.psm-tab-head-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.psm-tab-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.psm-tab-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+.psm-tab-count {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+.psm-tab-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.psm-refresh {
+  padding: 5px 10px;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+/* Корень источника (относительный путь + кнопка открытия папки) */
+.psm-source-root {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px dashed var(--border);
+  background: color-mix(in srgb, var(--text-primary) 2%, transparent);
+}
+.psm-source-root-path {
+  flex: 1;
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-family: var(--mono-font, 'Cascadia Code', 'JetBrains Mono', monospace);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.psm-source-root-open {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 2px;
+  border-radius: 6px;
+  display: flex;
+  transition: color 0.12s, background 0.12s;
+}
+.psm-source-root-open:hover {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.psm-source-root-missing {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+/* Список источников */
+.psm-src-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.psm-src-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--text-primary) 3%, transparent);
+  overflow: hidden;
+}
+.psm-src-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+}
+.psm-src-expand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  background: none;
+  border: none;
+  border-radius: 6px;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s, color 0.12s;
+}
+.psm-src-expand:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text-primary) 8%, transparent);
+  color: var(--text-primary);
+}
+.psm-src-expand:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.psm-src-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--text-muted) 55%, transparent);
+  flex-shrink: 0;
+}
+.psm-src-dot--connected { background: var(--success, #22c55e); }
+.psm-src-dot--connecting { background: var(--warning, #f59e0b); }
+.psm-src-dot--error { background: var(--danger, #ef4444); }
+.psm-src-dot--disconnected { background: color-mix(in srgb, var(--text-muted) 55%, transparent); }
+.psm-src-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.psm-src-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.psm-src-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.psm-src-badge {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--text-muted) 15%, transparent);
+  padding: 1px 6px;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+.psm-src-badge--warn {
+  color: var(--warning, #f59e0b);
+  background: color-mix(in srgb, var(--warning, #f59e0b) 15%, transparent);
+}
+.psm-src-state {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.psm-src-state--on {
+  color: var(--success, #22c55e);
+}
+
+/* Инструменты MCP-сервера */
+.psm-src-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 10px 8px 32px;
+  border-top: 1px solid var(--border);
+  overflow: hidden;
+}
+.psm-src-tools--empty {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-style: italic;
+  padding: 8px 10px 8px 32px;
+}
+.psm-src-tool-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 8px;
+}
+.psm-src-tool-row:hover {
+  background: color-mix(in srgb, var(--text-primary) 4%, transparent);
+}
+.psm-src-tool-name {
+  flex: 1;
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-family: var(--mono-font, 'Cascadia Code', 'JetBrains Mono', monospace);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.psm-src-approval {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 500;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: color-mix(in srgb, var(--text-muted) 10%, transparent);
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.12s, background 0.12s, border-color 0.12s;
+}
+.psm-src-approval:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  color: var(--text-primary);
+}
+.psm-src-approval--on {
+  color: var(--warning, #f59e0b);
+  background: color-mix(in srgb, var(--warning, #f59e0b) 12%, transparent);
+}
+.psm-src-approval:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.psm-src-empty {
+  padding: 14px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--border);
+  font-size: 12px;
+  color: var(--text-muted);
+  font-style: italic;
+  text-align: center;
+}
+.psm-src-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--danger, #ef4444) 35%, transparent);
+  background: color-mix(in srgb, var(--danger, #ef4444) 10%, transparent);
+  color: var(--danger, #ef4444);
+  font-size: 12px;
+}
+
+/* Доверие */
+.psm-trust-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.psm-trust-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+/* Доступно проекту (глобальные источники) */
+.psm-global-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.psm-global-group-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+/* Размер/токены файла в списках контекста */
+.psm-file-size {
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.psm-file-size--warn {
+  color: var(--warning, #f59e0b);
+  font-weight: 600;
+}
+.psm-subsection-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.psm-footer-note {
+  margin-right: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* Просмотр содержимого файла инструкции прямо в настройках */
+.psm-instruction-block {
+  display: flex;
+  flex-direction: column;
+}
+.psm-instruction-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+  min-width: 0;
+}
+.psm-instruction-name > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.psm-instruction-name:hover {
+  color: var(--accent);
+}
+.psm-file-preview {
+  overflow: hidden;
+  margin: 2px 0 6px 22px;
+  border-left: 2px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  background: color-mix(in srgb, var(--text-primary) 3%, transparent);
+  border-radius: 0 8px 8px 0;
+}
+.psm-file-preview-body {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 180px;
+  overflow: auto;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  font-family: var(--mono-font, 'Cascadia Code', 'JetBrains Mono', monospace);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.psm-file-preview-note {
+  display: block;
+  padding: 8px 10px;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-style: italic;
+}
+.psm-file-preview-note--error {
+  color: var(--danger, #ef4444);
+  font-style: normal;
+}
+
+@media (max-width: 720px) {
+  .psm-modal { width: calc(100vw - 32px); }
+  .psm-shell { flex-direction: column; }
+  .psm-nav {
+    width: auto;
+    flex-direction: row;
+    overflow-x: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    padding: 8px 10px;
+  }
+  .psm-nav-item { white-space: nowrap; }
 }

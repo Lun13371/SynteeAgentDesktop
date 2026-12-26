@@ -15,6 +15,7 @@
 import { create } from 'zustand'
 import type { Skill, SkillState, SkillFolderUpdate, McpServerRuntime, MarketplaceMcpServer, MarketplaceSkill, PluginRuntime } from '@shared/types'
 import type { PluginStatusbarItem, PluginUiContribution } from '@shared/types/plugin'
+import { pluralRu } from '@shared/plural'
 import { useChatStore } from './chat.store'
 import { usePluginPanelStore } from './pluginPanel.store'
 import { buildPluginTabId } from './ui.store'
@@ -451,6 +452,44 @@ export function initExtensionsPushEvents(): () => void {
     ).catch(() => {})
   })
 
+  // projects:sources-new — детектор нашёл в папке проекта новые источники
+  // (MCP-серверы/скиллы/команды/плагины). Показываем тост-сводку и
+  // перезагружаем списки расширений (состояние уже применено политикой доверия).
+  const offProjectSourcesNew = window.syntee.on('projects:sources-new', (data: unknown) => {
+    const d = data as {
+      projectId: string
+      projectName?: string
+      workdir?: string
+      items?: Array<{ kind: 'instructions' | 'mcp' | 'skills' | 'commands' | 'plugins'; name: string }>
+    }
+    if (!d || !Array.isArray(d.items) || d.items.length === 0) return
+    const counts = new Map<string, number>()
+    for (const item of d.items) counts.set(item.kind, (counts.get(item.kind) ?? 0) + 1)
+    const parts: string[] = []
+    const mcp = counts.get('mcp') ?? 0
+    if (mcp) parts.push(`${mcp} ${pluralRu(mcp, 'MCP-сервер', 'MCP-сервера', 'MCP-серверов')}`)
+    const skills = counts.get('skills') ?? 0
+    if (skills) parts.push(`${skills} ${pluralRu(skills, 'скилл', 'скилла', 'скиллов')}`)
+    const commands = counts.get('commands') ?? 0
+    if (commands) parts.push(`${commands} ${pluralRu(commands, 'команда', 'команды', 'команд')}`)
+    const plugins = counts.get('plugins') ?? 0
+    if (plugins) parts.push(`${plugins} ${pluralRu(plugins, 'плагин', 'плагина', 'плагинов')}`)
+    if (parts.length === 0) return
+    const who = d.projectName ? `«${d.projectName}»` : 'проекте'
+    const text = `Новые источники в ${who}: ${parts.join(', ')}. Смотреть: Настройки проекта → Источники.`
+    void import('../components/ui/Toast/Toast').then(m =>
+      m.useToast.getState().add(text, 'info'),
+    ).catch(() => {})
+    // Обновляем списки расширений, если новые источники в активном проекте.
+    const pid = useChatStore.getState().activeProjectId ?? undefined
+    if (!pid || pid === d.projectId) {
+      const st = useExtensionsStore.getState()
+      st.loadMcpServers(d.projectId ?? pid)
+      st.loadSkills(d.projectId ?? pid)
+      st.loadPlugins(d.projectId ?? pid)
+    }
+  })
+
   return () => {
     offStatus?.()
     offTools?.()
@@ -465,6 +504,7 @@ export function initExtensionsPushEvents(): () => void {
     offPluginStatusbar?.()
     offPluginBadge?.()
     offPluginToast?.()
+    offProjectSourcesNew?.()
     pushInitialized = false
   }
 }

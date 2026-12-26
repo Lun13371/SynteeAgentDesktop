@@ -724,6 +724,16 @@ declare const synteeAPI: {
         getStatuses: () => Promise<import("../shared/types").ProjectStatus[]>;
         getStatus: (id: string) => Promise<import("../shared/types").ProjectStatus | null>;
         setWorkdir: (id: string, workdir: string) => Promise<import("../shared/types").ProjectRelinkResult>;
+        getSources: (projectId: string) => Promise<import("../shared/types/projectSources").ProjectSourcesSnapshot | null>;
+        setSourcesTrust: (params: {
+            projectId: string;
+            trust: import("../shared/types/projectSources").ProjectSourcesTrust;
+        }) => Promise<{
+            ok: boolean;
+            trust?: import("../shared/types/projectSources").ProjectSourcesTrust;
+            error?: string;
+        }>;
+        resetSourcesKnown: (projectId: string) => Promise<any>;
     };
     extensions: {
         setActiveProject: (projectId: string | null) => Promise<any>;
@@ -1107,6 +1117,17 @@ declare const synteeAPI: {
             chatId?: string;
         }) => Promise<any>;
         reload: () => Promise<any>;
+        setEnabled: (params: {
+            projectId?: string;
+            projectWorkdir?: string;
+            name: string;
+            enabled: boolean;
+        }) => Promise<{
+            ok: boolean;
+            name?: string;
+            enabled?: boolean;
+            error?: string;
+        }>;
     };
     mcp: {
         getAll: (params?: {
@@ -1182,6 +1203,7 @@ declare const synteeAPI: {
             enabled?: boolean;
             scope?: unknown;
             consented?: boolean;
+            projectId?: string;
         }) => Promise<any>;
         reload: (pluginId: string) => Promise<any>;
         uninstall: (params: {

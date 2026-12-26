@@ -246,6 +246,13 @@ export function runInitialSchema(db: Database.Database): void {
   if (!projectCols.find(c => c.name === 'disabled_discovery_files')) {
     db.prepare(`ALTER TABLE projects ADD COLUMN disabled_discovery_files TEXT`).run()
   }
+  // sources_trust — JSON-политика доверия к источникам проекта:
+  // { mcp, skills, commands, plugins, notify }. Определяет, включаются ли
+  // автоматически НОВЫЕ источники (MCP/скиллы/команды/плагины), появившиеся
+  // в папке проекта, и слать ли уведомление о них.
+  if (!projectCols.find(c => c.name === 'sources_trust')) {
+    db.prepare(`ALTER TABLE projects ADD COLUMN sources_trust TEXT`).run()
+  }
   if (!projectCols.find(c => c.name === 'color')) {
     db.prepare(`ALTER TABLE projects ADD COLUMN color TEXT`).run()
   }

@@ -16,20 +16,27 @@ export class SkillManager {
     this.globalSkills = null
   }
 
-  autoEnableProjectSkills(projectId: string, workdir: string): boolean {
+  /**
+   * Регистрирует новые проектные скиллы в состоянии. enabledFor решает,
+   * включать ли конкретный новый скилл (политика доверия проекта может
+   * запретить автоматическое включение новых источников → скилл получит
+   * state enabled:false и будет ждать явного включения пользователем).
+   * Возвращает id скиллов, для которых состояние было создано впервые.
+   */
+  autoEnableProjectSkills(projectId: string, workdir: string, enabledFor: (skill: Skill) => boolean = () => true): string[] {
     this.invalidate()
     const skills = this.loadSkills(workdir, projectId).filter(s => s.source === 'project')
     const stateMap = this.readStates()
     const folderStates = this.readFolderStates()
-    let changed = false
+    const fresh: string[] = []
     for (const skill of skills) {
       // A disabled/enabled folder is an explicit choice, not a new skill to auto-enable.
       if (stateMap[skill.id] || this.folderRules(skill.id, skill.source, folderStates).length) continue
-      stateMap[skill.id] = { enabled: true, scope: { type: 'projects', projectIds: [projectId] } }
-      changed = true
+      stateMap[skill.id] = { enabled: enabledFor(skill), scope: { type: 'projects', projectIds: [projectId] } }
+      fresh.push(skill.id)
     }
-    if (changed) this.store.set('skillsState', stateMap)
-    return changed
+    if (fresh.length > 0) this.store.set('skillsState', stateMap)
+    return fresh
   }
 
   loadSkills(projectWorkdir?: string, projectId?: string): Skill[] {

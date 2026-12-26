@@ -817,6 +817,12 @@ const synteeAPI = {
     getStatus: (id: string) => ipcRenderer.invoke('projects:getStatus', id) as Promise<import('../shared/types').ProjectStatus | null>,
     // Перепривязка проекта к другой папке (переезд/переименование каталога).
     setWorkdir: (id: string, workdir: string) => ipcRenderer.invoke('projects:setWorkdir', id, workdir) as Promise<import('../shared/types').ProjectRelinkResult>,
+    // Источники проекта (инструкции, MCP, скиллы, команды, плагины) — снимок
+    // для вкладки «Источники» в настройках проекта.
+    getSources: (projectId: string) => ipcRenderer.invoke('projects:getSources', projectId) as Promise<import('../shared/types/projectSources').ProjectSourcesSnapshot | null>,
+    setSourcesTrust: (params: { projectId: string; trust: import('../shared/types/projectSources').ProjectSourcesTrust }) =>
+      ipcRenderer.invoke('projects:setSourcesTrust', params) as Promise<{ ok: boolean; trust?: import('../shared/types/projectSources').ProjectSourcesTrust; error?: string }>,
+    resetSourcesKnown: (projectId: string) => ipcRenderer.invoke('projects:resetSourcesKnown', projectId),
   },
 
   // Extensions — активация проекта для авто-детекта MCP/skills
@@ -1190,6 +1196,9 @@ const synteeAPI = {
   commands: {
     list: (params?: { projectWorkdir?: string; chatId?: string }) => ipcRenderer.invoke('commands:list', params),
     reload: () => ipcRenderer.invoke('commands:reload'),
+    // Включить/выключить отдельную проектную команду (состояние по workdir).
+    setEnabled: (params: { projectId?: string; projectWorkdir?: string; name: string; enabled: boolean }) =>
+      ipcRenderer.invoke('commands:setEnabled', params) as Promise<{ ok: boolean; name?: string; enabled?: boolean; error?: string }>,
   },
 
   // MCP (Model Context Protocol) — внешние серверы с инструментами.
@@ -1246,7 +1255,7 @@ const synteeAPI = {
       ipcRenderer.invoke('plugins:installDeps', params) as Promise<
         { ok: boolean; error?: string; output?: string }
       >,
-    setState: (params: { pluginId: string; enabled?: boolean; scope?: unknown; consented?: boolean }) =>
+    setState: (params: { pluginId: string; enabled?: boolean; scope?: unknown; consented?: boolean; projectId?: string }) =>
       ipcRenderer.invoke('plugins:setState', params),
     reload: (pluginId: string) => ipcRenderer.invoke('plugins:reload', pluginId),
     uninstall: (params: { pluginId: string; source: 'global' | 'project'; dir?: string }) =>

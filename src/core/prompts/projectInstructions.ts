@@ -28,27 +28,14 @@
 import { existsSync } from 'fs'
 import { stat as fsStat, readFile as fsReadFile } from 'fs/promises'
 import { join } from 'path'
+import { PROJECT_INSTRUCTION_FILES } from '../../shared/projectInstructionFiles'
 
 export interface ProjectInstructions {
   content: string
   source: string
 }
 
-const CANDIDATE_NAMES: readonly string[] = [
-  // SynteeHelper (свой — высший приоритет)
-  '.syntee/instructions.md',
-  // Универсальные / мульти-агентные
-  'AGENTS.md',
-  // Инструмент-специфичные
-  'CLAUDE.md',
-  'GEMINI.md',
-  '.cursorrules',
-  '.cursor/rules.md',
-  '.windsurfrules',
-  '.clinerules',
-  '.github/copilot-instructions.md',
-  'copilot-instructions.md',
-] as const
+const CANDIDATE_NAMES: readonly string[] = PROJECT_INSTRUCTION_FILES
 
 interface CacheEntry {
   mtimeMs: number

@@ -9,6 +9,7 @@ import {
 import { getProjectMemoryCounts } from '../../core/memory/MemoryStore'
 import { projectMapManager } from '../../core/projectMap/mapBuilder'
 import * as mapStore from '../../core/projectMap/mapStore'
+import { resetProjectSourcesKnown } from '../../core/projectSources/projectTrust'
 import { isCodeMapPhaseTerminal } from '../../shared/projectMap'
 import type { Project, ProjectFolderState, ProjectMapSnapshot, ProjectRelinkResult, ProjectStatus } from '../../shared/types'
 import { log } from '../../core/logger'
@@ -187,6 +188,7 @@ export function registerProjectsIPC(mainWindow: ProjectsIPCWindow): void {
   ipcMain.handle('projects:rename', (_, id: string, name: string) => renameProject(id, name))
   ipcMain.handle('projects:delete', async (_, id: string, deleteChats: boolean) => {
     onProjectDeleted(id)
+    resetProjectSourcesKnown(id)
     deleteProject(id, deleteChats)
   })
   ipcMain.handle('projects:getById', (_, id: string) => getProjectById(id))
@@ -245,6 +247,9 @@ export function registerProjectsIPC(mainWindow: ProjectsIPCWindow): void {
       log('[projects:setWorkdir] update failed: %s', (e as Error).message)
       return { success: false, error: 'Эта папка уже привязана к другому проекту' }
     }
+    // Новая папка = другой набор источников: реестр «известных» сбрасываем,
+    // иначе источники новой папки сочтутся старыми и не попадут под политику доверия.
+    resetProjectSourcesKnown(id)
 
     // Карта кода старой папки невалидна: её файлы/узлы ссылаются на прежний
     // каталог. Чистим граф и семантику и запускаем полную сборку заново.

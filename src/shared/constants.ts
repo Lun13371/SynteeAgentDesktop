@@ -290,6 +290,9 @@ export const IPC_EVENTS = {
   MCP_SERVERS_CHANGED: 'mcp:servers-changed',
   // Skills: пуш при изменении .syntee/skills/ (watcher обнаружил новые/удалённые .md)
   SKILLS_UPDATED: 'skills:updated',
+  // Источники проекта: в папке проекта появились новые источники
+  // (MCP-серверы/скиллы/команды/плагины) — payload: ProjectSourcesNewEvent.
+  PROJECT_SOURCES_NEW: 'projects:sources-new',
   // Plugins: список/статус/тулы плагинов изменились — renderer перезагружает
   // список целиком (он небольшой). PLUGINS_LOGS — стрим журнала плагина.
   // PLUGINS_UI_MESSAGE — сообщение плагина в его iframe-панель.

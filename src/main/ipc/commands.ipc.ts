@@ -6,12 +6,14 @@
  *                    (builtin из SLASH_COMMANDS renderer добавляет сам).
  *                    Параметр: { projectWorkdir?: string, chatId?: string }.
  *   commands:reload — сброс кэша (после правки .md-файлов или установки скиллов).
+ *   commands:setEnabled — включить/выключить отдельную ПРОЕКТНУЮ команду
+ *                    (состояние в commandsProjectState по workdir проекта).
  */
-import { ipcMain } from 'electron'
+import { ipcMain, BrowserWindow } from 'electron'
 import { getCommandManager } from '../../core/commands/commandManager'
 import { getPluginManager } from '../../core/plugins/pluginManager'
 import { getSkillManager } from '../../core/skills/skillManager'
-import { getAllProjects, getChatWorkdirContext } from '../../core/db'
+import { getAllProjects, getChatWorkdirContext, getProjectById } from '../../core/db'
 import { SLASH_COMMANDS } from '../../shared/slashCommands'
 import type { SlashCommand } from '../../shared/slashCommands'
 import { buildSkillCommands } from '../../shared/skillCommands'
@@ -81,6 +83,31 @@ export function registerCommandsIPC(): void {
     } catch (e) {
       console.error('[commands:reload] error:', (e as Error).message)
       return false
+    }
+  })
+
+  // Включение/выключение проектной команды. Команда существует только внутри
+  // папки проекта, поэтому состояние пишется по workdir (резолвим из projectId).
+  // После изменения шлём skills:updated — слеш-меню перечитает список команд.
+  ipcMain.handle('commands:setEnabled', (_, params: {
+    projectId?: string
+    projectWorkdir?: string
+    name: string
+    enabled: boolean
+  }) => {
+    try {
+      const workdir = params.projectWorkdir || (params.projectId ? getProjectById(params.projectId)?.workdir : undefined)
+      if (!workdir) return { ok: false, error: 'Проект не найден' }
+      const name = (params.name ?? '').trim()
+      if (!name) return { ok: false, error: 'Не указано имя команды' }
+      getCommandManager().setCommandEnabled(workdir, name, params.enabled !== false)
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.webContents.send('skills:updated', {})
+      }
+      return { ok: true, name, enabled: params.enabled !== false }
+    } catch (e) {
+      console.error('[commands:setEnabled] error:', (e as Error).message)
+      return { ok: false, error: (e as Error).message }
     }
   })
 }

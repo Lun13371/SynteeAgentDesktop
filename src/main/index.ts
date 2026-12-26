@@ -75,6 +75,7 @@ import { registerMarketplaceIPC } from './ipc/marketplace.ipc'
 import { registerPtyIPC } from './ipc/pty.ipc'
 import { registerExtensionsIPC } from './ipc/extensions.ipc'
 import { registerCommandsIPC } from './ipc/commands.ipc'
+import { registerProjectSourcesIPC } from './ipc/projectSources.ipc'
 import { registerMentionsIPC, shutdownMentions } from './ipc/mentions.ipc'
 import { registerProtectedVarsIPC } from './ipc/protectedVars.ipc'
 import { registerAuthIPC, registerDeepLinks } from './ipc/auth.ipc'
@@ -94,6 +95,7 @@ import { installPendingOnQuit, startUpdatePolling, stopUpdatePolling } from './u
 import { initModelCatalog, refreshCatalog } from '../core/tokens/modelCatalog'
 import { initSkillManager } from '../core/skills/skillManager'
 import { initCommandManager } from '../core/commands/commandManager'
+import { initProjectTrust } from '../core/projectSources/projectTrust'
 import { initMcpManager } from '../core/mcp/McpManager'
 import { initPluginManager, getPluginManager } from '../core/plugins/pluginManager'
 import { migrateGlobalMcpToFile } from '../core/mcp/mcpConfig'
@@ -357,8 +359,13 @@ app.whenReady().then(async () => {
   // Skills-менеджер (загрузка .md-скиллов, состояние вкл/выкл, scope).
   initSkillManager(store, app.getPath('userData'))
 
-  // Commands-менеджер (загрузка .md-кастомных slash-команд).
-  initCommandManager()
+  // Commands-менеджер (загрузка .md-кастомных slash-команд + состояние
+  // включённости проектных команд в electron-store).
+  initCommandManager(store)
+
+  // Политика доверия к источникам проекта: реестр известных MCP/скиллов/
+  // команд/плагинов проекта (отличает новые источники от старых).
+  initProjectTrust(store)
 
   // Миграция: переносим старые глобальные MCP из electron-store в файл
   // ~/.syntee/mcp.json (чтобы агент мог редактировать их через edit_file).
@@ -464,6 +471,8 @@ app.whenReady().then(async () => {
   }
   registerCommandsIPC()
   registerMentionsIPC()
+  // Источники проекта: снимок для настроек + политика доверия
+  registerProjectSourcesIPC()
   // Защищённые переменные (секреты юзера → system prompt)
   registerProtectedVarsIPC()
 

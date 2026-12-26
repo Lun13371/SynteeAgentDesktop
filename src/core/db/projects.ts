@@ -1,4 +1,5 @@
-import type { Project } from '../../shared/types'
+import type { Project, ProjectSourcesTrust } from '../../shared/types'
+import { normalizeProjectSourcesTrust } from '../../shared/types/projectSources'
 import { v4 as uuid } from 'uuid'
 import { basename } from 'path'
 import { getDB } from './handle'
@@ -34,23 +35,38 @@ export function createProject(workdir: string, projectContext?: string): Project
   return project
 }
 
-export function getAllProjects(): Project[] {
-  const rows = getDB().prepare(`
-    SELECT id, name, workdir, project_context as projectContext, verification_command as verificationCommand,
-           color, icon, context_files as contextFilesRaw, auto_discover_instructions as autoDiscoverRaw,
-           disabled_discovery_files as disabledDiscoveryFilesRaw,
-           created_at as createdAt, last_used as lastUsed
-    FROM projects ORDER BY last_used DESC
-  `).all() as (Omit<Project, 'contextFiles' | 'autoDiscoverInstructions' | 'disabledDiscoveryFiles'> & { contextFilesRaw: string | null; autoDiscoverRaw: number; disabledDiscoveryFilesRaw: string | null })[]
-  return rows.map(r => ({
+type ProjectRow = Omit<Project, 'contextFiles' | 'autoDiscoverInstructions' | 'disabledDiscoveryFiles' | 'sourcesTrust'> & {
+  contextFilesRaw: string | null
+  autoDiscoverRaw: number
+  disabledDiscoveryFilesRaw: string | null
+  sourcesTrustRaw: string | null
+}
+
+const PROJECT_SELECT = `
+  SELECT id, name, workdir, project_context as projectContext, verification_command as verificationCommand,
+         color, icon, context_files as contextFilesRaw, auto_discover_instructions as autoDiscoverRaw,
+         disabled_discovery_files as disabledDiscoveryFilesRaw, sources_trust as sourcesTrustRaw,
+         created_at as createdAt, last_used as lastUsed
+  FROM projects`
+
+/** Гидратация строки projects в Project (JSON-поля + дефолты). */
+function mapProjectRow(r: ProjectRow): Project {
+  return {
     ...r,
     contextFiles: parseContextFiles(r.contextFilesRaw),
     autoDiscoverInstructions: r.autoDiscoverRaw !== 0,
     disabledDiscoveryFiles: parseContextFiles(r.disabledDiscoveryFilesRaw),
+    sourcesTrust: normalizeProjectSourcesTrust(parseJson(r.sourcesTrustRaw)),
     contextFilesRaw: undefined,
     autoDiscoverRaw: undefined,
     disabledDiscoveryFilesRaw: undefined,
-  })) as Project[]
+    sourcesTrustRaw: undefined,
+  } as Project
+}
+
+export function getAllProjects(): Project[] {
+  const rows = getDB().prepare(`${PROJECT_SELECT} ORDER BY last_used DESC`).all() as ProjectRow[]
+  return rows.map(mapProjectRow)
 }
 
 export function renameProject(id: string, name: string): void {
@@ -106,23 +122,8 @@ export function deleteProject(id: string, deleteChats = false): void {
 }
 
 export function getProjectById(id: string): Project | undefined {
-  const row = getDB().prepare(`
-    SELECT id, name, workdir, project_context as projectContext, verification_command as verificationCommand,
-           color, icon, context_files as contextFilesRaw, auto_discover_instructions as autoDiscoverRaw,
-           disabled_discovery_files as disabledDiscoveryFilesRaw,
-           created_at as createdAt, last_used as lastUsed
-    FROM projects WHERE id = ?
-  `).get(id) as (Omit<Project, 'contextFiles' | 'autoDiscoverInstructions' | 'disabledDiscoveryFiles'> & { contextFilesRaw: string | null; autoDiscoverRaw: number; disabledDiscoveryFilesRaw: string | null }) | undefined
-  if (!row) return undefined
-  return {
-    ...row,
-    contextFiles: parseContextFiles(row.contextFilesRaw),
-    autoDiscoverInstructions: row.autoDiscoverRaw !== 0,
-    disabledDiscoveryFiles: parseContextFiles(row.disabledDiscoveryFilesRaw),
-    contextFilesRaw: undefined,
-    autoDiscoverRaw: undefined,
-    disabledDiscoveryFilesRaw: undefined,
-  } as Project
+  const row = getDB().prepare(`${PROJECT_SELECT} WHERE id = ?`).get(id) as ProjectRow | undefined
+  return row ? mapProjectRow(row) : undefined
 }
 
 /** Проект по рабочей папке (workdir UNIQUE). */
@@ -138,6 +139,21 @@ function parseContextFiles(raw: string | null): string[] | undefined {
     const arr = JSON.parse(raw)
     return Array.isArray(arr) ? arr : undefined
   } catch { return undefined }
+}
+
+/** Парсит JSON-значение из БД. null/битый JSON → undefined. */
+function parseJson(raw: string | null): unknown {
+  if (!raw) return undefined
+  try {
+    return JSON.parse(raw)
+  } catch { return undefined }
+}
+
+/** Сохраняет политику доверия к источникам проекта (MCP/скиллы/команды/плагины). */
+export function setProjectSourcesTrust(id: string, trust: ProjectSourcesTrust): void {
+  const normalized = normalizeProjectSourcesTrust(trust)
+  getDB().prepare(`UPDATE projects SET sources_trust = ? WHERE id = ?`)
+    .run(JSON.stringify(normalized), id)
 }
 
 /** Сохраняет настройки контекстных файлов: кастомные файлы, авто-дискавери,

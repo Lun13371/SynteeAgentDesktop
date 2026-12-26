@@ -65,8 +65,11 @@ export function registerPluginsIPC(store: Store, getWindow: () => BrowserWindow 
     enabled?: boolean
     scope?: ExtensionScope
     consented?: boolean
+    /** Проект, в контексте которого включается проектный плагин
+     *  (нужен для scan/start — проектная папка .syntee/plugins). */
+    projectId?: string
   }) => {
-    const { projectWorkdir, projectId } = resolveProject()
+    const { projectWorkdir, projectId } = resolveProject(params)
     const m = mgr()
     if (params.consented !== undefined) m.setConsented(params.pluginId, params.consented)
     if (params.scope !== undefined) m.setScope(params.pluginId, params.scope)
