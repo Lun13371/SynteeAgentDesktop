@@ -6,8 +6,7 @@ import ToolResultRenderer, { CodeSurface } from './ToolResultRenderer'
 import FileChip from './FileChip'
 import { synthesizeDiffFromArgs, countDiffLines, asArgsObject } from '../../../utils/synthesizeDiff'
 import { ParsedContent, createMdComponents } from '../MessageBubble/markdownRenderer'
-import remarkGfm from 'remark-gfm'
-import remarkMath from 'remark-math'
+import { CHAT_REMARK_MATH, CHAT_REMARK_STREAM } from '../../../utils/chatRemarkPlugins'
 import rehypeKatex from 'rehype-katex'
 import { containsMathMarkers } from '@shared/mathNormalize'
 import ThinkingBlock from '../ThinkingBlock/ThinkingBlock'
@@ -34,6 +33,8 @@ export interface ToolStep {
   success?: boolean
   timestamp: number
   imageUrl?: string
+  /** Абсолютные пути сохранённых растров (native analyze_image) — для превью. */
+  imagePaths?: string[]
   diff?: string  // unified diff для edit_file
   callId?: string  // id tool_call из API — для матчинга call↔result при параллельных тулах
   /** Имя MCP-сервера для MCP-тулов (mcp__server__tool). */
@@ -846,7 +847,7 @@ const DiffBlock = memo(function DiffBlock({ diff, path, isFail }: {
 
 // Один блок итерации
 const IterationBlock = memo(function IterationBlock({
-  iter, isLast, isRunning, mode, liveSessionId, chatId,
+  iter, isLast, isRunning, mode, liveSessionId, chatId, workdir,
 }: {
   iter: Iteration
   isLast: boolean
@@ -855,6 +856,8 @@ const IterationBlock = memo(function IterationBlock({
   liveSessionId?: string
   /** §stop-tool — chatId для остановки выполняющегося run_command. */
   chatId?: string
+  /** Рабочая директория чата — резолв относительных путей медиа в карточках. */
+  workdir?: string
   // Тулы закрыты по умолчанию; раскрытие — только по клику.
 }) {
   const remeasure = useChatRemeasure()
@@ -1092,6 +1095,19 @@ const IterationBlock = memo(function IterationBlock({
             >
 
 
+              {/* Компактный режим: текстовый вывод тулов скрыт, но медиа
+                  (сгенерированная картинка, исходник analyze_video/audio/image)
+                  всё равно показываем при раскрытии карточки. */}
+              {iter.result && mode === 'compact' && (
+                iter.result.imageUrl || iter.result.imagePaths?.length
+                || iter.call.toolName === 'generate_image' || iter.call.toolName === 'analyze_image'
+                || iter.call.toolName === 'analyze_video' || iter.call.toolName === 'analyze_audio'
+              ) && (
+                <div className="tc2-section tc2-section--media">
+                  <ToolResultRenderer call={iter.call} result={iter.result} mode="normal" workdir={workdir} hideText />
+                </div>
+              )}
+
               {/* Пока скрипт выполняется, результата ещё нет — вложенные
                   вызовы показываем из живого трейса шага-вызова. */}
               {!iter.result && codeMode && mode !== 'compact' && (
@@ -1183,24 +1199,10 @@ const IterationBlock = memo(function IterationBlock({
                     </div>
                   )
                 }
-                // image — картинка
-                if (iter.result.imageUrl) {
-                  return (
-                    <div className="tc2-section">
-                      <div className="tc2-section-title" style={{ color: '#4ade80' }}>Результат</div>
-                      <div className="tc2-image-wrap">
-                        <img
-                          src={`file://${iter.result.imageUrl}`}
-                          alt="Результат"
-                          className="tc2-image"
-                          loading="lazy"
-                          decoding="async"
-                          onClick={() => window.open(`file://${iter.result!.imageUrl}`, '_blank')}
-                        />
-                      </div>
-                    </div>
-                  )
-                }
+                // Медиа-инструменты (generate_image / analyze_*) и любой результат
+                // с imageUrl/imagePaths рендерит ToolResultRenderer: внутри
+                // раскрытой карточки показывается само медиа (клик → просмотрщик
+                // правой панели) и текстовый результат.
                 // diff — единая карточка правки: шапка с путём и +N/−M, тело diff
                 if (iter.result.diff) {
                   const isFail = iter.result.success === false
@@ -1213,6 +1215,7 @@ const IterationBlock = memo(function IterationBlock({
                     call={iter.call}
                     result={iter.result}
                     mode={mode}
+                    workdir={workdir}
                   />
                 )
               })()}
@@ -1288,7 +1291,7 @@ const IterationBlock = memo(function IterationBlock({
 }, (prev, next) => prev.iter === next.iter && prev.isLast === next.isLast &&
   prev.isRunning === next.isRunning && prev.mode === next.mode &&
   prev.liveSessionId === next.liveSessionId &&
-  prev.chatId === next.chatId)
+  prev.chatId === next.chatId && prev.workdir === next.workdir)
 
 // Сколько итераций показываем при раскрытии цепочки и шаг догрузки.
 const ITERS_PAGE = 15
@@ -1316,10 +1319,11 @@ const LiveTimer = memo(function LiveTimer({ startTime }: { startTime?: number })
 // ── Группа повторяющихся тулов ──────────────────────────────────────
 // Схлопывает N одинаковых итераций в одну раскрывающуюся строку.
 const GroupBlock = memo(function GroupBlock({
-  group, mode,
+  group, mode, workdir,
 }: {
   group: { type: 'group'; meta: ReturnType<typeof getToolMeta>; iters: Iteration[] }
   mode: ToolOutputMode
+  workdir?: string
 }) {
   const [open, setOpen] = useState(false)
   const remeasure = useChatRemeasure()
@@ -1378,6 +1382,7 @@ const GroupBlock = memo(function GroupBlock({
                   isLast={i === iters.length - 1}
                   isRunning={false}
                   mode={mode}
+                  workdir={workdir}
                 />
               ))}
             </motion.div>
@@ -1536,7 +1541,10 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
     () => sections?.some(s => !!s.text && containsMathMarkers(s.text)) ?? false,
     [sections],
   )
-  const textRemarkPlugins = useMemo(() => (textHasMath ? [remarkGfm, remarkMath] : [remarkGfm]), [textHasMath])
+  const textRemarkPlugins = useMemo(
+    () => (textHasMath ? CHAT_REMARK_MATH : CHAT_REMARK_STREAM),
+    [textHasMath],
+  )
   const textRehypePlugins = useMemo(
     () => (textHasMath ? [[rehypeKatex, { errorColor: 'var(--danger, #e5484d)' }]] : []),
     [textHasMath],
@@ -1997,6 +2005,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                     key={entry.key}
                     group={{ type: 'group', meta: entry.meta, iters: entry.iters }}
                     mode={mode}
+                    workdir={workdir}
                   />
                 )
               }
@@ -2018,6 +2027,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                     mode={mode}
                     liveSessionId={runCmdActive && iter.call.toolName === 'run_command' && !iter.result ? runCmdSessionId : undefined}
                     chatId={chatId}
+                    workdir={workdir}
                   />
                   {extra && <div className="tc2-iter-extra">{extra}</div>}
                 </Fragment>

@@ -1,9 +1,7 @@
 import * as React from 'react'
 import { useState, useMemo, memo, useCallback, useEffect, useRef } from 'react'
-import { copyToClipboard } from '@renderer/utils/clipboard'
 import { motion, AnimatePresence } from 'framer-motion'
-import remarkGfm from 'remark-gfm'
-import remarkMath from 'remark-math'
+import { copyToClipboard } from '@renderer/utils/clipboard'
 import rehypeKatex from 'rehype-katex'
 import { formatTokens, formatTokensFull, formatDuration } from '@shared/format'
 import { containsMathMarkers } from '@shared/mathNormalize'
@@ -15,6 +13,9 @@ import { useToast } from '../Toast/Toast'
 // используемых экспортов выпиливался из прод-бандла, и подсветка отключалась.
 import Logo from '../Logo/Logo'
 import AttachmentPreviewModal from '../AttachmentPreviewModal/AttachmentPreviewModal'
+import ChatMediaCard from '../ChatMedia/ChatMediaCard'
+import { openMediaViewer, toMediaSrc } from '../../../utils/mediaViewer'
+import { toFileUrl } from '../../../utils/openFilePath'
 import type { Message, ToolOutputMode, Attachment, ToolStep } from '../../../../../shared/types'
 import { splitFinalFromIters, stripFinalMarkersStreaming } from '../../../../../shared/finalAnswer'
 import AppIcon from '../AppIcon/AppIcon'
@@ -27,10 +28,15 @@ import AgentCard, { type AgentCardData } from '../AgentCard/AgentCard'
 import OrchestrationCard, { type OrchestrationRunStatus } from '../OrchestrationCard/OrchestrationCard'
 import type { OrchestrationProgress } from '../../../utils/orchestrationProgress'
 import ThinkingBlock from '../ThinkingBlock/ThinkingBlock'
-import { useUIStore, type AvatarStyle } from '../../../store/ui.store'
+import { useUIStore, type AvatarStyle, type MediaViewItem } from '../../../store/ui.store'
 import { useChatStore } from '../../../store/chat.store'
 import { tabActions } from '../../../store/tabs.store'
-import { remarkFilePaths, PATH_RE, isValidPathMatch } from '../../../utils/remarkFilePaths'
+import { PATH_RE, isValidPathMatch } from '../../../utils/remarkFilePaths'
+import {
+  CHAT_REMARK_STREAM,
+  CHAT_REMARK_FULL,
+  CHAT_REMARK_MATH_FULL,
+} from '../../../utils/chatRemarkPlugins'
 import { openFilePath } from '../../../utils/openFilePath'
 import FilePathLink from '../FilePathLink/FilePathLink'
 import {
@@ -387,13 +393,22 @@ function renderAttachChip(
       className={`inline-attach inline-attach--${att.kind}${clickable ? ' inline-attach--clickable' : ''}`}
       onClick={clickable ? (e) => {
         e.stopPropagation()
-        if (isEntity) handleEntityChipClick(att)
-        else onPreviewAttachment?.(att)
+        if (isEntity) { handleEntityChipClick(att); return }
+        // Картинки/видео/аудио вложений → встроенный просмотрщик правой
+        // панели (единый просмотр для чата, markdown и карточек тулов).
+        if (att.kind === 'image' || att.kind === 'video' || att.kind === 'audio') {
+          const src = att.dataUrl || (att.path ? toFileUrl(att.path) : '')
+          if (src) {
+            openMediaViewer({ src, kind: att.kind, name: att.name, path: att.path, size: att.size, mime: att.mime })
+            return
+          }
+        }
+        onPreviewAttachment?.(att)
       } : undefined}
       title={title}
     >
       {att.kind === 'image' && att.dataUrl && <img src={att.dataUrl} alt={att.name} className="inline-attach-thumb" />}
-      {att.kind === 'image' && !att.dataUrl && att.path && <img src={`file://${att.path}`} alt={att.name} className="inline-attach-thumb" />}
+      {att.kind === 'image' && !att.dataUrl && att.path && <img src={toFileUrl(att.path)} alt={att.name} className="inline-attach-thumb" loading="lazy" decoding="async" />}
       {att.kind !== 'image' && (
         <span className="inline-attach-icon">
           {att.kind === 'audio' ? (
@@ -629,6 +644,14 @@ const MessageContent = memo(function MessageContent({
     return toolSteps.filter(s => s.type === 'tool_result' && s.imageUrl)
   }, [isUser, toolSteps, liveIters, message])
 
+  // Галерея сгенерированных картинок (несколько за сообщение) — навигация
+  // стрелками в просмотрщике. Одна картинка → как обычная карточка.
+  const toolGallery = useMemo<MediaViewItem[]>(() => (
+    toolImages.length > 1
+      ? toolImages.map(s => ({ src: toMediaSrc(s.imageUrl!), kind: 'image' as const, name: 'Сгенерированное изображение' }))
+      : []
+  ), [toolImages])
+
   // ── Единая лента хода работы сообщения ────────────────────────────────
   // Раньше ToolChain рендерился на КАЖДУЮ итерацию → в чате появлялась
   // стопка «Выполнено за 356мс · 1 действие», «… 21мс · 1 действие».
@@ -772,8 +795,11 @@ const MessageContent = memo(function MessageContent({
   // stat-проверки дедуплицированы кэшем pathStatus (один IPC на уникальный
   // путь за сессию). Частичный путь во время печати → missing → простой
   // текст; допечатался → чип. Прогрессивное улучшение без шторма ре-рендеров.
-  const streamingRemark = useMemo(() => [remarkGfm, remarkFilePaths], [])
-  const fullRemark = useMemo(() => hasMath ? [remarkGfm, remarkMath, remarkFilePaths] : [remarkGfm, remarkFilePaths], [hasMath])
+  // Наборы remark-плагинов — общие константы (utils/chatRemarkPlugins):
+  // GFM (singleTilde off) + кликабельные пути + стили текста/свотчи цветов/
+  // якоря/галерея; в финальном рендере добавляется список источников.
+  const streamingRemark = CHAT_REMARK_STREAM
+  const fullRemark = hasMath ? CHAT_REMARK_MATH_FULL : CHAT_REMARK_FULL
   const emptyRehype = useMemo<readonly unknown[]>(() => [], [])
   const fullRehype = useMemo(() => hasMath
     ? [[rehypeKatex, { errorColor: 'var(--danger, #e5484d)' }]]
@@ -947,16 +973,13 @@ const MessageContent = memo(function MessageContent({
                   {iter.steps
                     .filter(s => s.type === 'tool_result' && s.imageUrl)
                     .map(s => (
-                      <div key={s.id} className="message-image-wrap">
-                        <img
-                          src={`file://${s.imageUrl}`}
-                          alt="Сгенерированное изображение"
-                          className="message-image"
-                          loading="lazy"
-                          decoding="async"
-                          onClick={() => window.open(`file://${s.imageUrl}`, '_blank')}
-                        />
-                      </div>
+                      <ChatMediaCard
+                        key={s.id}
+                        src={s.imageUrl!}
+                        kind="image"
+                        name="Сгенерированное изображение"
+                        variant="chat"
+                      />
                     ))}
                 </div>
                 )
@@ -979,31 +1002,26 @@ const MessageContent = memo(function MessageContent({
             (renderIterExtra) — отдельного блока здесь больше нет. */}
 
         {/* Сгенерированные изображения из tool steps — мемоизированные */}
-        {!isUser && !liveIters?.length && toolImages.map(s => (
-          <div key={s.id} className="message-image-wrap">
-            <img
-              src={`file://${s.imageUrl}`}
-              alt="Сгенерированное изображение"
-              className="message-image"
-              loading="lazy"
-              decoding="async"
-              onClick={() => window.open(`file://${s.imageUrl}`, '_blank')}
-            />
-          </div>
+        {!isUser && !liveIters?.length && toolImages.map((s, i) => (
+          <ChatMediaCard
+            key={s.id}
+            src={s.imageUrl!}
+            kind="image"
+            name="Сгенерированное изображение"
+            variant="chat"
+            gallery={toolGallery.length ? toolGallery : undefined}
+            galleryIndex={i}
+          />
         ))}
 
         {/* Сгенерированное изображение */}
         {message.imageUrl && (
-          <div className="message-image-wrap">
-            <img
-              src={message.imageUrl}
-              alt="Generated"
-              className="message-image"
-              loading="lazy"
-              decoding="async"
-              onClick={() => window.open(message.imageUrl, '_blank')}
-            />
-          </div>
+          <ChatMediaCard
+            src={message.imageUrl}
+            kind="image"
+            name="Сгенерированное изображение"
+            variant="chat"
+          />
         )}
 
         {/* Thinking block — только для обычного чата (без итераций).

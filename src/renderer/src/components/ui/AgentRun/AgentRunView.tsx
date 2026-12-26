@@ -2,8 +2,7 @@ import { useMemo, memo } from 'react'
 import ToolChain, { hasUnfinishedCalls, type ToolStep } from '../ToolChain/ToolChain'
 import ThinkingBlock from '../ThinkingBlock/ThinkingBlock'
 import { ParsedContent, createMdComponents } from '../MessageBubble/markdownRenderer'
-import remarkGfm from 'remark-gfm'
-import remarkMath from 'remark-math'
+import { CHAT_REMARK_MATH, CHAT_REMARK_STREAM } from '../../../utils/chatRemarkPlugins'
 import rehypeKatex from 'rehype-katex'
 import { containsMathMarkers } from '@shared/mathNormalize'
 import { stripFinalMarkers, stripFinalMarkersStreaming } from '@shared/finalAnswer'
@@ -55,8 +54,10 @@ export interface AgentRunViewProps {
   toolOutputMode: ToolOutputMode
 }
 
-const REMARK_BASE = [remarkGfm]
-const REMARK_MATH = [remarkGfm, remarkMath]
+// Те же наборы плагинов, что у сообщения чата (utils/chatRemarkPlugins) —
+// агентская лента получает стили текста, свотчи, якоря и галерею.
+const REMARK_BASE = CHAT_REMARK_STREAM
+const REMARK_MATH = CHAT_REMARK_MATH
 const REHYPE_MATH = [[rehypeKatex, { errorColor: 'var(--danger, #e5484d)' }]] as const
 const NO_REHYPE: readonly unknown[] = []
 

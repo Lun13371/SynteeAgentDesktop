@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import type { CustomTheme } from '../../../shared/types'
+import type { PreviewMediaKind } from '../../../shared/mediaPreview'
 
 type Theme =
   | 'dark' | 'light' | 'midnight' | 'forest' | 'amber' | 'rose' | 'paper' | 'slate'
@@ -30,6 +31,25 @@ export interface ThemeSchedule {
   nightTheme: string
   dayTime: string
   nightTime: string
+}
+
+/**
+ * Открытое медиа во встроенном просмотрщике правой панели.
+ * Хранится именно ссылка/путь, а НЕ base64: в памяти не оседают копии файлов.
+ */
+export interface MediaViewItem {
+  /** Готовый src для <img>/<video>/<audio> (file://, https:// или data:). */
+  src: string
+  kind: PreviewMediaKind
+  name: string
+  /** Локальный абсолютный путь (если есть) — для «Открыть в системе». */
+  path?: string
+  size?: number
+  mime?: string
+  /** Галерея (если открыто из сетки изображений) — для навигации стрелками. */
+  gallery?: MediaViewItem[]
+  /** Индекс текущего элемента в gallery. */
+  index?: number
 }
 
 export const AGENT_PANEL_WIDTH_MIN = 280
@@ -120,6 +140,8 @@ interface UIStore {
   // Навигация боковыми кнопками мыши (X1 — назад, X2 — вперёд). По умолчанию
   // включено, как в браузере.
   mouseNavEnabled: boolean
+  // Медиа, открытое в просмотрщике правой панели (image/video/audio).
+  mediaView: MediaViewItem | null
   // Одноразовый запрос из ChangesBadge в панель конкретного чата.
   sessionFocus: { chatId: string; userMessageId: string; filePath?: string } | null
   setTheme: (theme: Theme) => void
@@ -127,6 +149,7 @@ interface UIStore {
   setAgentPanelWidth: (width: number) => void
   setAgentPanelOpen: (open: boolean) => void
   setAgentPanelTab: (tab: RightPanelTab) => void
+  setMediaView: (item: MediaViewItem | null) => void
   setSessionFocus: (focus: UIStore['sessionFocus']) => void
   setAgentPanelExpanded: (v: boolean) => void
   setCurrentPage: (page: Page) => void
@@ -218,6 +241,7 @@ export const useUIStore = create<UIStore>((set, get) => ({
   soundAssignments: {},
   mouseNavEnabled: true,
   sessionFocus: null,
+  mediaView: null,
 
   setTheme: (theme) => set({ theme }),
   setAccentColor: (accentColor) => set({ accentColor }),
@@ -230,6 +254,7 @@ export const useUIStore = create<UIStore>((set, get) => ({
     }
   },
   setAgentPanelTab: (agentPanelTab) => set({ agentPanelTab }),
+  setMediaView: (mediaView) => set({ mediaView }),
   setSessionFocus: (sessionFocus) => set({ sessionFocus }),
   setAgentPanelExpanded: (agentPanelExpanded) => set({ agentPanelExpanded }),
   setCurrentPage: (currentPage) => set({ currentPage }),

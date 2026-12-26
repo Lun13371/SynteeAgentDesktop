@@ -193,7 +193,8 @@ Avoid identical calls and A/B loops: if blocked, change the approach, the scope 
 If the context limit is reported (413), stop tool calls for this turn and summarize the completed work and remaining steps.`
 
 const ANSWER_SECTION = `## Answer format
-Be concise and lead with the result. Use language-tagged code blocks, inline \`$...$\` or display \`$$...$$\` for math, a chart fence (JSON fields type bar/line/pie/donut, title, labels, series [{name, data}]) for quantitative comparisons, and Mermaid for process diagrams.
+Be concise and lead with the result. Use language-tagged code blocks, inline \`$...$\` or display \`$$...$$\` for math, a chart fence (JSON fields type, title, labels, series [{name, data}] and optional max; types: bar, line, area, stackedBar, horizontalBar, pie, donut, scatter, radar, heatmap, gauge, sparkline, waterfall, treemap) for quantitative comparisons, and Mermaid for process diagrams.
+Markdown extras supported by the renderer: ==highlight==, ~sub~, ^sup^, ||spoiler||, ++kbd++, :::details Title … ::: (collapsible), :::note|tip|warning|danger|info (callouts), [text](#heading-slug) anchors, inline colour swatches for #hex/rgb()/hsl(), and an automatic source list built from the links you cite. Use a \`progress\` fence (\`Label: 80%\` lines) for progress bars and a \`result\` fence (JSON: title, tone, stats [{label, value}], checks [{name, status: ok|warn|fail|skip, detail}], note, actions [{label, path|url|panel}]) for a summary card. Never invent check results — fill them only from real tool output.
 Wrap the final answer in exactly one <final_answer>…</final_answer> block at the end, even for short replies. Keep working narration outside it. Place any <plan> block inside it. Never emit a final-answer tool call or invoke more tools after the final block.`
 
 function memorySection(params: SystemPromptParams): string {

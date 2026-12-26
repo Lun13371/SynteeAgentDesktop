@@ -1633,3 +1633,396 @@
 .plugin-msg-menu-btn--open {
   color: var(--accent);
 }
+
+/* ── Полировка Markdown-форматирования сообщений ──────────────────────────
+   Только CSS (никаких новых компонентов/JS) — нулевая стоимость рендера.
+   Всё scoped под .message-content, чтобы не задеть тулчейн и другие панели. */
+
+.message-content {
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.message-content > *:first-child { margin-top: 0; }
+.message-content > *:last-child { margin-bottom: 0; }
+
+/* Абзацы и заголовки */
+.message-content p { margin: 0 0 10px; }
+.message-content h1,
+.message-content h2,
+.message-content h3,
+.message-content h4 {
+  margin: 18px 0 8px;
+  font-weight: 650;
+  line-height: 1.3;
+  letter-spacing: -0.005em;
+}
+.message-content h1 { font-size: 1.32em; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+.message-content h2 { font-size: 1.2em; padding-bottom: 4px; border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent); }
+.message-content h3 { font-size: 1.08em; }
+.message-content h4 { font-size: 1em; color: var(--text-secondary); }
+
+/* Списки: аккуратные маркеры и вложенность */
+.message-content ul, .message-content ol { margin: 8px 0; padding-left: 22px; }
+.message-content li { margin: 3px 0; }
+.message-content li > p { margin: 0 0 4px; }
+.message-content ul > li::marker { color: var(--accent); }
+.message-content ol > li::marker { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.message-content li > ul, .message-content li > ol { margin: 3px 0; }
+.message-content li.task-list-item { list-style: none; }
+.message-content li.task-list-item input[type='checkbox'] {
+  margin: 0 6px 0 -18px;
+  accent-color: var(--accent);
+  vertical-align: -1px;
+}
+
+/* Таблицы: читаемая шапка, зебра, липкая шапка при прокрутке */
+.message-content .md-table-wrap {
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-secondary) 55%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border) 70%, transparent);
+}
+.message-content .md-table { font-size: 12.5px; }
+.message-content .md-thead { background: color-mix(in srgb, var(--bg-secondary) 92%, var(--accent) 4%); }
+.message-content .md-th {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 9px 12px;
+}
+.message-content .md-td { padding: 8px 12px; vertical-align: top; }
+.message-content .md-tr:nth-child(even) .md-td { background: color-mix(in srgb, var(--overlay-1, transparent) 60%, transparent); }
+.message-content .md-tr:hover .md-td { background: var(--accent-subtle); }
+
+/* Цитаты: акцентная линия, лёгкий фон, без навязчивой курсивности длинных блоков */
+.message-content .md-blockquote {
+  margin: 12px 0;
+  padding: 10px 14px;
+  border-left: 3px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-secondary));
+  border-radius: 0 10px 10px 0;
+  color: var(--text-secondary);
+  font-style: normal;
+}
+.message-content .md-blockquote .md-blockquote {
+  margin: 8px 0;
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
+}
+.message-content .md-blockquote > *:last-child { margin-bottom: 0; }
+
+/* Инлайн-код и код-блоки */
+.message-content .inline-code {
+  padding: 1.5px 5px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--overlay-3));
+  border-color: color-mix(in srgb, var(--border) 80%, transparent);
+}
+.message-content .code-block {
+  border-radius: 10px;
+  box-shadow: 0 2px 10px rgba(var(--shadow-rgb, 0 0 0), 0.12);
+}
+.message-content .code-block-header { padding: 7px 12px; }
+
+/* Ссылки: заметнее при наведении */
+.message-content a.md-link {
+  border-bottom-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+.message-content a.md-link:hover {
+  border-bottom-color: var(--accent);
+  color: color-mix(in srgb, var(--accent) 82%, #fff);
+}
+
+/* Разделитель: мягче и с отступами */
+.message-content .md-hr {
+  margin: 18px 0;
+  border-top: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+}
+
+/* <details>/<summary> — сворачиваемые блоки */
+.message-content details {
+  margin: 10px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--overlay-1, transparent);
+}
+.message-content summary { cursor: pointer; font-weight: 600; color: var(--text-secondary); }
+.message-content details[open] > summary { margin-bottom: 8px; }
+
+/* Картинки в markdown: курсор-лупа + плавная рамка */
+.message-content .chat-img-container:hover .chat-img {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  box-shadow: 0 6px 24px rgba(var(--shadow-rgb, 0 0 0), 0.22);
+}
+
+/* ── 3.1 Дополнительные стили текста ────────────────────────────────────── */
+
+/* ==mark== */
+.message-content mark {
+  background: color-mix(in srgb, #fbbf24 38%, transparent);
+  color: inherit;
+  padding: 0 3px;
+  border-radius: 3px;
+}
+
+/* ~sub~ / ^sup^ */
+.message-content sub,
+.message-content sup {
+  font-size: 0.72em;
+  line-height: 0;
+  position: relative;
+  vertical-align: baseline;
+}
+.message-content sub { bottom: -0.25em; }
+.message-content sup { top: -0.45em; }
+
+/* ++kbd++ — клавиши клавиатуры */
+.message-content kbd {
+  display: inline-block;
+  padding: 1px 6px;
+  margin: 0 1px;
+  font-family: var(--font-mono);
+  font-size: 0.82em;
+  line-height: 1.5;
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--bg-secondary) 80%, var(--overlay-3));
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  border-radius: 6px;
+  box-shadow: 0 1px 0 rgba(var(--shadow-rgb, 0 0 0), 0.25);
+  vertical-align: 0.05em;
+}
+
+/* ||spoiler|| — скрыт до клика */
+.message-content .md-spoiler {
+  cursor: pointer;
+  border-radius: 4px;
+  padding: 0 2px;
+  background: var(--overlay-3, rgba(255, 255, 255, 0.08));
+  color: transparent;
+  text-shadow: 0 0 8px color-mix(in srgb, var(--text-primary) 70%, transparent);
+  transition: color 0.15s ease, background 0.15s ease, text-shadow 0.15s ease;
+}
+.message-content .md-spoiler--open,
+.message-content .md-spoiler:hover {
+  color: inherit;
+  text-shadow: none;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+/* ── 9. Инлайн-свотч цвета (md-color) ───────────────────────────────────── */
+.message-content .md-color {
+  all: unset;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 6px 1px 3px;
+  margin: 0 1px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-secondary) 70%, transparent);
+  cursor: pointer;
+  vertical-align: baseline;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.message-content .md-color:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-subtle);
+}
+.message-content .md-color-swatch {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 4px;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  flex-shrink: 0;
+}
+.message-content .md-color-code {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: var(--text-primary);
+}
+.message-content .md-color-copied {
+  font-size: 10px;
+  color: #34d399;
+}
+
+/* ── 6. Ссылки: фавиконка, «голый» URL, якоря ───────────────────────────── */
+.message-content a.md-link--ext {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  max-width: 100%;
+}
+.message-content .md-link-favicon {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  align-self: center;
+  flex-shrink: 0;
+  display: inline-block;
+  vertical-align: -2px;
+}
+.message-content .md-link-url {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.message-content .md-link-path {
+  color: var(--text-muted);
+  font-size: 0.92em;
+}
+.message-content a.md-link--anchor {
+  color: var(--text-secondary);
+}
+
+/* ── Заголовки: якоря и подсветка перехода ──────────────────────────────── */
+.message-content .md-heading {
+  scroll-margin-top: 12px;
+}
+.message-content .md-heading--flash {
+  animation: md-heading-flash 1.2s ease;
+  border-radius: 4px;
+}
+@keyframes md-heading-flash {
+  0% { background: color-mix(in srgb, var(--accent) 26%, transparent); }
+  100% { background: transparent; }
+}
+
+/* ── :::details — сворачиваемый блок ────────────────────────────────────── */
+.message-content .md-details,
+.md-details {
+  margin: 10px 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-secondary) 55%, transparent);
+  overflow: hidden;
+}
+.md-details-summary {
+  padding: 8px 12px;
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  user-select: none;
+}
+.md-details-summary::-webkit-details-marker { display: none; }
+.md-details-summary::before {
+  content: '▸';
+  font-size: 11px;
+  color: var(--text-muted);
+  transition: transform 0.15s ease;
+}
+.md-details[open] > .md-details-summary::before { transform: rotate(90deg); }
+.md-details[open] > .md-details-summary { border-bottom: 1px solid var(--border); }
+.md-details-body {
+  padding: 10px 12px;
+  font-size: 13px;
+}
+.md-details-body > *:first-child { margin-top: 0; }
+.md-details-body > *:last-child { margin-bottom: 0; }
+
+/* ── 11. Галерея изображений (md-gallery) ───────────────────────────────── */
+.message-content .md-gallery {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0;
+  max-width: 100%;
+}
+.message-content .md-gallery--n2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.message-content .md-gallery--n3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.message-content .md-gallery--n4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.message-content .md-gallery .chat-img-figure,
+.message-content .md-gallery .cmc {
+  margin: 0;
+  min-width: 0;
+  width: 100%;
+}
+.message-content .md-gallery .chat-img-container {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 10px;
+}
+.message-content .md-gallery .chat-img {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+  border-radius: 10px;
+}
+.message-content .md-gallery .chat-img-caption,
+.message-content .md-gallery .cmc-caption {
+  display: none;
+}
+.message-content .md-gallery .cmc-stage--image {
+  width: 100%;
+}
+.message-content .md-gallery .cmc-img {
+  width: 100%;
+  max-height: none;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+}
+.message-content .md-gallery .cmc-stage--video {
+  max-width: none;
+}
+.message-content .md-gallery .cmc-stage--image:not(.cmc-stage--loaded) {
+  min-width: 0;
+  min-height: 110px;
+}
+
+/* ── Сноски (remark-gfm footnotes) ──────────────────────────────────────── */
+.message-content sup a[data-footnote-ref] {
+  text-decoration: none;
+  font-size: 0.75em;
+  padding: 0 3px;
+  border-bottom: none;
+  color: var(--accent);
+}
+.message-content .footnotes {
+  margin-top: 16px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.message-content .footnotes ol { padding-left: 18px; }
+.message-content .footnotes li { margin: 4px 0; }
+.message-content [data-footnote-backref] { text-decoration: none; }
+
+/* ── Diff-блок: счётчики и «Показать ещё» ───────────────────────────────── */
+.message-content .diff-block-head {
+  display: flex;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  background: rgba(var(--shadow-rgb, 0 0 0), 0.18);
+}
+.diff-block-stat--add { color: #34d399; }
+.diff-block-stat--del { color: #f87171; }
+.message-content .diff-block-more {
+  display: block;
+  width: 100%;
+  padding: 8px 12px;
+  border: none;
+  border-top: 1px solid var(--border);
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  cursor: pointer;
+}
+.message-content .diff-block-more:hover {
+  background: var(--accent-subtle);
+}

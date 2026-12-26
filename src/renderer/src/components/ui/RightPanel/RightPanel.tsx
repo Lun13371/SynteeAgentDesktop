@@ -13,6 +13,7 @@ import SideChatPanel from '../SideChatPanel/SideChatPanel'
 import TerminalPanel from '../TerminalPanel/TerminalPanel'
 import BrowserPanel from '../BrowserPanel/BrowserPanel'
 import ChartPreviewPanel from './ChartPreviewPanel'
+import MediaViewerPanel from '../MediaViewer/MediaViewerPanel'
 import FileTabContextMenu from '../../layout/TitleBar/FileTabContextMenu'
 import { useUIStore, type RightPanelTab, type BuiltinRightPanelTab, PLUGIN_TAB_PREFIX, buildPluginTabId, parsePluginTabId } from '../../../store/ui.store'
 import { useRightPanelTabsStore, PANEL_TAB_KEY_PREFIX, FILE_TAB_KEY_PREFIX } from '../../../store/rightPanelTabs.store'
@@ -130,6 +131,9 @@ export default function RightPanel({ open, onClose, focusAgentId, focusRequestId
   const expanded = useUIStore(s => s.agentPanelExpanded)
   const setExpanded = useUIStore(s => s.setAgentPanelExpanded)
   const setAgentPanelWidth = useUIStore(s => s.setAgentPanelWidth)
+  // Медиа во встроенном просмотрщике (открывается из чата/карточек тулов).
+  const mediaView = useUIStore(s => s.mediaView)
+  const setMediaView = useUIStore(s => s.setMediaView)
 
   const { openPanels, openPanel, closePanel, tabOrder, setTabOrder } = useRightPanelTabsStore(
     useShallow(s => ({
@@ -444,10 +448,11 @@ export default function RightPanel({ open, onClose, focusAgentId, focusRequestId
   // Git-поллинг идёт только когда панель РЕАЛЬНО видима: страница chat +
   // панель открыта + активен таб Git + файловый таб не перекрывает контент
   // + документ виден. Иначе GitPanel сохраняет последний контент без запросов.
-  const gitPanelVisible = open && pageVisible && docVisible && tab === 'git' && !activeFileTab
+  const gitPanelVisible = open && pageVisible && docVisible && tab === 'git' && !activeFileTab && !mediaView
 
   // ── Обработчики ──
   const handlePanelTabClick = (tId: RightPanelTab) => {
+    setMediaView(null)
     setTab(tId)
     setActiveFileTab(null)
     window.syntee.settings.set('agentPanelTab', tId)
@@ -469,6 +474,7 @@ export default function RightPanel({ open, onClose, focusAgentId, focusRequestId
 
   const handleFileTabClick = (id: string) => {
     setNarrowTreeFor(null)
+    setMediaView(null)
     if (id === activeFileTabId) return
     setActiveFileTab(id)
   }
@@ -485,6 +491,7 @@ export default function RightPanel({ open, onClose, focusAgentId, focusRequestId
   }
 
   const handleAddPanel = (kind: RightPanelTab) => {
+    setMediaView(null)
     openPanel(kind)
     setTab(kind)
     setActiveFileTab(null)
@@ -561,7 +568,7 @@ export default function RightPanel({ open, onClose, focusAgentId, focusRequestId
                     const kind = item.panel
                     const meta = panelMeta(kind)
                     if (!meta) return null
-                    const isActive = tab === kind && !activeFileTabId
+                    const isActive = tab === kind && !activeFileTabId && !mediaView
                     const badge = pluginBadges[kind]
                     return (
                       <Reorder.Item
@@ -591,7 +598,7 @@ export default function RightPanel({ open, onClose, focusAgentId, focusRequestId
                   }
 
                   const ft = item.file
-                  const isActive = ft.id === activeFileTabId
+                  const isActive = ft.id === activeFileTabId && !mediaView
                   return (
                     <Reorder.Item
                       as="div"
@@ -629,6 +636,29 @@ export default function RightPanel({ open, onClose, focusAgentId, focusRequestId
                 })}
               </Reorder.Group>
 
+              {/* Вкладка просмотрщика медиа (открывается из чата/карточек тулов;
+                  не персистится и не участвует в drag-порядке). */}
+              {mediaView && (
+                <div
+                  className="rp-tab rp-tab--file rp-tab--media rp-tab--active"
+                  title={mediaView.path ?? mediaView.src}
+                >
+                  <AppIcon
+                    name={(mediaView.kind === 'image' ? 'image' : mediaView.kind === 'audio' ? 'volume' : 'eye') as 'image'}
+                    size="xs"
+                  />
+                  <span>{mediaView.name}</span>
+                  <button
+                    className="rp-tab__close"
+                    onPointerDown={e => e.stopPropagation()}
+                    onClick={(e) => { e.stopPropagation(); setMediaView(null) }}
+                    title="Закрыть просмотр"
+                  >
+                    <AppIcon name="x" size="xs" />
+                  </button>
+                </div>
+              )}
+
               {/* + button */}
               <div className="rp-tab-add-wrap">
                 <button
@@ -665,8 +695,16 @@ export default function RightPanel({ open, onClose, focusAgentId, focusRequestId
           {/* ── Content ── */}
           <div ref={contentRef} className="right-panel__content">
             <div className="right-panel__content-fade">
+              {/* Просмотрщик медиа монтируется только при открытой панели:
+                  закрытие панели размонтирует его → плеер останавливается и
+                  освобождает декодер (раньше видео могло играть «в фоне»). */}
+              {contentReady && open && mediaView && (
+                <MediaViewerPanel key={mediaView.src} item={mediaView} />
+              )}
+              {/* Панели/файлы остаются смонтированными (keep-alive: терминал,
+                  боковой чат, агенты), но скрыты, пока открыт просмотр медиа. */}
               {contentReady && (
-                <>
+                <div className={`rp-panel-host${mediaView ? ' rp-panel-host--hidden' : ''}`}>
                   <div className="rp-file-view" hidden={!open || (!treeVisible && !activeFileTab)}>
                     <div className={`rp-tree-sidebar${splitFiles ? ' rp-tree-sidebar--split' : ''}`} hidden={!treeVisible} style={splitFiles ? { width: treeWidth } : undefined}>
                       {activeFileTab && !wideFiles && narrowTreeOpen && (
@@ -785,7 +823,7 @@ export default function RightPanel({ open, onClose, focusAgentId, focusRequestId
                       )
                     })
                   )}
-                </>
+                </div>
               )}
             </div>
           </div>

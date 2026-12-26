@@ -2244,7 +2244,15 @@ export class Agent {
           }
 
           const imageMatch = result.output?.match(/^\[IMAGE:(.+)\]$/)
-          const imageUrl = imageMatch ? imageMatch[1] : undefined
+          // generate_image возвращает Markdown ![Generated Image](file:///...),
+          // поэтому локальный file://-URL тоже считаем imageUrl: тогда UI
+          // показывает карточку результата, а дженитор не режет вывод.
+          // Только для generate_image — в выводе других тулов такая разметка
+          // (например, фрагмент документации) не должна становиться imageUrl.
+          const imageMd = fn.name !== 'generate_image' || imageMatch
+            ? null
+            : result.output?.match(/!\[[^\]]*\]\((file:\/\/[^)]+)\)/i)
+          const imageUrl = imageMatch ? imageMatch[1] : imageMd ? imageMd[1].trim() : undefined
           // Если output есть — используем его даже при success=false.
           // Некоторые тулы (get_diagnostics) возвращают success=false
           // с осмысленным output (ошибки в коде / частичные результаты),

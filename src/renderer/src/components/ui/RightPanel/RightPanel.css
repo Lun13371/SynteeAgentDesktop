@@ -84,6 +84,19 @@
   opacity: 0;
   transition: opacity 0.2s ease-out;
 }
+
+/* Хост панелей/файлов: flex-контейнер, который прячется целиком, пока
+   открыт просмотрщик медиа (компоненты остаются смонтированными). */
+.rp-panel-host {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.rp-panel-host--hidden {
+  display: none;
+}
 .right-panel-wrapper--open .right-panel__content-fade {
   opacity: 1;
   /* Небольшая задержка — контент появляется после того как панель начала открываться */
@@ -484,4 +497,18 @@
    чтобы hover/клик по табу оставались привычными (pointer). */
 .rp-tabs-list .rp-tab:active {
   cursor: grabbing;
+}
+
+/* Медиа-вкладка встроенного просмотрщика: не перетаскивается, но выглядит
+   как остальные файловые табы и закрывается крестиком. */
+.rp-tab--media {
+  cursor: default !important;
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+.rp-tab--media span {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

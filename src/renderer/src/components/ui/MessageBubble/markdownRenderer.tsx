@@ -32,6 +32,14 @@ import type { Attachment, Message } from '../../../../../shared/types'
 import { extractPlanSegments } from '../../../../../shared/planParser'
 import MermaidBlock from './MermaidBlock'
 import ChartBlock from './ChartBlock'
+import ProgressBlock from './ProgressBlock'
+import ResultCardBlock from './ResultCardBlock'
+import MessageSources from './MessageSources'
+import ChatMediaCard from '../ChatMedia/ChatMediaCard'
+import { openMediaViewer, resolveMediaRef, toMediaSrc } from '../../../utils/mediaViewer'
+import { faviconUrl, hostOf, shortPathOf } from '../../../utils/favicon'
+import type { MediaViewItem } from '../../../store/ui.store'
+import type { PreviewMediaKind } from '../../../../../shared/mediaPreview'
 
 import 'katex/dist/katex.min.css'
 
@@ -100,17 +108,47 @@ export const EditorTextarea = memo(function EditorTextarea({ value, onChange }: 
   )
 })
 
-// Diff рендерер
+// Diff рендерер. Большие diff'ы (тысячи строк) раньше монтировали div на
+// КАЖДУЮ строку сразу — фриз при раскрытии. Теперь порционно: первые
+// DIFF_MD_CHUNK строк + «Показать ещё» (как в карточке инструмента).
+const DIFF_MD_CHUNK = 500
 const DiffBlock = memo(function DiffBlock({ code }: { code: string }) {
+  const lines = useMemo(() => {
+    const arr = code.split('\n')
+    // Убираем пустую последнюю строку (fence добавляет \n)
+    return arr.length > 1 && arr[arr.length - 1] === '' ? arr.slice(0, -1) : arr
+  }, [code])
+  const [extra, setExtra] = useState(0)
+  const visible = DIFF_MD_CHUNK + extra
+  const shown = lines.slice(0, visible)
+  const { adds, dels } = useMemo(() => {
+    let a = 0, d = 0
+    for (const l of lines) {
+      if (l.startsWith('+') && !l.startsWith('+++')) a++
+      else if (l.startsWith('-') && !l.startsWith('---')) d++
+    }
+    return { adds: a, dels: d }
+  }, [lines])
   return (
     <div className="diff-block">
-      {code.split('\n').map((line, i) => {
+      {(adds > 0 || dels > 0) && (
+        <div className="diff-block-head">
+          {adds > 0 && <span className="diff-block-stat diff-block-stat--add">+{adds}</span>}
+          {dels > 0 && <span className="diff-block-stat diff-block-stat--del">−{dels}</span>}
+        </div>
+      )}
+      {shown.map((line, i) => {
         const cls = line.startsWith('+') ? 'diff-add'
           : line.startsWith('-') ? 'diff-del'
           : line.startsWith('@@') ? 'diff-hunk'
           : 'diff-ctx'
         return <div key={i} className={`diff-line ${cls}`}><span className="diff-line-content">{line || '\u00A0'}</span></div>
       })}
+      {lines.length > visible && (
+        <button type="button" className="diff-block-more" onClick={() => setExtra(e => e + DIFF_MD_CHUNK)}>
+          Показать ещё {Math.min(DIFF_MD_CHUNK, lines.length - visible)} из {lines.length} строк
+        </button>
+      )}
     </div>
   )
 })
@@ -243,44 +281,14 @@ function parseContentCached(raw: string, allowPlanCard = false): ReturnType<type
   return segs
 }
 
-export function parseContent(raw: string, allowPlanCard = false): Array<{ type: 'md' | 'admonition' | 'plan'; content: string; kind?: string; title?: string; summary?: string; partial?: boolean }> {
+export function parseContent(raw: string, allowPlanCard = false): ContentSegment[] {
   // 0. Нормализация LaTeX-разделителей математики: \(...\), \[...\] и голые
   //    \begin{env} → $ / $$ (remark-math понимает только доллары). Кэш
   //    parseContentCache ключуется по сырому тексту — нормализованный вывод
   //    консистентен. Код-блоки и инлайн-код не затрагиваются.
   raw = normalizeMathDelimiters(raw)
   // 1. Если PlanCard не разрешён — пропускаем <plan>-парсинг, весь текст как md.
-  if (!allowPlanCard) {
-    // Просто разбиваем на md + admonition, без plan-сегментов.
-    const result: Array<{ type: 'md' | 'admonition' | 'plan'; content: string; kind?: string; title?: string; summary?: string; partial?: boolean }> = []
-    const lines = raw.split('\n')
-    let i = 0
-    let mdBuf: string[] = []
-    const ADM_RE = /^:::(note|tip|warning|danger|info)(?:\s+(.+))?$/i
-    const flushMd = () => {
-      if (mdBuf.length) {
-        result.push({ type: 'md', content: mdBuf.join('\n') })
-        mdBuf = []
-      }
-    }
-    while (i < lines.length) {
-      const m = ADM_RE.exec(lines[i].trim())
-      if (m) {
-        flushMd()
-        const kind = m[1].toLowerCase()
-        const title = m[2]
-        const body: string[] = []
-        i++
-        while (i < lines.length && lines[i].trim() !== ':::') { body.push(lines[i]); i++ }
-        result.push({ type: 'admonition', content: body.join('\n'), kind, title })
-      } else {
-        mdBuf.push(lines[i])
-      }
-      i++
-    }
-    flushMd()
-    return result
-  }
+  if (!allowPlanCard) return splitBlocks(raw)
 
   // 2. PlanCard разрешён — парсим <plan>-теги через shared-парсер.
   // PlanCard монтируется сразу когда открылся <plan ...> (partial=true),
@@ -290,8 +298,8 @@ export function parseContent(raw: string, allowPlanCard = false): Array<{ type: 
   // (CSS pulse-рамка, индикатор «пишу план…»), так что даунгрейд не нужен.
   const { segments: planSegs } = extractPlanSegments(raw)
 
-  // 2. Каждый text-сегмент дополнительно разбиваем на md + admonition.
-  const result: Array<{ type: 'md' | 'admonition' | 'plan'; content: string; kind?: string; title?: string; summary?: string; partial?: boolean }> = []
+  // 3. Каждый text-сегмент дополнительно разбиваем на md + admonition/details.
+  const result: ContentSegment[] = []
   for (const seg of planSegs) {
     if (seg.type === 'plan') {
       result.push({
@@ -303,35 +311,92 @@ export function parseContent(raw: string, allowPlanCard = false): Array<{ type: 
       })
       continue
     }
-    // text → разбиваем на admonitions
-    const lines = seg.content.split('\n')
-    let i = 0
-    let mdBuf: string[] = []
-    const ADM_RE = /^:::(note|tip|warning|danger|info)(?:\s+(.+))?$/i
-    const flushMd = () => {
-      if (mdBuf.length) {
-        result.push({ type: 'md', content: mdBuf.join('\n') })
-        mdBuf = []
-      }
-    }
-    while (i < lines.length) {
-      const m = ADM_RE.exec(lines[i].trim())
-      if (m) {
-        flushMd()
-        const kind = m[1].toLowerCase()
-        const title = m[2]
-        const body: string[] = []
-        i++
-        while (i < lines.length && lines[i].trim() !== ':::') { body.push(lines[i]); i++ }
-        result.push({ type: 'admonition', content: body.join('\n'), kind, title })
-      } else {
-        mdBuf.push(lines[i])
-      }
-      i++
-    }
-    flushMd()
+    result.push(...splitBlocks(seg.content))
   }
   return result
+}
+
+export interface ContentSegment {
+  type: 'md' | 'admonition' | 'plan' | 'details'
+  content: string
+  kind?: string
+  title?: string
+  summary?: string
+  partial?: boolean
+}
+
+const ADM_RE = /^:::(note|tip|warning|danger|info)(?:\s+(.+))?$/i
+const DETAILS_RE = /^:::details(?:\s+(.+))?$/i
+const FENCE_RE = /^(`{3,}|~{3,})/
+
+/**
+ * Разбивает текст на md-сегменты и блоки :::note/:::details … :::.
+ * Отслеживает fenced-код: `:::` внутри ```/~~~ НЕ считается границей блока
+ * (раньше code-блок с примером admonition ломал разбиение).
+ */
+function splitBlocks(text: string): ContentSegment[] {
+  const out: ContentSegment[] = []
+  const lines = text.split('\n')
+  let buf: string[] = []
+  const flush = () => {
+    if (buf.length) {
+      out.push({ type: 'md', content: buf.join('\n') })
+      buf = []
+    }
+  }
+  let i = 0
+  let fence: string | null = null
+  while (i < lines.length) {
+    const line = lines[i]
+    const trimmed = line.trim()
+
+    const fm = FENCE_RE.exec(trimmed)
+    if (fence) {
+      if (fm && trimmed.startsWith(fence) && !trimmed.slice(fence.length).trim()) fence = null
+      buf.push(line)
+      i++
+      continue
+    }
+    if (fm) {
+      fence = fm[1]
+      buf.push(line)
+      i++
+      continue
+    }
+
+    const adm = ADM_RE.exec(trimmed)
+    const det = adm ? null : DETAILS_RE.exec(trimmed)
+    if (adm || det) {
+      flush()
+      const kind = adm ? adm[1].toLowerCase() : 'details'
+      const title = adm ? adm[2] : det?.[1]
+      const body: string[] = []
+      i++
+      let innerFence: string | null = null
+      while (i < lines.length) {
+        const l = lines[i]
+        const t = l.trim()
+        const ifm = FENCE_RE.exec(t)
+        if (ifm) {
+          if (!innerFence) innerFence = ifm[1]
+          else if (t.startsWith(innerFence) && !t.slice(innerFence.length).trim()) innerFence = null
+          body.push(l)
+          i++
+          continue
+        }
+        if (!innerFence && t === ':::') { i++; break }
+        body.push(l)
+        i++
+      }
+      out.push({ type: det ? 'details' : 'admonition', content: body.join('\n'), kind, title: title?.trim() })
+      continue
+    }
+
+    buf.push(line)
+    i++
+  }
+  flush()
+  return out
 }
 
 // ── safeUrlTransform: пропускаем внутренние схемы через санитайзер ──────
@@ -728,6 +793,25 @@ export function renderParsedSegments(
         </AdmonitionBlock>
       )
     }
+    // :::details Заголовок … ::: — настоящий сворачиваемый блок (нативный
+    // <details>, без rehype-raw/HTML в чате). Узел строит splitBlocks.
+    if (s.type === 'details') {
+      return (
+        <details key={`det-${i}`} className="md-details">
+          <summary className="md-details-summary">{s.title || 'Подробнее'}</summary>
+          <div className="md-details-body">
+            <ReactMarkdown
+              remarkPlugins={remarkPlugins as never}
+              rehypePlugins={rehypePlugins as never}
+              components={mdComponents as never}
+              urlTransform={safeUrlTransform}
+            >
+              {s.content}
+            </ReactMarkdown>
+          </div>
+        </details>
+      )
+    }
     // Инлайн-виджет плагина: если md-сегмент целиком — JSON-маркер виджета,
     // рендерим PluginIframe вместо markdown.
     const widget = tryParsePluginWidget(s.content)
@@ -825,6 +909,106 @@ export function showMessageContextMenu(x: number, y: number, items: Array<{ labe
   }, 0)
 }
 
+// ── md-color: инлайн-свотч цвета (#hex / rgb() / hsl()) ───────────────────
+// Клик копирует значение. Свотч рисуется только для валидных CSS-цветов
+// (валидацию делает remarkColorSwatches).
+const MdColor = memo(function MdColor({ color, children }: { color: string; children?: React.ReactNode }) {
+  const [copied, setCopied] = useState(false)
+  const handleCopy = useCallback((e: React.MouseEvent) => {
+    e.stopPropagation()
+    void copyToClipboard(color).then((ok) => {
+      if (!ok) return
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1200)
+    })
+  }, [color])
+  return (
+    <button
+      type="button"
+      className="md-color"
+      onClick={handleCopy}
+      title={`${color} — нажмите, чтобы скопировать`}
+    >
+      <span className="md-color-swatch" style={{ background: color }} aria-hidden />
+      <code className="md-color-code">{children ?? color}</code>
+      {copied && <span className="md-color-copied" aria-hidden>✓</span>}
+    </button>
+  )
+})
+
+// ── md-spoiler: скрываемый до клика текст (||...||) ───────────────────────
+const MdSpoiler = memo(function MdSpoiler({ children }: { children?: React.ReactNode }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <span
+      className={`md-spoiler${open ? ' md-spoiler--open' : ''}`}
+      role="button"
+      tabIndex={0}
+      title={open ? 'Скрыть' : 'Нажмите, чтобы показать'}
+      onClick={(e) => { e.stopPropagation(); setOpen(v => !v) }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setOpen(v => !v) }
+      }}
+    >
+      {children}
+    </span>
+  )
+})
+
+// ── md-gallery: сетка подряд идущих изображений/видео ─────────────────────
+// react-markdown передаёт готовые элементы (ChatImage / ChatMediaCard).
+// Здесь собираем из их props список для навигации в просмотрщике (стрелки,
+// счётчик, миниатюры) и раздаём обратно через cloneElement.
+const MdGallery = function MdGallery({ children, workdir }: { children?: React.ReactNode; workdir?: string }) {
+  const items = React.Children.toArray(children).filter(React.isValidElement)
+  const entries: MediaViewItem[] = []
+  for (const el of items) {
+    const p = el.props as { src?: unknown; kind?: unknown; name?: unknown; alt?: unknown; path?: unknown }
+    const srcRaw = typeof p.src === 'string' ? p.src : ''
+    if (!srcRaw) continue
+    const kind = (typeof p.kind === 'string' ? p.kind : 'image') as PreviewMediaKind
+    // Для локальных путей достаём реальный path/имя (кнопка «Открыть в системе»)
+    const resolved = kind === 'image' ? resolveMediaRef(srcRaw, workdir, { kind: 'image' }) : null
+    entries.push({
+      src: resolved?.src ?? toMediaSrc(srcRaw),
+      kind,
+      name: String(p.name ?? p.alt ?? resolved?.name ?? ''),
+      path: typeof p.path === 'string' ? p.path : resolved?.path,
+    })
+  }
+  return (
+    <div className={`md-gallery md-gallery--n${Math.min(items.length, 4)}`}>
+      {items.map((el, i) => React.cloneElement(el as React.ReactElement<Record<string, unknown>>, {
+        gallery: entries,
+        galleryIndex: i,
+      }))}
+    </div>
+  )
+}
+
+/** Плавный скролл к заголовку внутри того же сообщения (ссылки [x](#slug)). */
+function scrollToAnchor(e: React.MouseEvent, rawSlug: string): void {
+  let slug = rawSlug
+  try { slug = decodeURIComponent(rawSlug) } catch { /* leave as is */ }
+  const host = (e.currentTarget as HTMLElement).closest('.message-content') ?? document
+  const escaped = slug.replace(/["\\]/g, '\\$&')
+  const target = host.querySelector(`[data-md-anchor="${escaped}"]`) as HTMLElement | null
+  if (!target) return
+  target.scrollIntoView({ block: 'start', behavior: 'smooth' })
+  target.classList.add('md-heading--flash')
+  window.setTimeout(() => target.classList.remove('md-heading--flash'), 1200)
+}
+
+// ── Заголовки с якорем (data-md-anchor из remarkHeadingAnchors) ───────────
+function MdHeading(tag: 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6', cls: string) {
+  return function Heading({ children, node }: { children?: React.ReactNode; node?: { properties?: Record<string, unknown> } }) {
+    const raw = node?.properties?.['data-md-anchor']
+    const anchor = typeof raw === 'string' ? raw : undefined
+    const Tag = tag
+    return <Tag className={`md-heading ${cls}`} data-md-anchor={anchor}>{children}</Tag>
+  }
+}
+
 export function createMdComponents(opts: { workdir?: string; onOpenFile?: (path: string) => void; onPreviewAttachment?: (a: Attachment | null) => void }): Record<string, unknown> {
   const { workdir, onOpenFile, onPreviewAttachment } = opts
 
@@ -859,7 +1043,7 @@ export function createMdComponents(opts: { workdir?: string; onOpenFile?: (path:
   }
 
   return {
-    code({ className, children }: { className?: string; children?: React.ReactNode }) {
+    code({ className, children, node }: { className?: string; children?: React.ReactNode; node?: { data?: { meta?: string }; properties?: Record<string, unknown> } }) {
       const match = /language-(\w+)/.exec(className || '')
       const raw = String(children).replace(/\n$/, '')
       const isInline = !match && !raw.includes('\n')
@@ -867,6 +1051,8 @@ export function createMdComponents(opts: { workdir?: string; onOpenFile?: (path:
       const lang = match?.[1] || 'text'
       if (lang === 'mermaid') return <MermaidBlock code={raw} />
       if (lang === 'chart') return <ChartBlock code={raw} />
+      if (lang === 'progress') return <ProgressBlock code={raw} />
+      if (lang === 'result') return <ResultCardBlock code={raw} workdir={workdir} />
       if (lang === 'diff') return <DiffBlock code={raw} />
       // Кастомный рендерер кодоблока от плагина (registerMarkdownRenderer):
       // если плагин зарегистрировал рендерер для этого языка — грузим его
@@ -884,11 +1070,16 @@ export function createMdComponents(opts: { workdir?: string; onOpenFile?: (path:
         )
       }
 
-      // Парсим info-string на наличие пути: ```ts src/foo.ts
-      // info-string — это className после language-, может содержать путь
+      // Путь файла из info-string: ```ts src/foo.ts
+      // mdast-util-to-hast кладёт meta в node.data.meta (в className попадает
+      // только language-*), поэтому основной источник — meta; старый regex по
+      // className оставлен как фолбэк для нестандартных рендереров.
+      const metaRaw = typeof node?.data?.meta === 'string' ? node.data.meta.trim() : ''
+      const metaFirst = metaRaw.split(/\s+/)[0] ?? ''
       const fullInfo = className || ''
       const pathMatch = /\blanguage-(\w+)\s+(.+)/.exec(fullInfo)
-      const codePath = pathMatch?.[2]?.trim()
+      const codePath = (metaFirst && /[./\\]/.test(metaFirst) ? metaFirst : '')
+        || pathMatch?.[2]?.trim()
 
       return (
         <div className="code-block">
@@ -921,10 +1112,68 @@ export function createMdComponents(opts: { workdir?: string; onOpenFile?: (path:
     table({ children }: { children?: React.ReactNode }) { return <div className="md-table-wrap"><table className="md-table">{children}</table></div> },
     thead({ children }: { children?: React.ReactNode }) { return <thead className="md-thead">{children}</thead> },
     tr({ children }: { children?: React.ReactNode }) { return <tr className="md-tr">{children}</tr> },
-    th({ children }: { children?: React.ReactNode }) { return <th className="md-th">{children}</th> },
-    td({ children }: { children?: React.ReactNode }) { return <td className="md-td">{children}</td> },
+    // Выравнивание столбцов: remark-gfm кладёт align в свойства ячейки, но
+    // раньше компоненты его теряли (принимали только children).
+    // react-markdown отдаёт align НЕ пропом, а в node.properties.align —
+    // читаем оба варианта (на случай смены поведения апстрима).
+    th({ children, align, style, node }: { children?: React.ReactNode; align?: string; style?: React.CSSProperties; node?: { properties?: Record<string, unknown> } }) {
+      const a = align ?? (typeof node?.properties?.align === 'string' ? node.properties.align : undefined)
+      const s: React.CSSProperties | undefined = a
+        ? { ...(style ?? {}), textAlign: a as React.CSSProperties['textAlign'] }
+        : style
+      return <th className="md-th" style={s}>{children}</th>
+    },
+    td({ children, align, style, node }: { children?: React.ReactNode; align?: string; style?: React.CSSProperties; node?: { properties?: Record<string, unknown> } }) {
+      const a = align ?? (typeof node?.properties?.align === 'string' ? node.properties.align : undefined)
+      const s: React.CSSProperties | undefined = a
+        ? { ...(style ?? {}), textAlign: a as React.CSSProperties['textAlign'] }
+        : style
+      return <td className="md-td" style={s}>{children}</td>
+    },
     blockquote({ children }: { children?: React.ReactNode }) { return <blockquote className="md-blockquote">{children}</blockquote> },
+
+    // Заголовки с якорем: remarkHeadingAnchors ставит data-md-anchor=slug,
+    // ссылки [текст](#slug) скроллят к заголовку внутри своего сообщения.
+    h1: MdHeading('h1', 'md-h1'),
+    h2: MdHeading('h2', 'md-h2'),
+    h3: MdHeading('h3', 'md-h3'),
+    h4: MdHeading('h4', 'md-h4'),
+    h5: MdHeading('h5', 'md-h5'),
+    h6: MdHeading('h6', 'md-h6'),
+
+    // ── Кастомные узлы remarkEnhancements ──
+    'md-color'(props: { dataMdColor?: string; 'data-md-color'?: string; node?: { properties?: Record<string, unknown> }; children?: React.ReactNode }) {
+      const color = props.dataMdColor ?? props['data-md-color']
+        ?? (typeof props.node?.properties?.['data-md-color'] === 'string' ? props.node.properties['data-md-color'] as string : '')
+      if (!color) return <code className="inline-code">{props.children}</code>
+      return <MdColor color={color}>{props.children}</MdColor>
+    },
+    'md-spoiler'({ children }: { children?: React.ReactNode }) { return <MdSpoiler>{children}</MdSpoiler> },
+    'md-gallery'({ children }: { children?: React.ReactNode }) { return <MdGallery workdir={workdir}>{children}</MdGallery> },
+    'md-sources'(props: { dataMdSources?: string; 'data-md-sources'?: string; node?: { properties?: Record<string, unknown> } }) {
+      const raw = props.dataMdSources ?? props['data-md-sources']
+        ?? (typeof props.node?.properties?.['data-md-sources'] === 'string' ? props.node.properties['data-md-sources'] as string : '')
+      return raw ? <MessageSources raw={raw} /> : null
+    },
+
     a({ href, children }: { href?: string; children?: React.ReactNode }) {
+      // Медиа-ссылки (видео/аудио) → интерактивная карточка с открытием в
+      // просмотрщике правой панели. Картинки по-прежнему идут через <img>.
+      if (href) {
+        const mediaRef = resolveMediaRef(href, workdir)
+        if (mediaRef && mediaRef.kind !== 'image') {
+          return (
+            <ChatMediaCard
+              src={mediaRef.src}
+              kind={mediaRef.kind}
+              name={mediaRef.name}
+              path={mediaRef.path}
+              mime={mediaRef.mime}
+              variant="chat"
+            />
+          )
+        }
+      }
       const onContextMenu = (e: React.MouseEvent<HTMLAnchorElement>) => {
         if (!href || href.startsWith('file-path://')) return
         e.preventDefault()
@@ -960,8 +1209,55 @@ export function createMdComponents(opts: { workdir?: string; onOpenFile?: (path:
       if (!href) {
         return <span className="md-link">{children}</span>
       }
-      // Обычная ссылка — открываем в браузере. title показывает полный URL
-      // (полезно для [текст](url) — куда реально ведёт).
+      // Внутренний якорь [текст](#slug) → скролл к заголовку своего сообщения.
+      if (href.startsWith('#')) {
+        return (
+          <a
+            href={href}
+            className="md-link md-link--anchor"
+            onClick={(e) => { e.preventDefault(); e.stopPropagation(); scrollToAnchor(e, href.slice(1)) }}
+          >
+            {children}
+          </a>
+        )
+      }
+      // Внешняя https-ссылка: фавиконка + аккуратный вид. Если текст ссылки
+      // совпадает с URL/доменом (модель дала «голую» ссылку) — показываем
+      // домен и короткий путь вместо длинного URL.
+      if (/^https?:\/\//i.test(href)) {
+        const host = hostOf(href)
+        const tail = shortPathOf(href)
+        const childText = typeof children === 'string' ? children.trim() : ''
+        const bare = !childText || childText === href || childText === host
+          || childText === href.replace(/^https?:\/\//i, '').replace(/\/$/, '')
+        return (
+          <a
+            href={href}
+            className={`md-link md-link--ext${bare ? ' md-link--bare' : ''}`}
+            target="_blank"
+            rel="noreferrer"
+            title={href}
+            onClick={(e) => handleLinkClick(e, href)}
+            onContextMenu={onContextMenu}
+          >
+            {host && (
+              <img
+                className="md-link-favicon"
+                src={faviconUrl(host)}
+                alt=""
+                width={14}
+                height={14}
+                loading="lazy"
+                onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none' }}
+              />
+            )}
+            {bare
+              ? <span className="md-link-url">{host}{tail && <span className="md-link-path">{tail}</span>}</span>
+              : children}
+          </a>
+        )
+      }
+      // Прочие ссылки (mailto:, кастомные схемы) — как раньше.
       return (
         <a
           href={href}
@@ -982,7 +1278,21 @@ export function createMdComponents(opts: { workdir?: string; onOpenFile?: (path:
     },
     img({ src, alt }: { src?: string; alt?: string }) {
       if (!src) return null
-      return <ChatImage src={src} alt={alt || ''} onPreviewAttachment={onPreviewAttachment} />
+      // ![alt](path.mp4) — не картинка, а видео: рисуем карточку-превью
+      const mediaRef = resolveMediaRef(src, workdir)
+      if (mediaRef && mediaRef.kind !== 'image') {
+        return (
+          <ChatMediaCard
+            src={mediaRef.src}
+            kind={mediaRef.kind}
+            name={alt || mediaRef.name}
+            path={mediaRef.path}
+            mime={mediaRef.mime}
+            variant="chat"
+          />
+        )
+      }
+      return <ChatImage src={src} alt={alt || ''} onPreviewAttachment={onPreviewAttachment} workdir={workdir} />
     },
   }
 }
@@ -991,20 +1301,34 @@ export function createMdComponents(opts: { workdir?: string; onOpenFile?: (path:
 // Скелетон пока грузится → клик открывает AttachmentPreviewModal (zoom/pan) →
 // hover показывает кнопки: копировать URL, копировать markdown, открыть в браузере.
 let chatImgCounter = 0
-const ChatImage = memo(function ChatImage({ src, alt, onPreviewAttachment }: {
+const ChatImage = memo(function ChatImage({ src, alt, onPreviewAttachment, workdir, gallery, galleryIndex }: {
   src: string
   alt: string
   onPreviewAttachment?: (a: Attachment | null) => void
+  workdir?: string
+  /** Галерея сообщения (для навигации стрелками в просмотрщике). */
+  gallery?: MediaViewItem[]
+  galleryIndex?: number
 }) {
   const [loaded, setLoaded] = useState(false)
   const [error, setError] = useState(false)
   const [copied, setCopied] = useState<'url' | 'md' | null>(null)
 
-  // Синтетический Attachment для AttachmentPreviewModal
+  // Клик по картинке → встроенный просмотрщик правой панели (image/video/audio).
+  // Если ссылка не локальная/не распознана как медиа — открываем в браузере.
   const handleOpenPreview = useCallback(() => {
+    const item = resolveMediaRef(src, workdir, { kind: 'image' })
+    if (item) {
+      openMediaViewer(gallery?.length ? { ...item, gallery, index: galleryIndex ?? 0 } : item)
+      return
+    }
+    window.open(src, '_blank', 'noopener,noreferrer')
+  }, [src, workdir, gallery, galleryIndex])
+
+  // «Развернуть» — полноэкранный лайтбокс (существующая модалка).
+  const handleExpandModal = useCallback(() => {
     if (!onPreviewAttachment) {
-      // Fallback — открыть в браузере
-      window.open(src, '_blank')
+      handleOpenPreview()
       return
     }
     // Извлекаем имя файла из URL
@@ -1014,15 +1338,17 @@ const ChatImage = memo(function ChatImage({ src, alt, onPreviewAttachment }: {
       const basename = u.pathname.split('/').pop()
       if (basename && /\.\w{1,5}$/.test(basename)) name = basename
     } catch { /* not a URL, use alt */ }
+    const resolved = resolveMediaRef(src, workdir, { kind: 'image' })
     onPreviewAttachment({
       id: `chat-img-${++chatImgCounter}`,
       kind: 'image',
       name,
-      dataUrl: src,
+      dataUrl: resolved?.src ?? src,
+      path: resolved?.path,
       source: 'paste' as const,
       attachedAt: Date.now(),
     })
-  }, [src, alt, onPreviewAttachment])
+  }, [src, alt, onPreviewAttachment, workdir, handleOpenPreview])
 
   const handleCopyUrl = useCallback((e: React.MouseEvent) => {
     e.stopPropagation()
@@ -1090,12 +1416,20 @@ const ChatImage = memo(function ChatImage({ src, alt, onPreviewAttachment }: {
         {/* Hover actions — top-right */}
         {loaded && (
           <div className="chat-img-actions" onClick={(e) => e.stopPropagation()}>
-            <button className="chat-img-action-btn" onClick={handleOpenPreview} title="Открыть в просмотре">
+            <button className="chat-img-action-btn" onClick={handleOpenPreview} title="Открыть в просмотрщике">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M15 3h6v6"/><path d="M10 14L21 3"/>
                 <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
               </svg>
             </button>
+            {onPreviewAttachment && (
+              <button className="chat-img-action-btn" onClick={handleExpandModal} title="Развернуть на весь экран">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/>
+                  <path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>
+                </svg>
+              </button>
+            )}
             <button className="chat-img-action-btn" onClick={handleCopyUrl} title="Копировать URL">
               {copied === 'url' ? (
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -1132,7 +1466,7 @@ const ChatImage = memo(function ChatImage({ src, alt, onPreviewAttachment }: {
       {alt && <figcaption className="chat-img-caption">{alt}</figcaption>}
     </figure>
   )
-}, (prev, next) => prev.src === next.src && prev.alt === next.alt && prev.onPreviewAttachment === next.onPreviewAttachment)
+}, (prev, next) => prev.src === next.src && prev.alt === next.alt && prev.onPreviewAttachment === next.onPreviewAttachment && prev.workdir === next.workdir && prev.galleryIndex === next.galleryIndex && prev.gallery === next.gallery)
 
 // ── Module-level кэш отрендеренного ReactNode-дерева по text.
 // Виртуализатор монтирует/демонтирует MessageBubble при скролле; ParsedContent
