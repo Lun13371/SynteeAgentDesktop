@@ -256,10 +256,10 @@
 
 /* ── Карточка подробностей команды ────────────────────────────────────────── */
 .slash-menu-detail {
-  width: 280px;
+  width: 264px;
   flex-shrink: 0;
   border-left: 1px solid var(--border);
-  padding: 8px 4px 8px 12px;
+  padding: 8px 8px 8px 12px;
   margin-left: 4px;
   overflow-y: auto;
   display: flex;

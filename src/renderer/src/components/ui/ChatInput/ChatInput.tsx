@@ -164,6 +164,7 @@ interface ChatInputProps {
 // окно — ограничиваем их. Всё это влияет только на всплывающие меню, текст и
 // черновик обрабатываются как раньше.
 const SLASH_MAX_CHARS = 512        // слэш-команда длиннее — уже не команда
+const SLASH_DETAIL_KEY = 'syntee.slashMenu.detail' // карточка подробностей: '0' — свёрнута вручную
 const ARG_PICKER_MAX_CHARS = 8192  // пикер аргументов живёт на коротком вводе
 const MENTION_SCAN_CHARS = 512     // окно поиска @токена перед кареткой
 const PLUGIN_AUTO_MAX_CHARS = 4096 // автокомплит плагинов не шлём мегабайты
@@ -223,10 +224,30 @@ function ChatInput({
   const [slashCmds, setSlashCmds] = useState<SlashCommand[]>([])
   const [slashIdx, setSlashIdx] = useState(0)
   // Слеш-меню 2.0: категория (вкладка), счётчики по категориям и карточка
-  // подробностей выбранной команды (→ переключает).
+  // подробностей выбранной команды. Карточка развёрнута по умолчанию (если
+  // хватает места), → сворачивает/разворачивает, выбор запоминается.
   const [slashCategory, setSlashCategory] = useState<SlashCommandCategory | 'all'>('all')
   const [slashCounts, setSlashCounts] = useState<Partial<Record<SlashCommandCategory | 'all', number>> | undefined>(undefined)
-  const [slashShowDetail, setSlashShowDetail] = useState(false)
+  const [slashShowDetail, setSlashShowDetail] = useState(() => {
+    try { return localStorage.getItem(SLASH_DETAIL_KEY) !== '0' } catch { return true }
+  })
+  const toggleSlashDetail = () => {
+    setSlashShowDetail(prev => {
+      const next = !prev
+      try { localStorage.setItem(SLASH_DETAIL_KEY, next ? '1' : '0') } catch { /* Storage unavailable. */ }
+      return next
+    })
+  }
+  /**
+   * Закрывает слеш-меню целиком: список, счётчики вкладок и выбранную
+   * категорию. Без сброса категории меню оставалось висеть пустым
+   * («Ничего не найдено») уже после того, как ввод перестал быть командой.
+   */
+  const closeSlashMenu = () => {
+    setSlashCmds([])
+    setSlashCounts(undefined)
+    setSlashCategory('all')
+  }
   // Превью вложения из чипов инпут-бара (модалка-лайтбокс)
   const [previewAttachment, setPreviewAttachment] = useState<Attachment | null>(null)
   // ── Защищённые переменные (секреты) ──
@@ -338,7 +359,7 @@ function ChatInput({
     prevClearTokenRef.current = clearDraftToken
     if (liveTextRef.current === '') return
     applyLive('')
-    setSlashCmds([])
+    closeSlashMenu()
     setMentionItems([])
     mentionTokenRef.current = null
     if (textareaRef.current) textareaRef.current.style.height = 'auto'
@@ -507,8 +528,7 @@ function ChatInput({
       setSlashCmds(category === 'all' ? all : all.filter(cmd => commandCategory(cmd) === category))
       setSlashIdx(0)
     } else {
-      setSlashCmds([])
-      setSlashCounts(undefined)
+      closeSlashMenu()
     }
   }
 
@@ -634,7 +654,7 @@ function ChatInput({
       historyIdxRef.current = null
       argDismissedRef.current = null
       applyLive(liveText.replace(/^\/\S*\s*/, ''))
-      setSlashCmds([])
+      closeSlashMenu()
       closeArgPicker()
       onOrchestrationActivate?.()
       setTimeout(() => editorApiRef.current?.focus(), 0)
@@ -645,7 +665,7 @@ function ChatInput({
     historyIdxRef.current = null
     argDismissedRef.current = null
     applyLive(next)
-    setSlashCmds([])
+    closeSlashMenu()
     // Подсказка первого аргумента: enum → пикер опций, свободный текст →
     // карточка-подсказка (см. getCommandArguments — синтез из placeholder).
     const firstArg = getCommandArguments(cmd)[0]
@@ -755,7 +775,7 @@ function ChatInput({
     if (!oneShotOrchestration) {
       applyLive('')
     }
-    setSlashCmds([])
+    closeSlashMenu()
     setMentionItems([])
     mentionTokenRef.current = null
     closeArgPicker()
@@ -785,7 +805,7 @@ function ChatInput({
     pluginAutoReqRef.current++
     setPluginAuto(null)
     applyLive('')
-    setSlashCmds([])
+    closeSlashMenu()
     setMentionItems([])
     mentionTokenRef.current = null
     closeArgPicker()
@@ -799,7 +819,7 @@ function ChatInput({
     if (!text.trim()) return
     onSend(text.trim())
     historyIdxRef.current = null
-    setSlashCmds([])
+    closeSlashMenu()
     setMentionItems([])
     mentionTokenRef.current = null
     if (uiSounds) playSendSound()
@@ -1092,7 +1112,7 @@ function ChatInput({
       }
       if (e.key === 'ArrowRight') {
         e.preventDefault()
-        setSlashShowDetail(v => !v)
+        toggleSlashDetail()
         return
       }
       if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
@@ -1101,7 +1121,7 @@ function ChatInput({
         return
       }
       if (e.key === 'Escape') {
-        setSlashCmds([])
+        closeSlashMenu()
         return
       }
     }
@@ -1270,7 +1290,7 @@ function ChatInput({
           argPrefix={argPrefix}
           boxRef={boxRef}
           onSelectCommand={selectCommand}
-          onCloseSlash={() => setSlashCmds([])}
+          onCloseSlash={() => closeSlashMenu()}
           onSelectMention={selectMention}
           onCloseMention={() => { setMentionItems([]); mentionTokenRef.current = null }}
           onSelectArgChoice={selectArgChoice}

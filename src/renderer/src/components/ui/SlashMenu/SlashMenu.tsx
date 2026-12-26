@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { SlashCommand, SlashCommandCategory } from '../../../../../shared/slashCommands'
 import {
@@ -111,7 +111,7 @@ function DetailCard({ cmd }: { cmd: SlashCommand }) {
       <div className="slash-detail-section">
         <span className="slash-detail-title">Источник</span>
         <p className="slash-detail-value">
-          {source} · {scope}
+          {source === scope ? source : `${source} · ${scope}`}
           {cmd.packageName && source !== cmd.packageName ? ` · пакет ${cmd.packageName}` : ''}
         </p>
         {cmd.formatLabel && <p className="slash-detail-meta">{cmd.formatLabel}{cmd.version ? ` · v${cmd.version}` : ''}</p>}
@@ -163,6 +163,11 @@ function DetailCard({ cmd }: { cmd: SlashCommand }) {
   )
 }
 
+/** Минимальная ширина окна, при которой рядом со списком помещается карточка. */
+const MIN_DETAIL_VIEWPORT = 640
+const DETAIL_MIN_WIDTH = 660
+const COMPACT_MIN_WIDTH = 360
+
 export default function SlashMenu({
   commands,
   selectedIndex,
@@ -172,9 +177,19 @@ export default function SlashMenu({
   counts,
   category = 'all',
   onCategoryChange,
-  showDetail = false,
+  showDetail = true,
 }: SlashMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null)
+  // Ширина окна: карточка подробностей развёрнута по умолчанию и прячется
+  // только тогда, когда места для неё реально нет (узкое окно).
+  const [viewportWidth, setViewportWidth] = useState(() => (typeof window === 'undefined' ? 1280 : window.innerWidth))
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+  const detailFits = viewportWidth >= MIN_DETAIL_VIEWPORT
+  const detailVisible = showDetail && detailFits
 
   // Пересчитываем позицию после каждого рендера
   useEffect(() => {
@@ -186,7 +201,7 @@ export default function SlashMenu({
     menu.style.visibility = 'hidden'
     menu.style.left = '0px'
     menu.style.top = '0px'
-    const desired = Math.max(rect.width, showDetail ? 660 : 360)
+    const desired = Math.max(rect.width, detailVisible ? DETAIL_MIN_WIDTH : COMPACT_MIN_WIDTH)
     const width = Math.min(desired, window.innerWidth - 16)
     menu.style.width = width + 'px'
     menu.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)) + 'px'
@@ -205,7 +220,11 @@ export default function SlashMenu({
     item?.scrollIntoView({ block: 'nearest' })
   }, [selectedIndex])
 
-  if (commands.length === 0 && category === 'all') return null
+  // Меню живёт только пока активен слеш-запрос: counts приходит из ChatInput
+  // вместе со списком команд (undefined — ввод уже не команда, меню закрыто).
+  // Раньше при выбранной категории пустое меню «Ничего не найдено» оставалось
+  // висеть, даже когда текст переставал быть командой.
+  if (commands.length === 0 && !counts) return null
   const selected = commands[Math.min(selectedIndex, commands.length - 1)]
   // Группы считаем заранее (чистый проход, без мутаций внутри JSX-колбэков):
   // заголовок показывается перед первой командой группы.
@@ -223,7 +242,13 @@ export default function SlashMenu({
       <div className="slash-menu-head">
         <span className="slash-menu-head-title">Команды</span>
         <span className="slash-menu-head-count">{commands.length}</span>
-        <span className="slash-menu-head-keys">↑↓ выбор · Enter вставить · → подробнее · Esc</span>
+        <span className="slash-menu-head-keys">
+          {!detailFits
+            ? '↑↓ выбор · Enter вставить · Esc'
+            : detailVisible
+              ? '↑↓ выбор · Enter вставить · → скрыть · Esc'
+              : '↑↓ выбор · Enter вставить · → подробнее · Esc'}
+        </span>
       </div>
 
       {counts && (
@@ -294,7 +319,7 @@ export default function SlashMenu({
             )
           })}
         </div>
-        {showDetail && selected && <DetailCard cmd={selected} />}
+        {detailVisible && selected && <DetailCard cmd={selected} />}
       </div>
     </div>,
     document.body
