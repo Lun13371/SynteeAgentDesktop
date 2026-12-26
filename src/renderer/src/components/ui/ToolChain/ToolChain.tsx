@@ -370,7 +370,11 @@ function buildChain(
       }
     }
     const runLength = j - i
-    const minGroup = explore || kindGroup ? 3 : 4
+    // Серия из двух действий — уже серия: «Изучил 2 файла», «Изменил 2 файла».
+    // Раньше порог был 3 (и 4 для прочих), поэтому две подряд «Прочитал …»
+    // так и оставались двумя строками. Для команд порог 3: у них своя строка
+    // с текстом команды, и склеивать две разные команды в одну — потеря.
+    const minGroup = explore || kindGroup ? 2 : 3
     if (!noGroup && runLength >= minGroup) {
       const slice = flat.slice(i, j) as Array<{ kind: 'single'; iter: Iteration; si: number }>
       out.push({
@@ -1584,15 +1588,23 @@ const ThinkingSummary = memo(function ThinkingSummary({ items, ms, stage }: {
 // длинную серию одинаковых вызовов в одну раскрывающуюся строку. Работает
 // и в живом прогоне: незавершённый шаг в группу не попадает (см. buildChain).
 const GroupBlock = memo(function GroupBlock({
-  group, mode, workdir, stage,
+  group, mode, workdir, stage, active,
 }: {
   group: { type: 'group'; summary: GroupSummary; iters: Iteration[] }
   mode: ToolOutputMode
   workdir?: string
   /** Начало нового смыслового этапа — чуть больше воздуха сверху. */
   stage?: boolean
+  /** Серия ещё идёт (группа — последняя в живом прогоне): состав раскрыт.
+   *  Как только активность закончилась, open становится false, и
+   *  AnimatePresence сворачивает состав по высоте — плавно, а не рывком. */
+  active?: boolean
 }) {
-  const [open, setOpen] = useState(false)
+  // Авто-раскрытие, пока серия активна; клик пользователя перебивает авто
+  // и запоминается (manual !== null).
+  const [manual, setManual] = useState<boolean | null>(null)
+  const open = manual ?? !!active
+  const autoLive = manual === null && !!active
   const remeasure = useChatRemeasure()
   const { summary, iters } = group
   const hasFailed = summary.failed || iters.some(i => i.result?.success === false)
@@ -1627,7 +1639,7 @@ const GroupBlock = memo(function GroupBlock({
       <div className="tc2-iter-body">
         <button
           className={`tc2-iter-header tc2-group-header ${open ? 'tc2-iter-header--open' : ''} ${hasFailed ? 'tc2-iter-header--fail' : ''}`}
-          onClick={() => setOpen(o => !o)}
+          onClick={() => setManual(!open)}
           title={`${summary.verb} ${summary.text}`}
         >
           <span className="tc2-iter-verb">{summary.verb}</span>
@@ -1647,14 +1659,16 @@ const GroupBlock = memo(function GroupBlock({
         <AnimatePresence initial={false}>
           {open && (
             <motion.div
-              className="tc2-group-iters"
+              className={`tc2-group-iters${autoLive ? ' tc2-group-iters--live' : ''}`}
               initial={{ height: 0, opacity: 0, y: -3 }}
               animate={{ height: 'auto', opacity: 1, y: 0 }}
               exit={{ height: 0, opacity: 0, y: -2 }}
               transition={{
-                height: { duration: 0.28, ease: [0.22, 1, 0.36, 1] },
-                opacity: { duration: 0.18, ease: 'easeOut' },
-                y: { duration: 0.2, ease: 'easeOut' },
+                // Сворачивание/раскрытие состава — умеренно плавное: 0.28с
+                // читалось как щелчок.
+                height: { duration: 0.38, ease: [0.22, 1, 0.36, 1] },
+                opacity: { duration: 0.24, ease: 'easeOut' },
+                y: { duration: 0.24, ease: 'easeOut' },
               }}
               style={{ overflow: 'hidden' }}
               onAnimationComplete={() => remeasure?.()}
@@ -1859,6 +1873,22 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
     () => buildChain(sectionIters, allSections),
     [sectionIters, allSections],
   )
+  // ── Активная группа ──
+  // Группа, которая растёт прямо сейчас: за ней в ленте ничего нет, кроме ещё
+  // выполняющегося действия (оно попадёт в группу, когда завершится). Такая
+  // группа раскрыта; как только серия закончилась — сворачивается плавно
+  // (exit-анимация AnimatePresence). В истории активных групп нет.
+  const activeGroupKey = useMemo(() => {
+    if (!liveMode) return null
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const e = chain[i]
+      if (e.kind === 'group') return e.key
+      if (e.kind === 'single' && !e.iter.result) continue
+      return null
+    }
+    return null
+  }, [chain, liveMode])
+
   // Сводка шапки: сколько действий реально показано строками ленты (с учётом
   // раскрытых execute_code) — цифра должна совпадать с тем, что видно глазу.
   const actionCount = useMemo(() => {
@@ -2053,6 +2083,8 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                     mode={mode}
                     workdir={workdir}
                     stage={entry.stage}
+                    // Серия ещё идёт: раскрыта. Перестала расти — свернётся сама.
+                    active={entry.key === activeGroupKey}
                   />
                 )
               }
