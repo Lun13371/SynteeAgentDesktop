@@ -59,7 +59,7 @@ import { getAllProjects, createProject, renameProject } from '../db/projects'
 import { agentManager } from '../../main/managers/AgentManager'
 import { generateImage as toolGenerateImage } from '../tools/image'
 import { lastActiveChatId } from '../../main/ipc/chatShared'
-import { whisperTranscribe } from '../../main/ipc/voice.ipc'
+import { transcribeAudio } from '../../main/ipc/voice.ipc'
 import { searchMemories, saveMemory } from '../memory/MemoryEngine'
 import { matchesCronExpression } from './pluginScheduler'
 import type {
@@ -3107,7 +3107,7 @@ export class PluginManager {
           const st = statSync(p)
           if (st.size > 26_214_400) return { ok: false, error: 'speech.stt: файл больше 25 МБ' }
           const audio = parseWavToMono16k(readFileSync(p))
-          const text = await whisperTranscribe(this.store, audio)
+          const text = await transcribeAudio(this.store, audio)
           return { ok: true, result: text }
         }
         // ── Пагинация сообщений чата ──

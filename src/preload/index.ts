@@ -1412,36 +1412,44 @@ const synteeAPI = {
       ipcRenderer.invoke('draft:clearAttachments', chatId),
   },
 
-  // ── Голосовой ввод (STT) в инпут-баре ──────────────────────────────────
-  //   - transcribe(audio, opts): локальный Whisper в worker_thread. Принимает
-  //     16kHz mono Float32Array PCM, возвращает распознанный текст.
-  //   - transcribeGroq(audioData): Groq Whisper API fallback. Принимает webm
-  //     ArrayBuffer (как есть из MediaRecorder), нужен groqApiKey в настройках.
-  //   - onProgress(cb): live-прогресс загрузки модели и инференса (main → renderer).
-  //   - tts(text): text-to-speech через OpenAI TTS endpoint (используется VoicePage).
-  //   - sendQuery(text): форвард голосового запроса в main window (VoicePage).
+  // ── Голосовой ввод (STT) ────────────────────────────────────────────────
+  // Единый движок в main (src/core/voice/VoiceEngine). Renderer ничего не
+  // знает о моделях и провайдерах — только шлёт PCM 16 кГц mono.
+  //   - transcribe(pcm, opts): разовое распознавание.
+  //   - models.*: список/установка/удаление моделей (GigaAM, Whisper, VAD).
+  //   - stream.*: живая сессия — чанки PCM и события partial/final/speech/level.
+  //   - onProgress(cb): прогресс скачивания/загрузки моделей.
+  //   - tts(text)/sendQuery(text): голосовое окно.
   voice: {
     show: () => ipcRenderer.invoke('voice:show'),
     hide: () => ipcRenderer.invoke('voice:hide'),
-    transcribe: (audio: Float32Array, opts?: { modelSize?: 'tiny' | 'base' }) =>
-      ipcRenderer.invoke('voice:transcribe', audio, opts) as Promise<string>,
-    transcribeGroq: (audioData: ArrayBuffer) =>
-      ipcRenderer.invoke('voice:transcribeGroq', audioData) as Promise<string>,
-    // Статус модели: { status, cached, modelSize, modelId, displaySize }.
-    status: (modelSize?: string) =>
-      ipcRenderer.invoke('voice:status', modelSize) as Promise<{ status: string; cached: boolean; modelSize: string; modelId: string; displaySize: string }>,
-    // Явное скачивание модели. Прогресс приходит через onProgress/onStatus.
-    download: (modelSize?: string) =>
-      ipcRenderer.invoke('voice:download', modelSize) as Promise<{ ok: boolean; error?: string }>,
-    onProgress: (cb: (info: { stage: string; progress?: number; message?: string }) => void) => {
-      const handler = (_e: unknown, info: { stage: string; progress?: number; message?: string }) => cb(info)
-      ipcRenderer.on('voice:progress', handler)
-      return () => ipcRenderer.removeListener('voice:progress', handler)
+    transcribe: (audio: Float32Array, opts?: { silent?: boolean }) =>
+      ipcRenderer.invoke('voice:transcribe', audio, opts) as Promise<import('../shared/voice').TranscribeResult>,
+    models: {
+      list: () =>
+        ipcRenderer.invoke('voice:models:list') as Promise<import('../shared/voice').VoiceModelInfo[]>,
+      download: (modelId: import('../shared/voice').VoiceModelId) =>
+        ipcRenderer.invoke('voice:models:download', modelId) as Promise<{ ok: boolean; error?: string }>,
+      remove: (modelId: import('../shared/voice').VoiceModelId) =>
+        ipcRenderer.invoke('voice:models:remove', modelId) as Promise<{ ok: boolean; error?: string }>,
     },
-    onStatus: (cb: (info: { status: string; cached: boolean; modelSize: string; modelId: string; displaySize: string }) => void) => {
-      const handler = (_e: unknown, info: { status: string; cached: boolean; modelSize: string; modelId: string; displaySize: string }) => cb(info)
-      ipcRenderer.on('voice:status', handler)
-      return () => ipcRenderer.removeListener('voice:status', handler)
+    stream: {
+      start: () => ipcRenderer.invoke('voice:stream:start') as Promise<{ sessionId: string }>,
+      chunk: (sessionId: string, pcm: Float32Array) => ipcRenderer.send('voice:stream:chunk', sessionId, pcm),
+      stop: (sessionId: string) =>
+        ipcRenderer.invoke('voice:stream:stop', sessionId) as Promise<{ text: string; error?: string }>,
+      cancel: (sessionId: string) =>
+        ipcRenderer.invoke('voice:stream:cancel', sessionId) as Promise<{ ok: boolean }>,
+      onEvent: (cb: (e: { sessionId: string } & import('../shared/voice').VoiceStreamEvent) => void) => {
+        const handler = (_e: unknown, ev: { sessionId: string } & import('../shared/voice').VoiceStreamEvent) => cb(ev)
+        ipcRenderer.on('voice:stream:event', handler)
+        return () => { ipcRenderer.removeListener('voice:stream:event', handler) }
+      },
+    },
+    onProgress: (cb: (info: import('../shared/voice').VoiceProgressEvent) => void) => {
+      const handler = (_e: unknown, info: import('../shared/voice').VoiceProgressEvent) => cb(info)
+      ipcRenderer.on('voice:progress', handler)
+      return () => { ipcRenderer.removeListener('voice:progress', handler) }
     },
     tts: (text: string) => ipcRenderer.invoke('voice:tts', text) as Promise<string>,
     sendQuery: (text: string) => ipcRenderer.invoke('voice:sendQuery', text) as Promise<void>,

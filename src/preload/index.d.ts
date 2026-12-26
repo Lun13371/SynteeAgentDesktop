@@ -1392,32 +1392,36 @@ declare const synteeAPI: {
         show: () => Promise<any>;
         hide: () => Promise<any>;
         transcribe: (audio: Float32Array, opts?: {
-            modelSize?: "tiny" | "base";
-        }) => Promise<string>;
-        transcribeGroq: (audioData: ArrayBuffer) => Promise<string>;
-        status: (modelSize?: string) => Promise<{
-            status: string;
-            cached: boolean;
-            modelSize: string;
-            modelId: string;
-            displaySize: string;
-        }>;
-        download: (modelSize?: string) => Promise<{
-            ok: boolean;
-            error?: string;
-        }>;
-        onProgress: (cb: (info: {
-            stage: string;
-            progress?: number;
-            message?: string;
-        }) => void) => () => Electron.IpcRenderer;
-        onStatus: (cb: (info: {
-            status: string;
-            cached: boolean;
-            modelSize: string;
-            modelId: string;
-            displaySize: string;
-        }) => void) => () => Electron.IpcRenderer;
+            silent?: boolean;
+        }) => Promise<import("../shared/voice").TranscribeResult>;
+        models: {
+            list: () => Promise<import("../shared/voice").VoiceModelInfo[]>;
+            download: (modelId: import("../shared/voice").VoiceModelId) => Promise<{
+                ok: boolean;
+                error?: string;
+            }>;
+            remove: (modelId: import("../shared/voice").VoiceModelId) => Promise<{
+                ok: boolean;
+                error?: string;
+            }>;
+        };
+        stream: {
+            start: () => Promise<{
+                sessionId: string;
+            }>;
+            chunk: (sessionId: string, pcm: Float32Array) => void;
+            stop: (sessionId: string) => Promise<{
+                text: string;
+                error?: string;
+            }>;
+            cancel: (sessionId: string) => Promise<{
+                ok: boolean;
+            }>;
+            onEvent: (cb: (e: {
+                sessionId: string;
+            } & import("../shared/voice").VoiceStreamEvent) => void) => () => void;
+        };
+        onProgress: (cb: (info: import("../shared/voice").VoiceProgressEvent) => void) => () => void;
         tts: (text: string) => Promise<string>;
         sendQuery: (text: string) => Promise<void>;
     };

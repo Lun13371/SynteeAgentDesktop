@@ -146,6 +146,92 @@ html[data-syntee-page-transition="close"]::view-transition-old(syntee-page) {
   line-height: 1.4;
 }
 
+/* ── Менеджер моделей голоса: строки моделей (GigaAM / Whisper / VAD) ── */
+.voice-model-block--list {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  padding: 10px 12px;
+}
+.voice-model-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.06));
+}
+.voice-model-row:last-of-type { border-bottom: none; }
+.voice-model-row-info { min-width: 0; }
+.voice-model-row-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary, #fff);
+}
+.voice-model-row-size {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary, #8b8b95);
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+}
+.voice-model-row-desc {
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-secondary, #8b8b95);
+}
+.voice-model-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.voice-model-remove-btn {
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary, #9a9aa5);
+  background: transparent;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+  border-radius: 7px;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s;
+}
+.voice-model-remove-btn:hover {
+  color: #ef4444;
+  border-color: rgba(239, 68, 68, 0.5);
+}
+
+/* ── Тест распознавания в настройках ── */
+.voice-test-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 4px 0 2px;
+}
+.voice-test-result {
+  flex: 1;
+  min-width: 180px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-primary, #fff);
+  word-break: break-word;
+}
+.voice-test-result--partial {
+  font-style: italic;
+  color: var(--text-secondary, #9a9aa5);
+}
+.voice-test-result--hint {
+  color: var(--text-secondary, #8b8b95);
+  font-size: 12px;
+}
+
 .settings-nav {
   width: 220px;
   flex-shrink: 0;

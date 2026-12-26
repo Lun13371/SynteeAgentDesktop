@@ -1,29 +1,27 @@
 /**
- * Whisper Worker Thread — локальное распознавание речи (STT) для инпут-бара.
+ * Whisper worker — локальный Whisper через @huggingface/transformers.
  *
- * Использует @huggingface/transformers (уже externalized в electron.vite.config.ts)
- * с onnxruntime-node. Модель Xenova/whisper-tiny (мультиязычная, auto-detect
- * языка) скачивается при первом использовании и кэшируется в HF cache.
+ * Запасной локальный движок (основной — GigaAM v4, см. gigaam-worker.ts).
+ * Модель Xenova/whisper-* скачивается при первом использовании и кэшируется
+ * в userData/transformers-cache.
  *
- * Запускается из main-процесса через registerVoiceIPC. Получает Float32Array
- * (16kHz mono PCM), возвращает распознанный текст. Работает изолированно
- * от main-потока, чтобы инференс не блокировал IPC.
- *
- * Паттерн повторяет ai-worker.ts (parentPort.on('message') + postMessage).
+ * Что исправлено относительно первой версии:
+ *  - проверка кэша под раскладку transformers.js v4 (`<cacheDir>/<org>/<repo>/…`),
+ *    старая искала HF-формат `models--org--repo/snapshots/<hash>` и всегда
+ *    отвечала «не скачана»;
+ *  - инициализация сериализована: параллельные вызовы transcribe/init больше
+ *    не создают два pipeline и не грузят модель дважды;
+ *  - убран несуществующий в v4 параметр `quantized`.
  */
-
 import { parentPort, workerData } from 'worker_threads'
+import { existsSync, readdirSync } from 'fs'
+import { join } from 'path'
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-let _pipeline: any = null
-let _modelId = ''
-let _initPromise: Promise<void> | null = null
-// Статус модели: 'idle' | 'downloading' | 'ready' | 'error'. Шлём в main
-// через postMessage для UI настроек (отображение «скачана/скачивается»).
+let _pipeline: { (audio: Float32Array, opts: Record<string, unknown>): Promise<{ text?: string }>; dispose?: () => void; model?: { dispose?: () => void } } | null = null
+let _loadedModel = ''
+let _loadPromise: Promise<void> | null = null
 let _modelStatus: 'idle' | 'downloading' | 'ready' | 'error' = 'idle'
 
-// modelSize передаётся через workerData как дефолт, может переопределяться
-// в сообщении { type: 'init', modelSize }.
 const defaultModelSize = ((workerData as Record<string, unknown>).modelSize as string) || 'tiny'
 
 const MODEL_BY_SIZE: Record<string, string> = {
@@ -31,228 +29,165 @@ const MODEL_BY_SIZE: Record<string, string> = {
   base: 'Xenova/whisper-base',
 }
 
-// Размеры моделей для отображения в UI настроек.
-const MODEL_DISPLAY_SIZE: Record<string, string> = {
-  tiny: '~40 MB',
-  base: '~140 MB',
+function cacheDir(): string {
+  return process.env.TRANSFORMERS_CACHE || './.cache'
 }
 
-/**
- * Проверяет, скачана ли модель в кэш transformers.js, БЕЗ инициализации
- * pipeline. transformers.js кэширует модели в env.cacheDir (по умолчанию
- * `node_modules/.cache/` или process.env.TRANSFORMERS_CACHE). Структура:
- *   <cacheDir>/models--Xenova--whisper-tiny/snapshots/<hash>/
- * Проверяем наличие директории snapshots с файлами .onnx.
- */
-function isModelCached(modelId: string): { cached: boolean; path?: string } {
+/** Кэш transformers.js v4: <cacheDir>/<org>/<repo>/{config.json,onnx/*.onnx}. */
+function isModelCached(modelId: string): boolean {
   try {
-    const { env } = require('@huggingface/transformers')
-    const { existsSync, readdirSync, statSync } = require('fs')
-    const { join } = require('path')
-    // ⚠️ @huggingface/transformers v4 НЕ читает TRANSFORMERS_CACHE из process.env
-    // (в отличие от Python-версии). По умолчанию cacheDir = <__dirname библиотеки>/.cache/
-    // — в production это внутри app.asar.unpacked (read-only в Program Files).
-    // Явно перенаправляем в userData/transformers-cache (writable).
-    const cacheDir = process.env.TRANSFORMERS_CACHE || env.cacheDir || './.cache'
-    // transformers.js v3: models--{org}--{model}/snapshots/{hash}/
-    const [org, model] = modelId.split('/')
-    const modelDir = join(cacheDir, `models--${org}--${model}`)
-    if (!existsSync(modelDir)) return { cached: false }
-    const snapshotsDir = join(modelDir, 'snapshots')
-    if (!existsSync(snapshotsDir)) return { cached: false }
-    const snapshots = readdirSync(snapshotsDir)
-    for (const snap of snapshots) {
-      const snapDir = join(snapshotsDir, snap)
-      if (!statSync(snapDir).isDirectory()) continue
-      const files = readdirSync(snapDir)
-      // Модель скачана если есть .onnx файл (encoder/decoder) + config.json.
-      const hasOnnx = files.some((f: string) => f.endsWith('.onnx') || f.endsWith('.onnx_data'))
-      const hasConfig = files.includes('config.json')
-      if (hasOnnx && hasConfig) return { cached: true, path: snapDir }
-    }
-    return { cached: false }
+    const dir = join(cacheDir(), ...modelId.split('/'))
+    if (!existsSync(join(dir, 'config.json'))) return false
+    const onnxDir = join(dir, 'onnx')
+    if (!existsSync(onnxDir)) return false
+    const files = readdirSync(onnxDir)
+    return (
+      files.some(f => f.startsWith('encoder')) &&
+      files.some(f => f.startsWith('decoder'))
+    )
   } catch {
-    return { cached: false }
+    return false
   }
+}
+
+async function releasePipeline(): Promise<void> {
+  const p = _pipeline
+  _pipeline = null
+  _loadedModel = ''
+  if (!p) return
+  try {
+    if (typeof p.dispose === 'function') p.dispose()
+    else if (p.model?.dispose) p.model.dispose()
+  } catch { /* ignore */ }
 }
 
 async function ensurePipeline(modelSize: string): Promise<void> {
   const modelId = MODEL_BY_SIZE[modelSize] || MODEL_BY_SIZE.tiny
-  if (_pipeline && _modelId === modelId) return
-  // Меняем модель — освобождаем старую.
-  if (_pipeline) {
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const p = _pipeline as any
-      if (typeof p.dispose === 'function') p.dispose()
-      else if (p.model?.dispose) p.model.dispose()
-    } catch { /* ignore */ }
-    _pipeline = null
+  // Уже загружена нужная модель.
+  if (_pipeline && _loadedModel === modelId) return
+  // Идёт загрузка — ждём её, а не стартуем параллельную.
+  if (_loadPromise) {
+    await _loadPromise
+    if (_pipeline && _loadedModel === modelId) return
   }
-  _modelId = modelId
+  // Модель уже скачана, но в памяти другая — просто переключаемся.
+  if (_loadedModel && _loadedModel !== modelId) await releasePipeline()
 
-  if (_initPromise) return _initPromise
-  _initPromise = (async () => {
+  post({ type: 'status', status: 'downloading', modelSize, modelId, cached: isModelCached(modelId) })
+  _loadPromise = (async () => {
     try {
       _modelStatus = 'downloading'
-      postStatus()
-      postMessage({ type: 'progress', stage: 'loading-model', progress: 0, message: `Загрузка модели ${modelId}...` })
+      post({ type: 'progress', stage: 'load', progress: 0, message: `Загрузка ${modelId}…` })
       // require вместо await import: нативный import() не работает в V8-байткоде
       // (паттерн из core/context/embeddings.ts).
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { pipeline, env } = require('@huggingface/transformers')
-      // ⚠️ КРИТИЧНО: @huggingface/transformers v4 НЕ читает TRANSFORMERS_CACHE
-      // из process.env (в отличие от Python-версии). По умолчанию cacheDir =
-      // <__dirname библиотеки>/.cache/ — в production это внутри app.asar.unpacked
-      // (read-only в Program Files). Явно перенаправляем в userData/transformers-cache.
-      if (process.env.TRANSFORMERS_CACHE) {
-        env.cacheDir = process.env.TRANSFORMERS_CACHE
-      }
+      // v4 не читает TRANSFORMERS_CACHE из process.env — задаём cacheDir явно
+      // (в production дефолт лежит внутри app.asar.unpacked и только для чтения).
+      env.cacheDir = cacheDir()
       try {
         env.backends.onnx.wasm.numThreads = 1
-      } catch { /* onnx may not be configured */ }
+      } catch { /* onnx может быть не сконфигурирован */ }
       _pipeline = await pipeline('automatic-speech-recognition', modelId, {
-        quantized: true,
-        // Явно передаём cache_dir в pipeline — FileCache использует
-        // file_cache_dir ?? env.cacheDir, и это самый надёжный способ.
-        cache_dir: process.env.TRANSFORMERS_CACHE || undefined,
-        // Прогресс-колбэк загрузки модели.
-        progress_callback: (info: { status?: string; progress?: number; loaded?: number; total?: number }) => {
+        cache_dir: cacheDir(),
+        progress_callback: (info: { status?: string; progress?: number }) => {
           if (info.status === 'progress' && typeof info.progress === 'number') {
-            postMessage({ type: 'progress', stage: 'loading-model', progress: Math.min(100, Math.round(info.progress)), message: `Загрузка модели... ${Math.round(info.progress)}%` })
+            post({ type: 'progress', stage: 'load', progress: Math.min(100, Math.round(info.progress)), message: `Загрузка ${modelId}… ${Math.round(info.progress)}%` })
           } else if (info.status === 'done') {
-            postMessage({ type: 'progress', stage: 'loading-model', progress: 100, message: 'Модель загружена' })
+            post({ type: 'progress', stage: 'load', progress: 100, message: 'Модель загружена' })
           }
         },
       })
+      _loadedModel = modelId
       _modelStatus = 'ready'
-      postStatus()
+      post({ type: 'status', status: 'ready', modelSize, modelId, cached: isModelCached(modelId) })
     } catch (e) {
       _pipeline = null
-      _modelId = ''
-      _initPromise = null
+      _loadedModel = ''
       _modelStatus = 'error'
-      postStatus()
-      postMessage({ type: 'error', message: `Не удалось загрузить модель Whisper: ${e instanceof Error ? e.message : String(e)}` })
+      post({ type: 'status', status: 'error', modelSize, modelId, cached: isModelCached(modelId) })
       throw e
+    } finally {
+      _loadPromise = null
     }
   })()
-  return _initPromise
+  try {
+    await _loadPromise
+  } catch (e) {
+    // Ошибку отдаём вызывающему (он добавит reqId), здесь только логируем.
+    console.error('[whisper-worker] ошибка загрузки модели:', e instanceof Error ? e.message : String(e))
+    throw e
+  }
 }
 
-/** Шлёт статус модели в main (для UI настроек: скачана/скачивается/ошибка). */
-function postStatus(): void {
-  const modelId = _modelId || MODEL_BY_SIZE[defaultModelSize]
-  const cached = isModelCached(modelId)
-  postMessage({
-    type: 'status',
-    status: _modelStatus,
-    modelSize: defaultModelSize,
-    modelId,
-    cached: cached.cached,
-    displaySize: MODEL_DISPLAY_SIZE[defaultModelSize] || '',
-  })
+function post(msg: Record<string, unknown>): void {
+  parentPort?.postMessage(msg)
 }
 
-// При первом запуске сразу инициализируем дефолтную модель.
-ensurePipeline(defaultModelSize).catch(() => { /* ошибка уже отправлена через postMessage */ })
+const LANG_MAP: Record<string, string> = { ru: 'russian', en: 'english' }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 parentPort?.on('message', async (msg: Record<string, unknown>) => {
   const type = msg.type as string
-
-  if (type === 'init') {
-    // Переинициализация с другой моделью.
-    const size = (msg.modelSize as string) || defaultModelSize
-    try {
-      _initPromise = null
-      await ensurePipeline(size)
-      postMessage({ type: 'ready' })
-    } catch { /* ошибка отправлена */ }
-    return
-  }
+  const modelSize = (msg.modelSize as string) || defaultModelSize
+  const modelId = MODEL_BY_SIZE[modelSize] || MODEL_BY_SIZE.tiny
 
   if (type === 'status') {
-    // Запрос статуса модели (для UI настроек). Не скачивает — только проверяет
-    // кэш и текущий _modelStatus.
-    const size = (msg.modelSize as string) || defaultModelSize
-    const modelId = MODEL_BY_SIZE[size] || MODEL_BY_SIZE.tiny
-    const cached = isModelCached(modelId)
-    postMessage({
+    post({
       type: 'status',
-      status: _modelStatus,
-      modelSize: size,
+      status: _pipeline ? 'ready' : _modelStatus,
+      modelSize,
       modelId,
-      cached: cached.cached,
-      displaySize: MODEL_DISPLAY_SIZE[size] || '',
+      cached: isModelCached(modelId),
     })
     return
   }
 
-  if (type === 'download') {
-    // Явное скачивание модели (из настроек). Идёт через ensurePipeline с
-    // прогрессом. После завершения шлём финальный status.
-    const size = (msg.modelSize as string) || defaultModelSize
+  if (type === 'download' || type === 'init') {
+    const reqId = msg.reqId as string | undefined
     try {
-      _initPromise = null
-      _pipeline = null
-      _modelId = ''
-      await ensurePipeline(size)
-      // ensurePipeline уже шлёт postStatus при ready.
-    } catch { /* ошибка отправлена через ensurePipeline */ }
+      await ensurePipeline(modelSize)
+      post({ type: 'ready', reqId })
+    } catch (e) {
+      post({ type: 'error', reqId, message: `Не удалось загрузить модель Whisper: ${e instanceof Error ? e.message : String(e)}` })
+    }
     return
   }
 
   if (type === 'transcribe') {
-    const audio = msg.audio as Float32Array
-    const modelSize = (msg.modelSize as string) || defaultModelSize
     const reqId = msg.reqId as string | undefined
     try {
+      const audio = msg.audio as Float32Array
+      if (!audio || typeof audio.length !== 'number') throw new Error('Некорректный буфер аудио')
       await ensurePipeline(modelSize)
       if (!_pipeline) throw new Error('pipeline не инициализирован')
       const durSec = audio.length / 16000
-      console.log('[whisper-worker] transcribe start: samples=%d (%.1fs), model=%s', audio.length, durSec, _modelId)
-      // Параметры для максимальной точности tiny на русском БЕЗ галлюцинаций:
-      //  - return_timestamps: true — ОБЯЗАТЕЛЬНО. Без timestamps Whisper
-      //    галлюцинирует ("Хмммм..." повторами) на тишине/шуме.
-      //  - chunk_length_s: 30 — chunking для длинных (>30с) аудио.
-      //  - compression_ratio_threshold: 2.4 — обрезает повторы (Gzip-based).
-      //  - no_speech_threshold: 0.6 — на тишине возвращает пустоту (не "Хммм").
-      //  - condition_on_prev_tokens: false — не тянуть контекст (меньше зацикливаний).
+      // Опции против галлюцинаций Whisper на тишине/шуме (актуально для tiny/base):
+      //  - return_timestamps: true — без них tiny зацикливается на паузах;
+      //  - no_speech_threshold — на тишине возвращает пустоту;
+      //  - compression_ratio_threshold — отсекает повторы;
+      //  - condition_on_prev_tokens: false — меньше зацикливаний.
+      const lang = String(msg.language || 'ru')
       const opts: Record<string, unknown> = {
         sampling_rate: 16000,
-        language: 'russian',
         return_timestamps: true,
         chunk_length_s: 30,
         compression_ratio_threshold: 2.4,
         no_speech_threshold: 0.6,
         condition_on_prev_tokens: false,
       }
+      if (lang !== 'auto') opts.language = LANG_MAP[lang] || 'russian'
       const output = await _pipeline(audio, opts)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const rawText: string = (output as any)?.text ?? ''
-      let text: string = (rawText || '')
-        .replace(/<\|[^|]*\|>/g, ' ')
-        .replace(/\[[^\]]*\]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-      // Защита от зацикливаний ("Хмммм..." / повторы слова >8 раз).
-      text = text.replace(/(\b\S{2,}\b)(?:\s?\1){8,}/gi, '$1')
-      // Если текст > 50 символов/сек аудио — подозрение на галлюцинацию, обрезаем.
-      const maxChars = Math.max(20, Math.ceil(durSec * 50))
-      if (text.length > maxChars) {
-        console.warn('[whisper-worker] SUSPECT hallucination: %d chars for %.1fs audio, truncating', text.length, durSec)
-        text = text.slice(0, maxChars).trim()
-      }
-      console.log('[whisper-worker] transcribe done: %j (%d chars)', text, text.length)
-      postMessage({ type: 'progress', stage: 'done', progress: 100, message: '' })
-      postMessage({ type: 'result', reqId, text })
+      const raw: string = ((output as { text?: string } | undefined)?.text ?? '') as string
+      post({ type: 'result', reqId, text: raw, durationSec: durSec })
     } catch (e) {
-      postMessage({ type: 'error', reqId, message: `Ошибка распознавания: ${e instanceof Error ? e.message : String(e)}` })
+      post({ type: 'error', reqId, message: `Ошибка распознавания Whisper: ${e instanceof Error ? e.message : String(e)}` })
     }
     return
   }
-})
 
-function postMessage(msg: Record<string, unknown>): void {
-  parentPort?.postMessage(msg)
-}
+  if (type === 'dispose') {
+    await releasePipeline()
+    _modelStatus = 'idle'
+    post({ type: 'disposed' })
+  }
+})

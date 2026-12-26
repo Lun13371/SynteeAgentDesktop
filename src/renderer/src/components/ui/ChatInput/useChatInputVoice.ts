@@ -1,6 +1,21 @@
-import { useState, useRef, useEffect, useCallback } from 'react'
-import { useSettingsStore } from '../../../store/settings.store'
+/**
+ * Голосовой ввод в инпут-баре чата: связка единого хука (useVoiceInput) с
+ * полем ввода.
+ *
+ * Что изменилось относительно первой версии:
+ *  - нет анимации «печати по 55 мс на слово» — распознанный текст появляется
+ *    сразу (анимация добавляла до нескольких секунд задержки и мешала
+ *    править текст);
+ *  - черновик фиксируется на момент старта записи и восстанавливается при
+ *    ошибке/отмене — раньше текст, набранный во время распознавания, терялся;
+ *  - живой режим: пока идёт речь, в поле показывается черновик + предпросмотр
+ *    (серым он не станет — просто текст), итог заменяет предпросмотр целиком;
+ *  - итог вставляется ровно один раз (через onComplete), без склейки в двух
+ *    местах.
+ */
+import { useEffect, useRef, useCallback } from 'react'
 import { useVoiceInput } from '../../../hooks/useVoiceInput'
+import { insertIntoDraft } from '@shared/voiceText'
 
 interface UseChatInputVoiceOptions {
   value: string
@@ -8,116 +23,54 @@ interface UseChatInputVoiceOptions {
   textareaRef: React.RefObject<HTMLDivElement>
 }
 
-/**
- * Голосовой ввод (STT) в инпут-баре + анимированная «печать» распознанного
- * текста по словам. Вынесено из ChatInput.tsx, чтобы не раздувать god-компонент.
- *
- * Провайдер и размер модели читаются из персистентных настроек (electron-store).
- * 'local' — локальный Whisper (оффлайн), 'groq' — Groq API fallback.
- * 'webspeech' обрабатывается отдельно (live, прямо в textarea) — пока не MVP.
- */
 export function useChatInputVoice({ value, onChangeValue, textareaRef }: UseChatInputVoiceOptions) {
-  const sttProvider = useSettingsStore(s => (s.settings['sttProvider'] as 'local' | 'groq') ?? 'local')
-  const sttModelSize = useSettingsStore(s => (s.settings['sttModelSize'] as 'tiny' | 'base') ?? 'tiny')
+  const valueRef = useRef(value)
 
-  // Value до начала записи — для восстановления при cancel/error.
-  const preVoiceValueRef = useRef('')
+  useEffect(() => { valueRef.current = value }, [value])
+  /** Черновик на момент старта записи. */
+  const baseRef = useRef('')
+
+  const scrollToEnd = useCallback(() => {
+    requestAnimationFrame(() => {
+      const el = textareaRef.current
+      if (el) el.scrollTop = el.scrollHeight
+    })
+  }, [textareaRef])
 
   const voice = useVoiceInput({
-    provider: sttProvider,
-    modelSize: sttModelSize,
+    onComplete: (text) => {
+      onChangeValue(insertIntoDraft(baseRef.current, text))
+      scrollToEnd()
+    },
   })
 
-  // При начале записи — сохраняем текущий value как базу.
+  // Живой предпросмотр: черновик + текущая распознаваемая фраза.
   useEffect(() => {
-    if (voice.state === 'requesting') {
-      preVoiceValueRef.current = value
+    if (voice.state !== 'recording') return
+    if (!voice.live) return
+    if (!voice.partialText) return
+    const preview = insertIntoDraft(baseRef.current, voice.partialText)
+    if (preview !== valueRef.current) {
+      onChangeValue(preview)
+      scrollToEnd()
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [voice.state])
+  }, [voice.partialText, voice.state, voice.live, onChangeValue, scrollToEnd])
 
-  // При cancel/error — восстанавливаем исходный value.
+  // Ошибка — возвращаем исходный черновик (предпросмотр мог его перезаписать).
   useEffect(() => {
-    if (voice.state === 'error') {
-      onChangeValue(preVoiceValueRef.current)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [voice.state])
+    if (voice.state === 'error') onChangeValue(baseRef.current)
+  }, [voice.state, onChangeValue])
 
-  // Анимированная «печать» распознанного текста по словам. Таймер хранится в
-  // ref чтобы survive re-render'ы; ref на callback для доступа к свежему value.
-  const voiceTypingRef = useRef<ReturnType<typeof setInterval> | null>(null)
-  const voiceWordsQueueRef = useRef<string[]>([])
-  const valueRef = useRef(value)
-  valueRef.current = value
-  const [isVoiceTyping, setIsVoiceTyping] = useState(false)
-
-  // Стоп анимации печати (и финальный flush текста).
-  const stopVoiceTyping = useCallback(() => {
-    if (voiceTypingRef.current) {
-      clearInterval(voiceTypingRef.current)
-      voiceTypingRef.current = null
-    }
-    voiceWordsQueueRef.current = []
-    setIsVoiceTyping(false)
-  }, [])
-
-  // Запуск анимированной печати: дробим text на слова, печатаем по ~55ms/слово.
-  const startVoiceTyping = useCallback((text: string) => {
-    stopVoiceTyping()
-    const words = text.split(/\s+/).filter(Boolean)
-    if (words.length === 0) return
-    voiceWordsQueueRef.current = words
-    setIsVoiceTyping(true)
-    // Если в поле уже есть текст — добавляем пробел перед голосовым фрагментом.
-    const sep = valueRef.current && !valueRef.current.endsWith(' ') && !valueRef.current.endsWith('\n') ? ' ' : ''
-    let acc = valueRef.current + sep
-    voiceTypingRef.current = setInterval(() => {
-      const w = voiceWordsQueueRef.current.shift()
-      if (!w) { stopVoiceTyping(); return }
-      acc = (acc && !acc.endsWith(' ') ? acc + ' ' : acc) + w
-      onChangeValue(acc)
-      // Прокрутка в конец после каждого слова.
-      requestAnimationFrame(() => {
-        const el = textareaRef.current
-        if (el) { el.scrollTop = el.scrollHeight }
-      })
-    }, 55)
-  }, [stopVoiceTyping, onChangeValue, textareaRef])
-
-  // При ошибке/прерывании — останавливаем анимацию.
-  useEffect(() => {
-    if (voice.state === 'error' || voice.state === 'idle') {
-      // если таймер ещё активен и очередь не пуста — продолжаем печатать (idle
-      // после успешного stop() — анимация должна докрутиться). Прерываем только
-      // при явной ошибке.
-      if (voice.state === 'error') stopVoiceTyping()
-    }
-  }, [voice.state, stopVoiceTyping])
-
-  // Cleanup при unmount.
-  useEffect(() => {
-    return () => stopVoiceTyping()
-  }, [stopVoiceTyping])
-
-  // ── Клик по кнопке mic: toggle запись ──
-  // idle/error → start(); recording → stop() → восстановить базу + анимация
-  //   печати финального текста по словам.
+  /** Клик по микрофону: старт записи / стоп с вставкой текста. */
   const handleMicClick = useCallback(() => {
     if (voice.state === 'idle' || voice.state === 'error') {
+      baseRef.current = valueRef.current
       void voice.start()
     } else if (voice.state === 'recording') {
-      void voice.stop().then(text => {
-        if (!text) return
-        // Восстанавливаем базу (pre-voice value) и анимированно печатаем финал.
-        const base = preVoiceValueRef.current
-        onChangeValue(base)
-        valueRef.current = base
-        startVoiceTyping(text)
-      })
+      void voice.stop()
     }
-    // transcribing — игнорируем (идёт распознавание, дождитесь)
-  }, [voice, startVoiceTyping, onChangeValue])
+    // requesting/transcribing — ждём, повторный клик игнорируем.
+  }, [voice])
 
-  return { voice, isVoiceTyping, handleMicClick }
+  return { voice, handleMicClick }
 }

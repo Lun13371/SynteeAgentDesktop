@@ -1632,6 +1632,17 @@
   box-shadow: 0 2px 8px rgba(239, 68, 68, 0.35) !important;
   max-width: 320px;
 }
+/* Превью распознаваемой фразы в бейдже записи (живой режим): одна строка
+   с многоточием, чтобы бейдж не разъезжался на длинной диктовке. */
+.chat-input-voice-badge-preview {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.85;
+  font-weight: 400;
+}
+
 /* Пульсирующая красная точка для индикации активной записи. */
 .chat-input-voice-badge-dot {
   display: inline-block;

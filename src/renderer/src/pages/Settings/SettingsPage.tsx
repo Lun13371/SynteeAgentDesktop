@@ -28,6 +28,8 @@ import Select from '../../components/ui/Select/Select'
 import SegmentedControl from '../../components/ui/SegmentedControl/SegmentedControl'
 import Stepper from '../../components/ui/Stepper/Stepper'
 import { SectionTitle, Field, Group, ConfirmButton, GROUP_TOGGLE_EVENT } from '../../components/settings/SettingsPrimitives'
+import VoiceInputButton from '../../components/ui/VoiceInputButton/VoiceInputButton'
+import type { SttProviderId, VoiceLanguage, VoiceModelId, VoiceModelInfo } from '../../../../shared/voice'
 import { MSG_ANIM_VARIANTS } from '../../components/ui/MessageBubble/MessageBubble'
 import { playNavigateSound, setSoundVolume as setSoundVolumeModule, setSoundAssignmentsFlag } from '../../utils/sounds'
 import { applyFontToDOM, applyMonoToDOM, injectCustomFonts, applyAccentToDOM, applyGlassToDOM, applyDensityToDOM, applyGradientAccentToDOM, applyCustomThemeToDOM, applyBgImageToDOM, applyRainbowAccentToDOM, applyFontSizeToDOM } from '../../App'
@@ -154,9 +156,18 @@ const FIELD_INDEX: { section: Section; id: string; label: string; keywords?: str
   // Голос
   { section: 'voice', id: 'wakeWord', label: 'Wake word', keywords: ['вейк', 'слово', 'активация'] },
   { section: 'voice', id: 'voiceId', label: 'Голос ассистента', keywords: ['голос', 'tts', 'озвучка'] },
-  { section: 'voice', id: 'sttProvider', label: 'Распознавание речи', keywords: ['stt', 'whisper', 'распознавание', 'микрофон'] },
-  { section: 'voice', id: 'sttModelSize', label: 'Размер модели Whisper', keywords: ['whisper', 'модель', 'tiny', 'base'] },
+  { section: 'voice', id: 'sttProvider', label: 'Движок распознавания речи', keywords: ['stt', 'распознавание', 'микрофон', 'gigaam', 'whisper', 'groq'] },
+  { section: 'voice', id: 'sttLocalModel', label: 'Локальная модель распознавания', keywords: ['модель', 'gigaam', 'whisper', 'vad'] },
+  { section: 'voice', id: 'sttLanguage', label: 'Язык распознавания', keywords: ['язык', 'ru', 'en'] },
+  { section: 'voice', id: 'sttLive', label: 'Живое распознавание', keywords: ['живое', 'поток', 'partial'] },
+  { section: 'voice', id: 'sttVad', label: 'Определение речи (VAD)', keywords: ['vad', 'тишина', 'пауза'] },
+  { section: 'voice', id: 'sttAutoStopMs', label: 'Авто-стоп по паузе', keywords: ['автостоп', 'пауза'] },
+  { section: 'voice', id: 'sttTextMode', label: 'Обработка текста', keywords: ['текст', 'пунктуация'] },
   { section: 'voice', id: 'groqApiKey', label: 'Groq API key', keywords: ['groq', 'ключ'] },
+  { section: 'voice', id: 'sttApiBaseUrl', label: 'Адрес STT-сервера', keywords: ['api', 'сервер', 'url', 'openai'] },
+  { section: 'voice', id: 'sttApiKey', label: 'STT API key', keywords: ['ключ', 'api'] },
+  { section: 'voice', id: 'sttApiModel', label: 'Модель STT API', keywords: ['модель', 'api'] },
+  { section: 'voice', id: 'voice-test', label: 'Проверить распознавание', keywords: ['тест', 'проверка', 'голос'] },
   // Агент
   { section: 'agent', id: 'enableThinking', label: 'Режим размышлений', keywords: ['мышление', 'thinking', 'мысли'] },
   { section: 'agent', id: 'toolOutputMode', label: 'Вывод инструментов', keywords: ['инструменты', 'тул', 'вывод'] },
@@ -2050,110 +2061,135 @@ const AppearanceSection = memo(function AppearanceSection({ settings, onSet }: {
   )
 })
 
+/** Выбранная локальная модель — с миграцией легаси-ключа sttModelSize. */
+function resolveSelectedModelId(settings: Record<string, unknown>): VoiceModelId {
+  const v = settings['sttLocalModel']
+  if (v === 'gigaam-v4-ctc-int8' || v === 'whisper-tiny' || v === 'whisper-base') return v
+  if (settings['sttModelSize'] === 'base') return 'whisper-base'
+  return 'gigaam-v4-ctc-int8'
+}
+
 const VoiceSection = memo(function VoiceSection({ settings, onSet }: { settings: Record<string, unknown>; onSet: (k: string, v: unknown) => void }) {
-  const sttProvider = (settings['sttProvider'] as 'local' | 'groq') || 'local'
-  const sttModelSize = (settings['sttModelSize'] as 'tiny' | 'base') || 'tiny'
+  const provider = ((settings['sttProvider'] as SttProviderId) ?? 'local')
+  const selectedModel = resolveSelectedModelId(settings)
+  const language = ((settings['sttLanguage'] as VoiceLanguage) ?? 'ru')
+  const live = settings['sttLive'] !== false
+  const vad = settings['sttVad'] !== false
+  const autoStopMs = Number(settings['sttAutoStopMs']) || 0
+  const textMode = settings['sttTextMode'] === 'verbatim' ? 'verbatim' : 'clean'
 
-  // ── Статус модели Whisper (скачана/скачивается/не скачана) ──
-  const [modelStatus, setModelStatus] = useState<{ status: string; cached: boolean; displaySize: string } | null>(null)
-  const [downloading, setDownloading] = useState(false)
-  const [downloadProgress, setDownloadProgress] = useState(0)
-  const [downloadError, setDownloadError] = useState<string | null>(null)
+  // ── Менеджер моделей: список, прогресс, установка/удаление ──
+  const [models, setModels] = useState<VoiceModelInfo[]>([])
+  const [downloading, setDownloading] = useState<{ id: VoiceModelId; percent: number; message: string } | null>(null)
+  const [modelError, setModelError] = useState<string | null>(null)
+  const [testText, setTestText] = useState('')
+  const [testPartial, setTestPartial] = useState('')
 
-  // Запрос статуса при монтировании / смене размера модели.
-  const refreshStatus = useCallback(() => {
-    if (sttProvider !== 'local') return
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const api = (window as any).syntee
-    api?.voice?.status?.(sttModelSize).then((s: { status: string; cached: boolean; displaySize: string }) => {
-      setModelStatus(s)
-    }).catch(() => {})
-  }, [sttProvider, sttModelSize])
-
-  useEffect(() => { refreshStatus() }, [refreshStatus])
-
-  // Подписка на live-обновления статуса (при фоновом скачивании/преварме).
-  useEffect(() => {
-    if (sttProvider !== 'local') return
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const api = (window as any).syntee
-    if (!api?.voice) return
-    const unsubProgress = api.voice.onProgress?.((info: { stage: string; progress?: number; message?: string }) => {
-      if (info.stage === 'loading-model') {
-        setDownloading(true)
-        setDownloadError(null)
-        if (typeof info.progress === 'number') setDownloadProgress(info.progress)
-        if (info.progress === 100) setDownloading(false)
-      }
-      // Сообщения об ошибках приходят без stage (type:'error' в voice.ipc.ts
-      // пересылает { stage: undefined, message: "..." }). Раньше они
-      // игнорировались — юзер видел «Ошибка загрузки» без деталей.
-      if (info.message && !info.stage) {
-        setDownloadError(info.message)
-        setDownloading(false)
-      }
-    })
-    const unsubStatus = api.voice.onStatus?.((info: { status: string; cached: boolean; displaySize: string }) => {
-      setModelStatus(info)
-      if (info.status === 'ready' || info.status === 'idle') {
-        setDownloading(false)
-        setDownloadError(null)
-      }
-    })
-    return () => { unsubProgress?.(); unsubStatus?.() }
-  }, [sttProvider])
-
-  const handleDownload = useCallback(async () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const api = (window as any).syntee
-    if (!api?.voice?.download) return
-    setDownloading(true)
-    setDownloadProgress(0)
-    setDownloadError(null)
+  const refresh = useCallback(async () => {
     try {
-      const res = await api.voice.download(sttModelSize)
-      if (res?.ok) {
-        setDownloadProgress(100)
-        refreshStatus()
-      }
-    } catch { /* ошибка пришла через progress */ }
-    finally { setDownloading(false) }
-  }, [sttModelSize, refreshStatus])
+      setModels(await window.syntee.voice.models.list())
+    } catch { /* движок недоступен (например, окно без preload) */ }
+  }, [])
 
-  const statusBadge = (() => {
-    if (!modelStatus) return null
-    const isReady = modelStatus.cached || modelStatus.status === 'ready'
-    if (downloading) {
-      return (
-        <div className="voice-model-status voice-model-status--downloading">
-          <span className="voice-model-spinner" />
-          <span>Скачивание... {downloadProgress > 0 ? `${downloadProgress}%` : ''}</span>
-        </div>
-      )
+  useEffect(() => { void refresh() }, [refresh])
+
+  useEffect(() => {
+    const unsub = window.syntee.voice.onProgress(p => {
+      if (p.stage === 'download' || p.stage === 'verify' || p.stage === 'load') {
+        if (p.modelId) {
+          setDownloading({ id: p.modelId, percent: p.progress ?? 0, message: p.message || 'Загрузка…' })
+        }
+        return
+      }
+      if (p.stage === 'done') {
+        setDownloading(null)
+        setModelError(null)
+        void refresh()
+      } else if (p.stage === 'error') {
+        setDownloading(null)
+        setModelError(p.message || 'Не удалось загрузить модель')
+        void refresh()
+      } else if (p.stage === 'remove') {
+        void refresh()
+      }
+    })
+    return unsub
+  }, [refresh])
+
+  const handleDownload = useCallback(async (id: VoiceModelId) => {
+    setModelError(null)
+    setDownloading({ id, percent: 0, message: 'Подготовка…' })
+    try {
+      const res = await window.syntee.voice.models.download(id)
+      if (!res.ok) setModelError(res.error || 'Не удалось скачать модель')
+    } catch (e) {
+      setModelError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setDownloading(null)
+      void refresh()
     }
-    if (isReady) {
-      return (
-        <div className="voice-model-status voice-model-status--ready">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
-          <span>Скачана ({modelStatus.displaySize})</span>
-        </div>
-      )
+  }, [refresh])
+
+  const handleRemove = useCallback(async (id: VoiceModelId) => {
+    setModelError(null)
+    try {
+      const res = await window.syntee.voice.models.remove(id)
+      if (!res.ok) setModelError(res.error || 'Не удалось удалить модель')
+    } catch (e) {
+      setModelError(e instanceof Error ? e.message : String(e))
+    } finally {
+      void refresh()
     }
-    if (modelStatus.status === 'error' || downloadError) {
-      return (
-        <div className="voice-model-status voice-model-status--error">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-          <span>Ошибка загрузки</span>
-        </div>
-      )
-    }
+  }, [refresh])
+
+  const localModels = models.filter(m => m.kind !== 'vad')
+  const vadModel = models.find(m => m.kind === 'vad')
+  const modelOptions = localModels.length > 0
+    ? localModels.map(m => ({
+        value: m.id,
+        label: `${m.label}${m.installed ? ' · установлена' : ''}`,
+        hint: `${m.sizeLabel}${m.description ? ` · ${m.description}` : ''}`,
+      }))
+    : [
+        { value: 'gigaam-v4-ctc-int8', label: 'GigaAM v4 CTC E2E (INT8)', hint: '~242 МБ · русский и английский' },
+        { value: 'whisper-tiny', label: 'Whisper Tiny', hint: '~150 МБ · мультиязычный' },
+        { value: 'whisper-base', label: 'Whisper Base', hint: '~290 МБ · мультиязычный' },
+      ]
+
+  const renderModelRow = (m: VoiceModelInfo) => {
+    const dl = downloading && downloading.id === m.id ? downloading : null
     return (
-      <div className="voice-model-status voice-model-status--idle">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-        <span>Не скачана{modelStatus.displaySize ? ` (${modelStatus.displaySize})` : ''}</span>
+      <div className="voice-model-row" key={m.id}>
+        <div className="voice-model-row-info">
+          <div className="voice-model-row-title">
+            {m.label}
+            <span className="voice-model-row-size">{m.sizeLabel}</span>
+          </div>
+          <div className="voice-model-row-desc">{m.description}</div>
+        </div>
+        <div className="voice-model-row-actions">
+          {dl ? (
+            <div className="voice-model-progress" title={`${dl.percent}%`}>
+              <div className="voice-model-progress-bar" style={{ width: `${Math.max(2, dl.percent)}%` }} />
+            </div>
+          ) : m.installed ? (
+            <>
+              <div className="voice-model-status voice-model-status--ready">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                <span>Установлена</span>
+              </div>
+              <button className="voice-model-remove-btn" onClick={() => void handleRemove(m.id)}>Удалить</button>
+            </>
+          ) : (
+            <button className="voice-model-download-btn" onClick={() => void handleDownload(m.id)}>
+              <AppIcon name="download" size="xs" />
+              Скачать
+            </button>
+          )}
+        </div>
       </div>
     )
-  })()
+  }
 
   return (
     <>
@@ -2172,63 +2208,128 @@ const VoiceSection = memo(function VoiceSection({ settings, onSet }: { settings:
         </Field>
       </Group>
 
-      <SectionTitle description="Движок для кнопки микрофона в строке ввода">Голосовой ввод в чате</SectionTitle>
+      <SectionTitle description="Единый движок: локальные модели, Groq или свой STT-сервер">Распознавание речи</SectionTitle>
 
-      <Group id="voice-stt" icon="mic" title="Распознавание речи">
-        <Field id="sttProvider" label="Провайдер STT">
+      <Group id="voice-stt" icon="mic" title="Движок и язык">
+        <Field id="sttProvider" label="Где распознавать" description="Локально — приватно и без интернета. API — быстрее на слабом ПК, но аудио уходит на сервер.">
           <Select
-            value={sttProvider}
+            value={provider}
             onChange={v => onSet('sttProvider', v)}
             options={[
-              { value: 'local', label: 'Локальный Whisper', hint: 'оффлайн, без лимитов' },
-              { value: 'groq', label: 'Groq Whisper API', hint: 'нужен ключ' },
+              { value: 'local', label: 'Локально (на устройстве)', hint: 'GigaAM v4 / Whisper, офлайн' },
+              { value: 'groq', label: 'Groq Whisper API', hint: 'free-лимит, нужен ключ' },
+              { value: 'api', label: 'Свой STT-сервер (OpenAI API)', hint: 'baseUrl + ключ + модель' },
             ]}
           />
         </Field>
-        {sttProvider === 'local' && (
-          <>
-            <Field id="sttModelSize" label="Размер модели Whisper" description="Меньше — быстрее и экономнее. tiny по умолчанию, base точнее на русском.">
-              <Select
-                value={sttModelSize}
-                onChange={v => onSet('sttModelSize', v)}
-                options={[
-                  { value: 'tiny', label: 'tiny', hint: '~40MB, быстро — рекомендуется' },
-                  { value: 'base', label: 'base', hint: '~140MB, точнее на русском' },
-                ]}
-              />
-            </Field>
-            {/* Блок статуса модели + кнопка скачать */}
-            <div className="voice-model-block">
-              {statusBadge}
-              {!downloading && !(modelStatus?.cached || modelStatus?.status === 'ready') && (
-                <motion.button className="voice-model-download-btn" onClick={handleDownload} whileHover={whileHoverWide} whileTap={whileTapWide} transition={springHover}>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                  Скачать модель
-                </motion.button>
-              )}
-              {downloading && (
-                <div className="voice-model-progress">
-                  <div className="voice-model-progress-bar" style={{ width: `${downloadProgress}%` }} />
-                </div>
-              )}
-              {downloadError && (
-                <div className="voice-model-error-text" title={downloadError}>
-                  {downloadError}
-                </div>
-              )}
-            </div>
-            <div className="settings-info-note">
-              Модель кэшируется локально и скачивается один раз. После этого распознавание
-              работает полностью оффлайн. Фоновая загрузка начинается автоматически при старте
-              приложения — здесь можно скачать вручную или проверить статус.
-            </div>
-          </>
-        )}
-        {sttProvider === 'groq' && (
+        <Field id="sttLanguage" label="Язык" description="Фиксированный язык точнее; «авто» поддерживают Whisper и большинство API.">
+          <Select
+            value={language}
+            onChange={v => onSet('sttLanguage', v)}
+            options={[
+              { value: 'ru', label: 'Русский' },
+              { value: 'en', label: 'English' },
+              { value: 'auto', label: 'Определять автоматически', hint: 'только Whisper / API' },
+            ]}
+          />
+        </Field>
+        <Field id="sttTextMode" label="Обработка текста" description="«Чистый» убирает артефакты движка и лишние повторы, но не меняет смысл.">
+          <Select
+            value={textMode}
+            onChange={v => onSet('sttTextMode', v)}
+            options={[
+              { value: 'clean', label: 'Чистый', hint: 'пунктуация, пробелы, анти-повторы' },
+              { value: 'verbatim', label: 'Дословный', hint: 'как распознано' },
+            ]}
+          />
+        </Field>
+      </Group>
+
+      {provider === 'local' && (
+        <Group id="voice-models" icon="cpu" title="Локальные модели">
+          <Field id="sttLocalModel" label="Модель распознавания" description="GigaAM v4 — точнее на русском и с пунктуацией. Whisper — если GigaAM не подходит по скорости.">
+            <Select value={selectedModel} onChange={v => onSet('sttLocalModel', v)} options={modelOptions} />
+          </Field>
+          <div className="voice-model-block voice-model-block--list">
+            {models.length === 0 ? (
+              <div className="voice-model-status voice-model-status--idle"><span>Проверяю модели…</span></div>
+            ) : (
+              localModels.map(renderModelRow)
+            )}
+            {vadModel && renderModelRow(vadModel)}
+            {modelError && <div className="voice-model-error-text">{modelError}</div>}
+          </div>
+          <div className="settings-info-note">
+            Модели скачиваются один раз и проверяются по sha256. Распознавание идёт на CPU
+            (GigaAM v4: ~0.25 с на 10 с речи) и выгружается из памяти после 10 минут простоя.
+            Модель определяется автоматически при первом нажатии микрофона, если ещё не установлена.
+          </div>
+        </Group>
+      )}
+
+      <Group id="voice-live" icon="activity" title="Живая диктовка">
+        <Field id="sttLive" label="Живое распознавание" description="Показывать предварительный текст, пока вы говорите, и вставлять его по паузам.">
+          <Toggle value={live} onChange={v => onSet('sttLive', v)} />
+        </Field>
+        <Field id="sttVad" label="Определение речи (VAD)" description="Silero VAD отделяет голос от тишины и шума и режет длинную диктовку по паузам — так модель не «галлюцинирует» на паузах.">
+          <Toggle value={vad} onChange={v => onSet('sttVad', v)} />
+        </Field>
+        <Field id="sttAutoStopMs" label="Авто-стоп по паузе" description="Останавливать запись самой после паузы (секунды). 0 — только вручную. Работает при включённом VAD.">
+          <input
+            className="settings-input"
+            style={{ width: 90 }}
+            type="number"
+            min={0}
+            step={0.5}
+            value={autoStopMs ? autoStopMs / 1000 : 0}
+            onChange={e => onSet('sttAutoStopMs', Math.max(0, Number(e.target.value) || 0) * 1000)}
+          />
+        </Field>
+      </Group>
+
+      {provider === 'groq' && (
+        <Group id="voice-groq" icon="downloadCloud" title="Groq Whisper API">
           <Field id="groqApiKey" label="Groq API key" description="Ключ с console.groq.com/keys. Хранится локально, отправляется только на api.groq.com.">
             <input className="settings-input" type="password" value={(settings['groqApiKey'] as string) || ''} onChange={e => onSet('groqApiKey', e.target.value)} placeholder="gsk_..." />
           </Field>
-        )}
+          <Field id="sttApiModel" label="Модель" description="whisper-large-v3 — точнее, whisper-large-v3-turbo — дешевле и быстрее.">
+            <input className="settings-input" value={(settings['sttApiModel'] as string) || ''} onChange={e => onSet('sttApiModel', e.target.value)} placeholder="whisper-large-v3" />
+          </Field>
+        </Group>
+      )}
+
+      {provider === 'api' && (
+        <Group id="voice-api" icon="downloadCloud" title="Свой STT-сервер">
+          <Field id="sttApiBaseUrl" label="Адрес сервера" description="Например https://host/v1 или полный .../audio/transcriptions. Подойдёт любой OpenAI-совместимый сервер.">
+            <input className="settings-input" value={(settings['sttApiBaseUrl'] as string) || ''} onChange={e => onSet('sttApiBaseUrl', e.target.value)} placeholder="https://example.com/v1" />
+          </Field>
+          <Field id="sttApiKey" label="API key" description="Отправляется только на указанный сервер.">
+            <input className="settings-input" type="password" value={(settings['sttApiKey'] as string) || ''} onChange={e => onSet('sttApiKey', e.target.value)} placeholder="sk-..." />
+          </Field>
+          <Field id="sttApiModel" label="Модель" description="Имя модели на сервере, например whisper-1 или gigaam-v3.">
+            <input className="settings-input" value={(settings['sttApiModel'] as string) || ''} onChange={e => onSet('sttApiModel', e.target.value)} placeholder="whisper-1" />
+          </Field>
+        </Group>
+      )}
+
+      <Group id="voice-test" icon="flaskConical" title="Проверка">
+        <div className="voice-test-row" data-field-id="voice-test">
+          <VoiceInputButton
+            variant="wide"
+            label="Проверить распознавание"
+            onPartial={t => { setTestPartial(t); if (t) setTestText('') }}
+            onComplete={t => { setTestPartial(''); setTestText(t) }}
+          />
+          <div className="voice-test-result">
+            {testPartial ? (
+              <span className="voice-test-result--partial">{testPartial}</span>
+            ) : testText ? (
+              <span>{testText}</span>
+            ) : (
+              <span className="voice-test-result--hint">Нажмите и продиктуйте фразу — результат появится здесь.</span>
+            )}
+          </div>
+        </div>
       </Group>
 
       <div className="settings-info-note">
@@ -3049,5 +3150,6 @@ const NotificationsSection = memo(function NotificationsSection({ settings, onSe
     </>
   )
 })
+
 
 

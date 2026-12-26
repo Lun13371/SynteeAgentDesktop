@@ -16,7 +16,6 @@ interface ChatInputStatusRowProps {
   workdir?: string
   workdirBreadcrumb: string
   voice: UseVoiceInputResult
-  isVoiceTyping: boolean
   micBusy: boolean
   chatId?: string
   isIncognito?: boolean
@@ -60,7 +59,6 @@ export function ChatInputStatusRow({
   workdir,
   workdirBreadcrumb,
   voice,
-  isVoiceTyping,
   micBusy,
   chatId,
   isIncognito,
@@ -262,7 +260,7 @@ export function ChatInputStatusRow({
           и во время анимированной печати распознанного текста. Пульсирует.
           Также показывается при фоновой загрузке модели (micBusy). */}
       <AnimatePresence>
-        {(voice.state === 'recording' || voice.state === 'transcribing' || voice.state === 'requesting' || voice.state === 'error' || isVoiceTyping || micBusy) && (
+        {(voice.state === 'recording' || voice.state === 'transcribing' || voice.state === 'requesting' || voice.state === 'error' || micBusy) && (
           <motion.div
             className={`chat-input-voice-badge${voice.state === 'error' ? ' chat-input-voice-badge--error' : ''}`}
             initial={{ opacity: 0, y: 6, scale: 0.9 }}
@@ -280,11 +278,11 @@ export function ChatInputStatusRow({
               <>
                 <span className="chat-input-voice-badge-dot" />
                 <span>Запись {voice.recordingSec}с</span>
-              </>
-            ) : isVoiceTyping ? (
-              <>
-                <AppIcon name="mic" size="xs" />
-                <span>Голосовой ввод...</span>
+                {voice.partialText && (
+                  <span className="chat-input-voice-badge-preview" title={voice.partialText}>
+                    {voice.partialText}
+                  </span>
+                )}
               </>
             ) : micBusy ? (
               <>

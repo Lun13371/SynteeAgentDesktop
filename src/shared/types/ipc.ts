@@ -66,12 +66,19 @@ export interface IPCChannels {
   'voice:toggle': () => void
   'voice:start': () => void
   'voice:stop': () => void
-  // Голосовой ввод в инпут-баре: локальный Whisper в worker_thread.
-  // Принимает 16kHz mono Float32Array PCM, возвращает распознанный текст.
-  // Также поддерживается Groq (через voice:transcribeGroq — webm ArrayBuffer).
-  'voice:transcribe': (audio: Float32Array, opts?: { modelSize?: 'tiny' | 'base' }) => string
-  // Прогресс загрузки/инференса модели (main → renderer event).
-  'voice:progress': (info: { stage: 'loading-model' | 'transcribing' | 'done' | 'error'; progress?: number; message?: string }) => void
+  // Голосовой ввод (STT): единый движок в main (src/core/voice).
+  // Всё аудио — PCM 16 кГц mono Float32Array; провайдер и модель выбирает движок.
+  'voice:transcribe': (audio: Float32Array, opts?: { silent?: boolean }) => void
+  'voice:models:list': () => void
+  'voice:models:download': (modelId: string) => void
+  'voice:models:remove': (modelId: string) => void
+  'voice:stream:start': () => void
+  'voice:stream:chunk': (sessionId: string, pcm: Float32Array) => void
+  'voice:stream:stop': (sessionId: string) => void
+  'voice:stream:cancel': (sessionId: string) => void
+  // Прогресс скачивания/загрузки моделей и живая сессия (main → renderer events).
+  'voice:progress': (info: { stage: string; modelId?: string; progress?: number; message?: string }) => void
+  'voice:stream:event': (event: { sessionId: string; type: string; [key: string]: unknown }) => void
   // Spotlight
   'spotlight:show': () => void
   'spotlight:hide': () => void

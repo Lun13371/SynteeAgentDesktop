@@ -355,10 +355,10 @@ function ChatInput({
     if (textareaRef.current) textareaRef.current.style.height = 'auto'
   }, [clearDraftToken, applyLive])
 
-  // ── Голосовой ввод (STT) в инпут-баре — вынесен в хук useChatInputVoice ──
-  // Провайдер и размер модели читаются из персистентных настроек (electron-store).
-  // 'local' — локальный Whisper (оффлайн), 'groq' — Groq API fallback.
-  const { voice, isVoiceTyping, handleMicClick } = useChatInputVoice({
+  // ── Голосовой ввод (STT) — вынесен в хук useChatInputVoice ──
+  // Хук работает с единым движком (src/core/voice): провайдер, модель и
+  // живой режим берутся из настроек «Голос → Голосовой ввод».
+  const { voice, handleMicClick } = useChatInputVoice({
     value: liveText,
     onChangeValue: applyLive,
     textareaRef,
@@ -1308,7 +1308,6 @@ function ChatInput({
         workdir={workdir}
         workdirBreadcrumb={workdirBreadcrumb}
         voice={voice}
-        isVoiceTyping={isVoiceTyping}
         micBusy={micBusy}
         chatId={chatId}
         isIncognito={isIncognito}

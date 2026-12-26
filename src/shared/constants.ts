@@ -140,15 +140,24 @@ export const DEFAULT_SETTINGS = {
   emotionModel: 'gpt-5-mini',
   voiceId: 'alloy',
   wakeWord: 'синти',
-  // ─── Голосовой ввод (STT) в инпут-баре ──
-  // sttProvider: 'local' — локальный Whisper через @huggingface/transformers
-  //   (оффлайн, без лимитов/ключей), 'groq' — Groq Whisper API (нужен groqApiKey).
-  sttProvider: 'local' as 'local' | 'groq',
-  // Размер модели локального Whisper: 'tiny' (~40MB, DEFAULT — быстро,
-  // экономно, достаточно для коротких запросов) или 'base' (~140MB, точнее
-  // на русском но тяжелее). small убрана — слишком тяжёлая для desktop.
-  sttModelSize: 'tiny' as 'tiny' | 'base',
-  // API key для Groq fallback (https://console.groq.com/keys).
+  // ─── Голосовой ввод (STT) ──
+  // Единый движок (src/core/voice). Провайдер: 'local' — ONNX-модели на
+  // устройстве (GigaAM v4 по умолчанию), 'groq' — Groq Whisper API,
+  // 'api' — любой OpenAI-совместимый сервер распознавания.
+  // Легаси-ключ sttModelSize больше не пишется, но читается при миграции.
+  // ⚠️ Значения продублированы здесь (а не импортом из shared/voice), чтобы
+  // этот модуль оставался без импортов: тесты транспилируют его отдельно.
+  // Держать в синхроне с VOICE_SETTINGS_DEFAULTS в shared/voice.ts.
+  sttProvider: 'local' as 'local' | 'groq' | 'api',
+  sttLocalModel: 'gigaam-v4-ctc-int8' as 'gigaam-v4-ctc-int8' | 'whisper-tiny' | 'whisper-base',
+  sttLanguage: 'ru' as 'ru' | 'en' | 'auto',
+  sttLive: true,
+  sttVad: true,
+  sttAutoStopMs: 0,
+  sttTextMode: 'clean' as 'verbatim' | 'clean',
+  sttApiBaseUrl: '',
+  sttApiKey: '',
+  sttApiModel: '',
   groqApiKey: '',
   themeSchedule: { enabled: false, lightFrom: '08:00', darkFrom: '20:00' },
   agentPermissions: {
