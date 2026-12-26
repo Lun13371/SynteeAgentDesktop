@@ -6,18 +6,23 @@ import {
 
 const answer = { id: 'm1', role: 'assistant', finishReason: 'done' }
 
-test('Волна: значения по умолчанию и восстановление повреждённых настроек', () => {
+test('Шейдер завершения: значения по умолчанию и восстановление повреждённых настроек', () => {
   assert.deepEqual(normalizeCompletionEffect(undefined), {
-    enabled: true, style: 'wave', direction: 'up', color: 'accent', intensity: 40, duration: 1400,
+    enabled: true, style: 'tide', direction: 'up', color: 'accent', intensity: 65, duration: 1800,
   })
   assert.deepEqual(normalizeCompletionEffect({
     enabled: 'false', color: 'invalid', style: 'invalid', duration: NaN, direction: null, intensity: Infinity,
   }), defaultCompletionEffect)
   const custom = { enabled: false, style: 'aurora', direction: 'down', color: '#41ffdb', duration: 50, intensity: 300 }
   assert.deepEqual(normalizeCompletionEffect(custom), { ...custom, duration: 600, intensity: 100 })
+  // Старые четыре стиля мигрируют в два шейдера.
+  assert.equal(normalizeCompletionEffect({ style: 'wave' }).style, 'tide')
+  assert.equal(normalizeCompletionEffect({ style: 'shimmer' }).style, 'tide')
+  assert.equal(normalizeCompletionEffect({ style: 'pulse' }).style, 'tide')
+  assert.equal(normalizeCompletionEffect({ style: 'aurora' }).style, 'aurora')
 })
 
-test('Волна: только один раз после успешного ответа, без повтора при перемонтировании', t => {
+test('Шейдер завершения: только один раз после успешного ответа, без повтора при перемонтировании', t => {
   const frames = new Set()
   const timers = []
   const played = []
@@ -48,7 +53,7 @@ test('Волна: только один раз после успешного о�
   flush()
   assert.equal(played.length, 0)
 
-  queueCompletionEffect(answer, { style: 'shimmer' })
+  queueCompletionEffect(answer, { style: 'aurora' })
   mount({ ...answer }) // история с тем же id
   const unmount = mount(answer)
   unmount() // StrictMode
@@ -59,7 +64,7 @@ test('Волна: только один раз после успешного о�
   flush()
   mount(answer)
   flush()
-  assert.deepEqual(played, [{ ...defaultCompletionEffect, style: 'shimmer' }])
+  assert.deepEqual(played, [{ ...defaultCompletionEffect, style: 'aurora' }])
 
   const offscreen = { ...answer, id: 'm2' }
   queueCompletionEffect(offscreen)

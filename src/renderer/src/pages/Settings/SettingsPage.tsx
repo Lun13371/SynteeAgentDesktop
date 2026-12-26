@@ -156,7 +156,7 @@ const FIELD_INDEX: { section: Section; id: string; label: string; keywords?: str
   { section: 'appearance', id: 'showTime', label: 'Время сообщений', keywords: ['время', 'таймстамп'] },
   { section: 'appearance', id: 'userMarkdown', label: 'Markdown в своих сообщениях', keywords: ['markdown', 'разметка'] },
   { section: 'appearance', id: 'sendEffect', label: 'Эффект отправки', keywords: ['эффект', 'ripple'] },
-  { section: 'appearance', id: 'completionEffect', label: 'Волна завершения ответа', keywords: ['волна', 'завершение', 'эффект', 'сияние', 'блик', 'пульс', 'анимация', 'ответ', 'completion', 'glow'] },
+  { section: 'appearance', id: 'completionEffect', label: 'Эффект завершения ответа', keywords: ['волна', 'завершение', 'эффект', 'шейдер', 'прилив', 'аврора', 'перелив', 'анимация', 'ответ', 'completion', 'glow'] },
   // Голос
   { section: 'voice', id: 'wakeWord', label: 'Wake word', keywords: ['вейк', 'слово', 'активация'] },
   { section: 'voice', id: 'voiceId', label: 'Голос ассистента', keywords: ['голос', 'tts', 'озвучка'] },
@@ -915,14 +915,12 @@ const AVATAR_STYLES: { id: string; label: string; icon: IconName | null }[] = [
   { id: 'none',   label: 'Нет',    icon: 'x' },
 ]
 
-// ── Эффект завершения ответа (волна/сияние/блик/пульс по сообщению) ──
+// ── Эффект завершения ответа: два WebGL-шейдера — «Прилив» и «Аврора» ──
 type CompletionStyle = CompletionEffect['style']
 
 const COMPLETION_STYLE_OPTIONS: { value: CompletionStyle; label: string }[] = [
-  { value: 'wave',    label: 'Волна' },
-  { value: 'aurora',  label: 'Сияние' },
-  { value: 'shimmer', label: 'Блик' },
-  { value: 'pulse',   label: 'Пульс' },
+  { value: 'tide',   label: 'Прилив' },
+  { value: 'aurora', label: 'Аврора' },
 ]
 const COMPLETION_DIRECTION_OPTIONS: { value: CompletionEffect['direction']; label: string }[] = [
   { value: 'up',   label: 'Снизу вверх' },
@@ -1037,7 +1035,7 @@ function CompletionEffectPanel({ effect, onChange }: {
     <div className="completion-effect">
       <div className="completion-effect__bar">
         <span className="completion-effect__bar-label">Показывать эффект после ответа ассистента</span>
-        <Toggle aria-label="Волна завершения ответа" value={effect.enabled} onChange={v => patch({ enabled: v })} />
+        <Toggle aria-label="Эффект завершения ответа" value={effect.enabled} onChange={v => patch({ enabled: v })} />
       </div>
 
       <div className="completion-effect__body">
@@ -1051,18 +1049,14 @@ function CompletionEffectPanel({ effect, onChange }: {
             />
           </div>
 
-          {effect.style !== 'pulse' ? (
-            <div className="completion-effect__row">
-              <span className="completion-effect__row-label">Направление</span>
-              <SegmentedControl
-                value={effect.direction}
-                onChange={v => patch({ direction: v as CompletionEffect['direction'] })}
-                options={COMPLETION_DIRECTION_OPTIONS}
-              />
-            </div>
-          ) : (
-            <p className="completion-effect__note">Для стиля «Пульс» направление не используется</p>
-          )}
+          <div className="completion-effect__row">
+            <span className="completion-effect__row-label">Направление</span>
+            <SegmentedControl
+              value={effect.direction}
+              onChange={v => patch({ direction: v as CompletionEffect['direction'] })}
+              options={COMPLETION_DIRECTION_OPTIONS}
+            />
+          </div>
 
           <div className="completion-effect__row">
             <span className="completion-effect__row-label">Цвет</span>
@@ -2296,8 +2290,8 @@ const AppearanceSection = memo(function AppearanceSection({ settings, onSet }: {
 
       <Field
         id="completionEffect"
-        label="Волна завершения ответа"
-        description="Световая волна по сообщению, когда ассистент закончил отвечать"
+        label="Эффект завершения ответа"
+        description="Два живых шейдера — прилив и аврора — переливаются по сообщению после ответа"
         block
       >
         <CompletionEffectPanel

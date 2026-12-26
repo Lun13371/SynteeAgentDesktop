@@ -2,7 +2,7 @@ import type { Message } from '../../../shared/types'
 
 export type CompletionEffect = {
   enabled: boolean
-  style: 'wave' | 'aurora' | 'shimmer' | 'pulse'
+  style: 'tide' | 'aurora'
   direction: 'up' | 'down'
   color: string
   intensity: number
@@ -11,11 +11,11 @@ export type CompletionEffect = {
 
 export const defaultCompletionEffect: CompletionEffect = {
   enabled: true,
-  style: 'wave',
+  style: 'tide',
   direction: 'up',
   color: 'accent',
-  intensity: 40,
-  duration: 1400,
+  intensity: 65,
+  duration: 1800,
 }
 
 export function normalizeCompletionEffect(value: unknown): CompletionEffect {
@@ -24,7 +24,8 @@ export function normalizeCompletionEffect(value: unknown): CompletionEffect {
   const v = value as Partial<CompletionEffect>
   return {
     enabled: typeof v.enabled === 'boolean' ? v.enabled : defaults.enabled,
-    style: v.style === 'aurora' || v.style === 'shimmer' || v.style === 'pulse' ? v.style : defaults.style,
+    // Старые стили (wave/shimmer/pulse) мягко мигрируют в «Прилив».
+    style: v.style === 'aurora' ? 'aurora' : defaults.style,
     direction: v.direction === 'down' ? 'down' : defaults.direction,
     color: typeof v.color === 'string' && /^#[0-9a-f]{6}$/i.test(v.color) ? v.color : defaults.color,
     intensity: typeof v.intensity === 'number' && Number.isFinite(v.intensity)

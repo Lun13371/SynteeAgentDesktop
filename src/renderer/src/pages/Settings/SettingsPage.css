@@ -2111,12 +2111,6 @@ html[data-syntee-page-transition="close"]::view-transition-old(syntee-page) {
   color: var(--text-secondary);
   min-width: 96px;
 }
-.completion-effect__note {
-  margin: 0;
-  font-size: 11px;
-  line-height: 1.3;
-  color: var(--text-muted);
-}
 .completion-effect__color-row {
   display: flex;
   align-items: center;
