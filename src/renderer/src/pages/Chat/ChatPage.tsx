@@ -11,6 +11,7 @@ import { useContextCounter } from '../../hooks/useContextCounter'
 import { useCompactReminder } from '../../hooks/useCompactReminder'
 import { clearCompactSnooze, saveCompactSnooze } from '../../utils/compactThresholds'
 import { useChatAutoscroll } from '../../hooks/useChatAutoscroll'
+import { useMessageJump } from '../../hooks/useMessageJump'
 import { useBackgroundLoadFullChat } from '../../hooks/useBackgroundLoadFullChat'
 import { initChatSend, hydrateFromMain, enqueuePendingUserMsg, appendPendingSteer, removePendingSteer } from '../../hooks/useChatRunSubscription'
 import TitleBar from '../../components/layout/TitleBar/TitleBar'
@@ -131,7 +132,7 @@ const VirtualMessageItem = memo(function VirtualMessageItem({
   msg, vItemStart, vItemIndex, measureRef,
   toolOutputMode, onPin, onCopy, onReply, onRewind,
   searchQuery, liveThinking, isStreaming, isWaiting, rateLimitSec, shouldAnimate,
-  workdir, editorAvailable, onOrchestrationContinue, orchestrationContinued,
+  workdir, editorAvailable, onOrchestrationContinue, orchestrationContinued, flash,
 }: {
   msg: Message
   vItemStart: number
@@ -152,12 +153,15 @@ const VirtualMessageItem = memo(function VirtualMessageItem({
   editorAvailable?: boolean
   onOrchestrationContinue?: (message: Message) => void
   orchestrationContinued?: boolean
+  /** Подсветка сообщения после перехода из навигатора (миникарта). */
+  flash?: boolean
 }) {
   return (
     <div
       data-index={vItemIndex}
       data-msg-id={msg.id}
       ref={measureRef}
+      className={flash ? 'chat-msg-flash' : undefined}
       style={{ ...itemStyle, transform: `translateY(${vItemStart}px)` }}
     >
       <MessageBubble
@@ -202,7 +206,8 @@ const VirtualMessageItem = memo(function VirtualMessageItem({
   prev.workdir === next.workdir &&
   prev.editorAvailable === next.editorAvailable &&
   prev.onOrchestrationContinue === next.onOrchestrationContinue &&
-  prev.orchestrationContinued === next.orchestrationContinued
+  prev.orchestrationContinued === next.orchestrationContinued &&
+  prev.flash === next.flash
 )
 
 function ChatPage({ embedded = false }: { embedded?: boolean }) {
@@ -1456,7 +1461,9 @@ const chatId = compactingCurrentChatIdRef.current
     pinnedRef,
     showScrollDownBtn,
     pin: pinAutoscroll,
-    unpin: unpinAutoscroll,
+    beginJump: beginScrollJump,
+    endJump: endScrollJump,
+    isJumping: isScrollJumping,
     syncScrollState,
     handleScroll,
     handleWheel,
@@ -3074,6 +3081,33 @@ const chatId = compactingCurrentChatIdRef.current
     return virtualizer.measureElement(el)
   }, [virtualizer])
 
+  // ── Переход к сообщению из навигатора (миникарта/поиск) ───────────────────
+  // Раньше клик по карте делал unpin() + scrollToIndex, и якорь-гард автоскролла
+  // мгновенно возвращал ленту на старое место. useMessageJump проводит прыжок
+  // через режим подавления гарда, доводит позицию по фактическому ряду и
+  // подсвечивает цель; плюс хранит «место чтения» для кнопки «Вернуться».
+  const {
+    jumpToIndex: jumpToMessageIndex,
+    flashId: jumpFlashId,
+    returnTarget: jumpReturnTarget,
+    returnToPrevious: jumpReturnToPrevious,
+  } = useMessageJump({
+    virtualizer,
+    scrollContainerRef,
+    messages: displayMessages,
+    beginJump: beginScrollJump,
+    endJump: endScrollJump,
+    isJumping: isScrollJumping,
+    chatId: currentChatId,
+  })
+
+  // Всего сообщений в чате по БД — чтобы навигатор честно показывал охват
+  // поиска в больших чатах (история грузится страницами).
+  const jumpTotalCount = useMemo(
+    () => chats.find(c => c.id === currentChatId)?.messageCount,
+    [chats, currentChatId]
+  )
+
   // Принудительный перемер смонтированных рядов: дёргает virtualizer.resizeItem
   // с реальной высотой DOM для каждого видимого ряда. Лечит устаревший кэш высот
   // (когда RO не успел поймать финальную высоту — анимация height:0→'auto' у
@@ -3344,6 +3378,7 @@ const chatId = compactingCurrentChatIdRef.current
                       editorAvailable={!isIncognito}
                       onOrchestrationContinue={handleOrchestrationContinue}
                       orchestrationContinued={continuedMsgIds.has(msg.id)}
+                      flash={jumpFlashId === msg.id}
                     />
                   )
                 })}
@@ -3375,7 +3410,11 @@ const chatId = compactingCurrentChatIdRef.current
             virtualizer={virtualizer}
             messages={displayMessages}
             scrollContainerRef={scrollContainerRef}
-            onJump={unpinAutoscroll}
+            onJumpIndex={jumpToMessageIndex}
+            historyPartial={hasOlderMessages}
+            totalCount={jumpTotalCount}
+            returnLabel={jumpReturnTarget?.label ?? null}
+            onReturn={jumpReturnToPrevious}
           />
 
           <AnimatePresence>

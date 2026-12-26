@@ -6,6 +6,7 @@ import type { Message, Attachment, ToolOutputMode, ReplyTarget } from '../../../
 import type { SlashCommand } from '../../../../../shared/slashCommands'
 import { initChatSend, hydrateFromMain, enqueuePendingUserMsg } from '../../../hooks/useChatRunSubscription'
 import { useChatAutoscroll } from '../../../hooks/useChatAutoscroll'
+import { useMessageJump } from '../../../hooks/useMessageJump'
 import { useBackgroundLoadFullChat } from '../../../hooks/useBackgroundLoadFullChat'
 import { useContextCounter } from '../../../hooks/useContextCounter'
 import { useChatEditor } from '../../../hooks/useChatEditor'
@@ -55,18 +56,21 @@ interface VirtualMessageItemProps {
   rateLimitSec?: number
   shouldAnimate: boolean
   editorAvailable?: boolean
+  /** Подсветка сообщения после перехода из навигатора (миникарта). */
+  flash?: boolean
 }
 
 const VirtualMessageItem = memo(function VirtualMessageItem({
   msg, vItemStart, vItemIndex, measureRef, toolOutputMode,
   onPin, onCopy, onReply, onRewind, liveThinking,
-  isStreaming, isWaiting, rateLimitSec, shouldAnimate, editorAvailable,
+  isStreaming, isWaiting, rateLimitSec, shouldAnimate, editorAvailable, flash,
 }: VirtualMessageItemProps) {
   return (
     <div
       data-index={vItemIndex}
       data-msg-id={msg.id}
       ref={measureRef}
+      className={flash ? 'chat-msg-flash' : undefined}
       style={{ ...itemStyle, transform: `translateY(${vItemStart}px)` }}
     >
       <MessageBubble
@@ -99,7 +103,8 @@ const VirtualMessageItem = memo(function VirtualMessageItem({
   prev.isWaiting === next.isWaiting &&
   prev.rateLimitSec === next.rateLimitSec &&
   prev.shouldAnimate === next.shouldAnimate &&
-  prev.editorAvailable === next.editorAvailable
+  prev.editorAvailable === next.editorAvailable &&
+  prev.flash === next.flash
 )
 
 // ── SplitChatPane — второй параллельный чат (сплит-панель) ──────────────────
@@ -377,7 +382,9 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
   const {
     showScrollDownBtn,
     pin: pinAutoscroll,
-    unpin: unpinAutoscroll,
+    beginJump: beginScrollJump,
+    endJump: endScrollJump,
+    isJumping: isScrollJumping,
     syncScrollState,
     handleScroll,
     handleWheel,
@@ -652,6 +659,22 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
     })
   }, [virtualizer])
 
+  // ── Переход к сообщению из навигатора (та же механика, что в ChatPage) ────
+  const {
+    jumpToIndex: jumpToMessageIndex,
+    flashId: jumpFlashId,
+    returnTarget: jumpReturnTarget,
+    returnToPrevious: jumpReturnToPrevious,
+  } = useMessageJump({
+    virtualizer,
+    scrollContainerRef,
+    messages: displayMessages,
+    beginJump: beginScrollJump,
+    endJump: endScrollJump,
+    isJumping: isScrollJumping,
+    chatId,
+  })
+
   // ── Отправка ──
   const handleSend = useCallback(async (text: string) => {
     const raw = text.trim()
@@ -878,6 +901,7 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
                     rateLimitSec={isLive ? liveRateLimitSec : undefined}
                     shouldAnimate={shouldAnimate}
                     editorAvailable={!isIncognito}
+                    flash={jumpFlashId === msg.id}
                   />
                 )
               })}
@@ -891,7 +915,11 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
         virtualizer={virtualizer}
         messages={displayMessages}
         scrollContainerRef={scrollContainerRef}
-        onJump={unpinAutoscroll}
+        onJumpIndex={jumpToMessageIndex}
+        historyPartial={hasOlderMessages}
+        totalCount={chat?.messageCount}
+        returnLabel={jumpReturnTarget?.label ?? null}
+        onReturn={jumpReturnToPrevious}
       />
 
       <AnimatePresence>

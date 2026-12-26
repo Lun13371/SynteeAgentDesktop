@@ -31,6 +31,10 @@ const SMOOTH_FACTOR = 0.22 // доля отставания за кадр (бы�
 const MIN_STEP = 1.5    // px/кадр — минимальный шаг, чтобы не залипать
 const STICK_MS = 700    // мс «липкого низа» после мгновенного прыжка pin(true)
 const REPIN_GESTURE_MS = 600 // мс — «окно жеста»: без жеста пользователя не прилипаем
+// Окно программной навигации (прыжок по миникарте/поиску). Пока оно активно,
+// якорь-гард НЕ восстанавливает и НЕ откатывает scrollTop: иначе переход к
+// сообщению мгновенно отменяется (визуально «клик ничего не делает»).
+const JUMP_SUPPRESS_MS = 1200
 
 export interface UseChatAutoscrollOptions {
   /** Скролл-контейнер ленты (.chat-messages). */
@@ -55,6 +59,18 @@ export interface ChatAutoscroll {
    *  среднем клике колесика (браузерный autoscroll-жест) и при прыжке по
    *  минимапе, иначе loop мгновенно тащит обратно к низу. */
   unpin: () => void
+  /** Начать ПРОГРАММНУЮ навигацию к сообщению (миникарта, поиск, «вернуться»).
+   *  Отлепляет, сбрасывает якорь чтения и открывает окно JUMP_SUPPRESS_MS, в
+   *  котором якорь-гард не трогает scrollTop. Без этого прыжок отменялся сам
+   *  собой: гард возвращал старую позицию чтения. */
+  beginJump: () => void
+  /** Завершить программную навигацию: пере-захватить якорь по фактической
+   *  позиции (иначе следующий рост контента дёрнет ленту к старому месту). */
+  endJump: () => void
+  /** true — прямо сейчас идёт программная навигация (не отменена жестом).
+   *  Нужно вызывающему, чтобы прекратить доводку позиции, если пользователь
+   *  сам взялся за скролл. */
+  isJumping: () => boolean
   /** Мгновенный скролл к низу без смены pinned (для initial-scroll). */
   scrollToBottomInstant: () => void
   /** Перечитать scrollTop/scrollHeight в refs после ВНЕШНЕЙ записи scrollTop
@@ -93,6 +109,9 @@ export function useChatAutoscroll({ scrollContainerRef, onScrollExtra, isStreami
   // Зажата ли кнопка мыши над лентой (перетаскивание скроллбара не даёт
   // wheel-событий — без этого флага якорь-гард боролся бы с пользователем).
   const pointerDownRef = useRef(false)
+  // Идёт программная навигация (прыжок к сообщению) — см. beginJump/endJump.
+  const jumpingRef = useRef(false)
+  const jumpUntilRef = useRef(0)
 
   // Свежая ссылка на onScrollExtra без пересоздания handleScroll.
   const onScrollExtraRef = useRef(onScrollExtra)
@@ -270,6 +289,9 @@ export function useChatAutoscroll({ scrollContainerRef, onScrollExtra, isStreami
       raf = requestAnimationFrame(() => {
         raf = null
         if (pinnedRef.current) return
+        // Программная навигация: рост/сжатие рядов во время прыжка не должен
+        // возвращать якорь — иначе прыжок «отматывается» назад.
+        if (jumpingRef.current || performance.now() < jumpUntilRef.current) return
         if (performance.now() - userGestureAtRef.current < REPIN_GESTURE_MS) return
         if (!anchorRef.current) captureAnchor()
         restoreAnchor()
@@ -311,6 +333,34 @@ export function useChatAutoscroll({ scrollContainerRef, onScrollExtra, isStreami
     captureAnchor()
     setShowScrollDownBtn(true)
   }, [captureAnchor])
+
+  // ── Программная навигация к сообщению ────────────────────────────────────
+  // unpin() для прыжка НЕДОСТАТОЧНО: он запоминает текущий якорь чтения, и
+  // первый же scroll-тик после scrollToIndex «возвращает» ленту на старое
+  // место (или откатывает движение вниз через `el.scrollTop = prevSt`).
+  // Поэтому прыжок идёт в отдельном режиме: якорь сброшен, гард выключен на
+  // окно JUMP_SUPPRESS_MS, а по завершении якорь захватывается заново.
+  const beginJump = useCallback(() => {
+    pinnedRef.current = false
+    if (stickRafRef.current !== null) {
+      cancelAnimationFrame(stickRafRef.current)
+      stickRafRef.current = null
+    }
+    anchorRef.current = null
+    jumpingRef.current = true
+    jumpUntilRef.current = performance.now() + JUMP_SUPPRESS_MS
+    setShowScrollDownBtn(true)
+  }, [])
+
+  const endJump = useCallback(() => {
+    jumpingRef.current = false
+    jumpUntilRef.current = 0
+    // Якорь — по фактической позиции после прыжка (а не по старой).
+    captureAnchor()
+    syncScrollState()
+  }, [captureAnchor, syncScrollState])
+
+  const isJumping = useCallback(() => jumpingRef.current, [])
 
   // Отпускание кнопки мыши — конец перетаскивания скроллбара. Слушаем window:
   // mouseup может прийти вне контейнера.
@@ -388,9 +438,31 @@ export function useChatAutoscroll({ scrollContainerRef, onScrollExtra, isStreami
 
       // ── Отлип: пользователь читает выше ────────────────────────────────
       if (!pinnedRef.current) {
+        // Программная навигация (миникарта/поиск): позицию держит она, гард
+        // молчит — иначе переход к сообщению отменяется сам собой.
+        if (jumpingRef.current || performance.now() < jumpUntilRef.current) {
+          // Пользователь сам взялся за скролл (колесо/тач/скроллбар/клавиши) —
+          // прыжок отменяется, управление возвращается человеку.
+          if (gestureFresh || pointerDownRef.current) {
+            jumpingRef.current = false
+            jumpUntilRef.current = 0
+            captureAnchor()
+          }
+          setShowScrollDownBtn(dist > BTN_DIST)
+          return
+        }
         // Ручной скролл (колесо/тач/скроллбар/клавиатура) — это его воля:
-        // запоминаем якорь и не трогаем позицию.
+        // запоминаем якорь и не трогаем позицию. Исключение — доехал до низа
+        // движением вниз: это явное «хочу вниз», прилипаем обратно (раньше
+        // эта ветка возвращалась раньше проверки и прилипание из отлипа было
+        // недостижимо — автоскролл после ручной прокрутки не восстанавливался).
         if (gestureFresh || pointerDownRef.current) {
+          if (dist < REPIN_DIST && st > prevSt + 0.5) {
+            pinnedRef.current = true
+            setShowScrollDownBtn(false)
+            ensureLoop()
+            return
+          }
           captureAnchor()
           setShowScrollDownBtn(dist > BTN_DIST)
           return
@@ -472,6 +544,9 @@ export function useChatAutoscroll({ scrollContainerRef, onScrollExtra, isStreami
     setShowScrollDownBtn,
     pin,
     unpin,
+    beginJump,
+    endJump,
+    isJumping,
     scrollToBottomInstant,
     syncScrollState,
     handleScroll,
