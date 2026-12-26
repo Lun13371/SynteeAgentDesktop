@@ -192,19 +192,89 @@ export interface QueuedSend {
 }
 export const chatQueues = new Map<string, Array<QueuedSend>>()
 
-// Фаза 3: Idle-timer для memory extraction. После каждого chat:send
-// ставим setTimeout на 10 минут — если за это время не было нового
-// сообщения в этом чате, запускаем LLM-extract фактов из последнего
-// turn'а. Сбрасывается при новом chat:send. Map<chatId, {timer, params}>.
+// Фаза 3: Idle-timer для memory extraction. Нужен агентным turn'ам (с
+// tool_calls): там факты извлекаются по простою, вместе с outcome-extraction
+// из agent_logs. Сбрасывается при новом chat:send. Map<chatId, {timer, params}>.
 export const IDLE_EXTRACT_DELAY_MS = 10 * 60 * 1000 // 10 минут
+/**
+ * Сколько символов turn'а реально уходит в extractor (buildExtractPrompt режет
+ * user и assistant до 2000 символов). Раньше таймер 10 минут держал в памяти
+ * ПОЛНЫЕ тексты ответа — незачем хранить то, что не будет прочитано.
+ */
+const EXTRACT_TEXT_LIMIT = 2000
 export interface IdleExtractPending {
   timer: NodeJS.Timeout
   chatId: string
   userMessage: string
   assistantMessage: string
   projectId?: string
+  turnKey?: string
 }
 export const idleExtractTimers = new Map<string, IdleExtractPending>()
+
+/**
+ * Уже отправленные в LLM-extraction turn'ы (ключ — id assistant-сообщения).
+ * Один и тот же ответ не должен уходить в модель дважды: end-of-task триггер
+ * (chatSendEngine) и отложенный idle-таймер раньше срабатывали ОБА, и для
+ * одного ответа делалось два одинаковых LLM-вызова (деньги/CPU/лимиты).
+ */
+const extractedTurnKeys = new Map<string, true>()
+const EXTRACTED_TURN_CAP = 200
+
+/** Занять turn под извлечение. false — этот turn уже извлекали (или извлекают). */
+function claimTurnExtraction(turnKey: string): boolean {
+  if (!turnKey) return true
+  if (extractedTurnKeys.has(turnKey)) return false
+  extractedTurnKeys.set(turnKey, true)
+  if (extractedTurnKeys.size > EXTRACTED_TURN_CAP) {
+    const oldest = extractedTurnKeys.keys().next().value
+    if (oldest !== undefined) extractedTurnKeys.delete(oldest)
+  }
+  return true
+}
+
+/** Освободить turn (ошибка извлечения) — пусть попробует другой триггер. */
+function releaseTurnExtraction(turnKey: string): void {
+  if (turnKey) extractedTurnKeys.delete(turnKey)
+}
+
+/**
+ * Одна попытка LLM-извлечения фактов из turn'а с дедупликацией по turnKey.
+ * Возвращает true, если извлечение реально запускалось (turn не был дублем).
+ */
+export async function runTurnMemoryExtraction(
+  store: Store,
+  params: {
+    chatId: string
+    userMessage: string
+    assistantMessage: string
+    projectId?: string
+    turnKey?: string
+  },
+): Promise<boolean> {
+  const turnKey = params.turnKey ?? ''
+  if (!claimTurnExtraction(turnKey)) return false
+  try {
+    const result = await extractAndSaveFacts(store, {
+      chatId: params.chatId,
+      userMessage: params.userMessage,
+      assistantMessage: params.assistantMessage,
+      projectId: params.projectId,
+    })
+    if (result.error) {
+      // Неудачу не запоминаем: повтор (idle-таймер/следующий триггер) уместен.
+      releaseTurnExtraction(turnKey)
+      log('[chat] memory extraction failed: chatId=%s error=%s', params.chatId, result.error)
+      return false
+    }
+    log('[chat] memory extraction: chatId=%s extracted=%d', params.chatId, result.extracted)
+    return true
+  } catch (e) {
+    releaseTurnExtraction(turnKey)
+    log('[chat] memory extraction failed: %s', (e as Error).message)
+    return false
+  }
+}
 
 export function scheduleIdleExtraction(
   store: Store,
@@ -212,6 +282,7 @@ export function scheduleIdleExtraction(
   userMessage: string,
   assistantMessage: string,
   projectId?: string,
+  turnKey?: string,
 ): void {
   // Сбрасываем предыдущий таймер если был
   const existing = idleExtractTimers.get(chatId)
@@ -222,29 +293,39 @@ export function scheduleIdleExtraction(
   // Skip-условия (дублирование extractor.ts, но без LLM-вызова — дешевле)
   if (userMessage.trim().length < 20 || userMessage.startsWith('/')) return
 
+  // Держим в таймере только ту часть текста, которую реально прочитает
+  // extractor (2000 символов на реплику), а не весь ответ целиком.
+  const pendingUser = userMessage.slice(0, EXTRACT_TEXT_LIMIT)
+  const pendingAssistant = assistantMessage.slice(0, EXTRACT_TEXT_LIMIT)
+
   const timer = setTimeout(async () => {
     idleExtractTimers.delete(chatId)
-    try {
-      const result = await extractAndSaveFacts(store, {
-        chatId,
-        userMessage,
-        assistantMessage,
-        projectId,
-      })
-      log('[chat] idle memory extraction: chatId=%s extracted=%d', chatId, result.extracted)
-      // Фаза 4: outcome-extraction из agent_logs (параллельно, не блокирует)
-      extractAndSaveOutcomes(store, { chatId, projectId })
-        .then(r => log('[chat] idle outcome extraction: chatId=%s extracted=%d', chatId, r.extracted))
-        .catch(e => log('[chat] idle outcome extraction failed: %s', (e as Error).message))
-    } catch (e) {
-      log('[chat] idle memory extraction failed: %s', (e as Error).message)
-    }
+    // Тот же turn мог уже извлечься end-of-task триггером — тогда это no-op.
+    const ran = await runTurnMemoryExtraction(store, {
+      chatId,
+      userMessage: pendingUser,
+      assistantMessage: pendingAssistant,
+      projectId,
+      turnKey,
+    })
+    if (!ran) return
+    // Фаза 4: outcome-extraction из agent_logs (параллельно, не блокирует)
+    extractAndSaveOutcomes(store, { chatId, projectId })
+      .then(r => log('[chat] idle outcome extraction: chatId=%s extracted=%d', chatId, r.extracted))
+      .catch(e => log('[chat] idle outcome extraction failed: %s', (e as Error).message))
   }, IDLE_EXTRACT_DELAY_MS)
 
   // unref — таймер не держит процесс alive при выходе
   if (typeof timer.unref === 'function') timer.unref()
 
-  idleExtractTimers.set(chatId, { timer, chatId, userMessage, assistantMessage, projectId })
+  idleExtractTimers.set(chatId, {
+    timer,
+    chatId,
+    userMessage: pendingUser,
+    assistantMessage: pendingAssistant,
+    projectId,
+    turnKey,
+  })
 }
 
 export function cancelIdleExtraction(chatId: string): void {

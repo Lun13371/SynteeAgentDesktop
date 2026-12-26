@@ -19,15 +19,63 @@ import type { Message } from '../../shared/types'
 interface CacheEntry {
   messages: Message[]
   version: number
+  /** Оценка объёма записи в символах строк — для бюджета кеша. */
+  chars: number
 }
 
 const _historyCache = new Map<string, CacheEntry>()
 const _liveHistoryCache = new Map<string, CacheEntry>()
 const _chatVersions = new Map<string, number>()
 const HISTORY_CACHE_CAP = 20
+// Бюджет по ОБЪЁМУ: одна запись — это распарсенная история чата, где
+// toolSteps содержат выводы инструментов (до сотен КБ на шаг). Кап «20 чатов»
+// сам по себе память не ограничивает, поэтому дополнительно режем самые давние
+// записи, пока суммарный объём не влезет в бюджет.
+const HISTORY_CACHE_CHAR_BUDGET = 48_000_000 // ~96 МБ строк (UTF-16) на кеш
 // _chatVersions тоже ограничен — иначе каждый чат оставляет запись навсегда.
 // При эвикции из _historyCache чистим и версию тоже.
 const VERSIONS_CAP = 40
+
+/** Грубая оценка объёма значения в символах строк (для бюджета кеша). */
+function estimateValueChars(value: unknown, depth = 0): number {
+  if (typeof value === 'string') return value.length
+  if (value == null || typeof value !== 'object' || depth > 5) return 0
+  if (Array.isArray(value)) {
+    let sum = 0
+    for (const item of value) sum += estimateValueChars(item, depth + 1)
+    return sum
+  }
+  let sum = 0
+  for (const item of Object.values(value as Record<string, unknown>)) sum += estimateValueChars(item, depth + 1)
+  return sum
+}
+
+function makeCacheEntry(messages: Message[], version: number): CacheEntry {
+  return { messages, version, chars: estimateValueChars(messages) }
+}
+
+/**
+ * Приводит кеш к лимитам: сначала по числу записей (HISTORY_CACHE_CAP),
+ * затем по суммарному объёму (HISTORY_CACHE_CHAR_BUDGET). Map хранит
+ * insertion-order, а хиты переставляют запись в конец (LRU) → в начале самые
+ * давние.
+ */
+function evictCacheOverflow(cache: Map<string, CacheEntry>): void {
+  while (cache.size > HISTORY_CACHE_CAP) {
+    const oldest = cache.keys().next().value
+    if (oldest === undefined) break
+    cache.delete(oldest)
+  }
+  let total = 0
+  for (const entry of cache.values()) total += entry.chars
+  while (total > HISTORY_CACHE_CHAR_BUDGET && cache.size > 1) {
+    const oldest = cache.keys().next().value
+    if (oldest === undefined) break
+    const entry = cache.get(oldest)
+    cache.delete(oldest)
+    if (entry) total -= entry.chars
+  }
+}
 
 /** Инвалидирует кэш истории чата (вызывается из saveMessage, deleteMessage и т.д.). */
 export function invalidateHistoryCache(chatId: string): void {
@@ -61,14 +109,10 @@ export function getMessagesCached(chatId: string): Message[] {
   }
   // Cache miss → читаем из БД, кэшируем
   const messages = getMessages(chatId)
-  // LRU eviction
-  if (_historyCache.size >= HISTORY_CACHE_CAP) {
-    const oldest = _historyCache.keys().next().value
-    if (oldest) {
-      _historyCache.delete(oldest)
-    }
-  }
-  _historyCache.set(chatId, { messages, version })
+  // LRU eviction (по числу записей и по объёму)
+  _historyCache.delete(chatId)
+  _historyCache.set(chatId, makeCacheEntry(messages, version))
+  evictCacheOverflow(_historyCache)
   return messages
 }
 
@@ -78,14 +122,11 @@ export function getMessagesAfterLatestCompactCached(chatId: string, excludeMessa
   const version = _chatVersions.get(chatId) ?? 0
   let cached = _liveHistoryCache.get(chatId)
   if (!cached || cached.version !== version) {
-    cached = { messages: getMessagesAfterLatestCompact(chatId), version }
+    cached = makeCacheEntry(getMessagesAfterLatestCompact(chatId), version)
   }
   _liveHistoryCache.delete(chatId)
-  if (_liveHistoryCache.size >= HISTORY_CACHE_CAP) {
-    const oldest = _liveHistoryCache.keys().next().value
-    if (oldest !== undefined) _liveHistoryCache.delete(oldest)
-  }
   _liveHistoryCache.set(chatId, cached)
+  evictCacheOverflow(_liveHistoryCache)
   return excludeMessageId ? cached.messages.filter(m => m.id !== excludeMessageId) : cached.messages
 }
 

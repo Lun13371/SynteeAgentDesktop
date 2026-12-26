@@ -19,10 +19,10 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::embed::{self, EmbedPrefix, E5Embedder, E5_MODEL_TAG};
+use super::embed::{self, EmbedPrefix, E5_MODEL_TAG};
 use super::store;
 use super::types::{SourceReport, SourceRow, SourceStats, SemanticSource};
-use super::FOREGROUND_BUSY;
+use super::{LazyEmbedder, FOREGROUND_BUSY};
 use crate::common::error::Result;
 
 /// Строк на страницу (keyset-пагинация) — bounded память.
@@ -105,9 +105,11 @@ pub struct CycleReport {
 }
 
 /// Один цикл индексации всех запрошенных источников.
+///
+/// `embedder` ленивый: если новых/изменённых строк нет, модель не грузится.
 pub fn run_cycle(
     db_path: &Path,
-    embedder: &E5Embedder,
+    embedder: &mut LazyEmbedder,
     options: &IndexRunOptions,
 ) -> Result<CycleReport> {
     let started = Instant::now();
@@ -160,7 +162,7 @@ pub fn run_cycle(
 fn index_source(
     connection: &Connection,
     source: SemanticSource,
-    embedder: &E5Embedder,
+    embedder: &mut LazyEmbedder,
     options: &IndexRunOptions,
     cycle_started: Instant,
     budget: Duration,
@@ -221,7 +223,11 @@ fn index_source(
                 return Ok(stats);
             }
 
-            match embedder.embed(&text, EmbedPrefix::Passage) {
+            // Модель поднимается только здесь — при первой строке, которой
+            // реально нужен эмбеддинг. Проход по неизменённым строкам (hash
+            // совпал) модель не загружает: в простое цикл стоит ~0 RAM/CPU/GPU.
+            let engine = embedder.get()?;
+            match engine.embed(&text, EmbedPrefix::Passage) {
                 Ok(vector) => {
                     upsert.execute(params![
                         source.as_str(),

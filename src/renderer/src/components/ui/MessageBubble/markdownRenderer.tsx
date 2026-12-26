@@ -192,15 +192,53 @@ export function evictOldest<T>(map: Map<string, T>, keep: number) {
   }
 }
 
-const parseContentCache = new Map<string, ReturnType<typeof parseContent>>()
+/**
+ * Бюджет кешей markdown по суммарной длине ключей (символов текста).
+ *
+ * Раньше оба кеша ограничивались ЧИСЛОМ записей (200 / 150), а одна запись —
+ * это полный текст ответа (он же ключ) плюс готовое React-дерево
+ * (parsedRenderCache). Короткий чат и ответ с огромным выводом инструмента
+ * считались ОДНОЙ записью, поэтому в худшем случае кеши держали
+ * десятки-сотни МБ. Теперь вытесняются старейшие записи, пока суммарный
+ * размер не влезет в бюджет — по памяти, а не по количеству.
+ */
+const PARSE_CACHE_CHAR_BUDGET = 4_000_000 // ~8 МБ ключей (UTF-16)
+const RENDER_CACHE_CHAR_BUDGET = 8_000_000 // ~16 МБ ключей + React-деревья
+
+interface BudgetedCache<T> {
+  map: Map<string, T>
+  chars: number
+  budget: number
+}
+
+function cachePut<T>(cache: BudgetedCache<T>, key: string, value: T): void {
+  if (cache.map.has(key)) {
+    cache.map.delete(key)
+    cache.chars -= key.length
+  }
+  cache.map.set(key, value)
+  cache.chars += key.length
+  // Map упорядочен по вставке: выкидываем самые старые, пока не влезем.
+  while (cache.chars > cache.budget && cache.map.size > 1) {
+    const oldest = cache.map.keys().next().value
+    if (oldest === undefined) break
+    cache.map.delete(oldest)
+    cache.chars -= oldest.length
+  }
+}
+
+const parseContentCache: BudgetedCache<ReturnType<typeof parseContent>> = {
+  map: new Map(),
+  chars: 0,
+  budget: PARSE_CACHE_CHAR_BUDGET,
+}
+
 function parseContentCached(raw: string, allowPlanCard = false): ReturnType<typeof parseContent> {
   const key = allowPlanCard ? '1' + raw : '0' + raw
-  let segs = parseContentCache.get(key)
+  let segs = parseContentCache.map.get(key)
   if (!segs) {
     segs = parseContent(raw, allowPlanCard)
-    // Ограничиваем размер кэша, чтобы не текло по памяти на длинных чатах.
-    if (parseContentCache.size > 200) evictOldest(parseContentCache, 150)
-    parseContentCache.set(key, segs)
+    cachePut(parseContentCache, key, segs)
   }
   return segs
 }
@@ -1104,7 +1142,11 @@ const ChatImage = memo(function ChatImage({ src, alt, onPreviewAttachment }: {
 // берём из кэша — ре-парс пропускается. Безопасно: mdComponents module-level
 // стабилен, компоненты (CodeHighlighter/MermaidBlock/CopyButton) те же.
 // Ключ: text + allowPlanCard + набор плагинов (стрим/не-стрим/math/нет-math).
-const parsedRenderCache = new Map<string, React.ReactNode>()
+const parsedRenderCache: BudgetedCache<React.ReactNode> = {
+  map: new Map(),
+  chars: 0,
+  budget: RENDER_CACHE_CHAR_BUDGET,
+}
 
 // ── ParsedContent: мемоизированный рендер parseContent ──────────────────
 // Раньше parseContent(...) звался инлайн при каждом флеше стрима (20×/сек),
@@ -1123,18 +1165,23 @@ export const ParsedContent = memo(function ParsedContent({
   mdComponents?: Record<string, unknown>
   workdir?: string
 }) {
-  const segs = useMemo(() => parseContentCached(text, allowPlanCard), [text, allowPlanCard])
   const wdKey = workdir ?? ''
 
   // ── Инкрементальный рендер во время стриминга ──
-  // Во время стрима text растёт каждые 50мс. Кэш parsedRenderCache ключуется
-  // по всему тексту → MISS на каждом флеше → O(n) ре-парс.
+  // Во время стрима text растёт каждые 50мс; глобальный кеш ключуется по
+  // всему тексту → MISS на каждом флеше → O(n) ре-парс.
   //
   // Оптимизация: разбиваем text на стабильный префикс + активный хвост.
   // Стабильный префикс = всё до последней границы блока (\n\n, ```, :::).
   // Префикс кэшируется в parsedRenderCache → hit на каждом флеше.
   // Хвост парсится ReactMarkdown → O(|хвост|) вместо O(n).
-  // Полный markdown (таблицы, списки, bold, код) сохраняется во время стрима.
+  //
+  // ВАЖНО: промежуточные версии стрима НЕ пишутся в глобальные кеши. Раньше
+  // первый же parseContentCached(text) и MISS-ветка хвоста клали в кеш запись
+  // с почти полным текстом растущего ответа на КАЖДОМ флеше (20 записей/с) —
+  // ключи и React-деревья промежуточных версий вытесняли полезные записи и
+  // раздували память. Кешируем только то, что переживёт следующий флеш:
+  // стабильный префикс (стрим) и финальный текст (isStreaming=false).
   if (isStreaming && text) {
     // Ищем последнюю границу блока — после неё текст может быть неполным
     const lastFence = text.lastIndexOf('```')
@@ -1156,44 +1203,38 @@ export const ParsedContent = memo(function ParsedContent({
         + '|' + (remarkPlugins === undefined ? '' : remarkPlugins.length)
         + '|' + (rehypePlugins === undefined ? '' : rehypePlugins.length)
         + '|' + wdKey
-      let prefixNode = parsedRenderCache.get(prefixKey)
+      let prefixNode = parsedRenderCache.map.get(prefixKey)
       if (!prefixNode) {
         const prefixSegs = parseContentCached(prefix, allowPlanCard)
         prefixNode = renderParsedSegments(prefixSegs, remarkPlugins, rehypePlugins, planFilePath, mdComponents)
-        if (parsedRenderCache.size > 150) evictOldest(parsedRenderCache, 100)
-        parsedRenderCache.set(prefixKey, prefixNode)
+        cachePut(parsedRenderCache, prefixKey, prefixNode)
       }
-      // Хвост — короткий, парсим ReactMarkdown каждый флеш (дёшево)
-      const tailSegs = parseContentCached(tail, allowPlanCard)
+      // Хвост — короткий, растёт каждые 50мс: парсим напрямую, МИМО кешей.
+      const tailSegs = parseContent(tail, allowPlanCard)
       const tailNode = renderParsedSegments(tailSegs, remarkPlugins, rehypePlugins, planFilePath, mdComponents)
       return <>{prefixNode}{tailNode}</>
     }
-    // Нет стабильного префикса (начало ответа) — парсим весь text через ReactMarkdown.
+    // Нет стабильного префикса (начало ответа) — парсим весь text напрямую,
+    // без записи в глобальные кеши: это промежуточная версия до флеша.
     // remarkGfm (без KaTeX) — дёшево, полный markdown сохраняется.
-    const cacheKey = text + '|stream|' + (allowPlanCard ? '1' : '0')
-      + '|' + (remarkPlugins === undefined ? '' : remarkPlugins.length)
-      + '|' + (rehypePlugins === undefined ? '' : rehypePlugins.length)
-      + '|' + wdKey
-    let node = parsedRenderCache.get(cacheKey)
-    if (!node) {
-      node = renderParsedSegments(segs, remarkPlugins, rehypePlugins, planFilePath, mdComponents)
-      if (parsedRenderCache.size > 150) evictOldest(parsedRenderCache, 100)
-      parsedRenderCache.set(cacheKey, node)
-    }
-    return <>{node}</>
+    const streamSegs = parseContent(text, allowPlanCard)
+    return <>{renderParsedSegments(streamSegs, remarkPlugins, rehypePlugins, planFilePath, mdComponents)}</>
   }
 
-  // Финальный рендер (isStreaming=false) — полный парс с кэшированием
+  // Финальный рендер (isStreaming=false) — полный парс с кэшированием.
+  // (Без useMemo: parseContentCached — обычный lookup в ограниченном кэше;
+  // вызвать хук здесь было бы нарушением rules-of-hooks после early-return'ов
+  // стрим-ветки.)
+  const segs = parseContentCached(text, allowPlanCard)
   const cacheKey = text + '|' + (allowPlanCard ? '1' : '0')
     + '|' + (remarkPlugins === undefined ? '' : remarkPlugins.length)
     + '|' + (rehypePlugins === undefined ? '' : rehypePlugins.length)
     + '|' + (planFilePath ?? '')
     + '|' + wdKey
-  let node = parsedRenderCache.get(cacheKey)
+  let node = parsedRenderCache.map.get(cacheKey)
   if (!node) {
     node = renderParsedSegments(segs, remarkPlugins, rehypePlugins, planFilePath, mdComponents)
-    if (parsedRenderCache.size > 150) evictOldest(parsedRenderCache, 100)
-    parsedRenderCache.set(cacheKey, node)
+    cachePut(parsedRenderCache, cacheKey, node)
   }
   return <>{node}</>
 }, (prev, next) =>

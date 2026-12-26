@@ -42,6 +42,8 @@ export type BgMessage =
   | { type: 'enable' }
   | { type: 'disable' }
   | { type: 'destroy' }
+  /** Пользователь что-то сделал (ввод/фокус) — выйти из статичного простоя. */
+  | { type: 'wake' }
 
 /**
  * Сообщение worker → main-thread: фон готов (первый кадр отрисован ИЛИ

@@ -20,7 +20,7 @@ import { getContextPreferences, filterContextHistory } from '../../core/db/conte
 import { extractMemoriesFromConversation, saveMemory } from '../../core/memory/MemoryEngine'
 import { saveMemoryItem, bumpMemoryHit, searchAllSources } from '../../core/memory/MemoryStore'
 import { getGlobalMemoryEnabled, getMemorySettings } from '../../core/memory/globalMemorySettings'
-import { onCompactionTrigger, extractAndSaveFacts } from '../../core/memory/extractor'
+import { onCompactionTrigger } from '../../core/memory/extractor'
 import { extractAndSaveOutcomes } from '../../core/memory/outcomeExtractor'
 import { incrementalUpdateDecision, incrementalUpdateConversation } from '../../core/memory/graphBuilder'
 import { getSubagentRole, buildSubagentSystemPrompt } from '../../shared/subagent-roles'
@@ -98,7 +98,8 @@ import {
 import {
   activeRuns, activeRunMeta, chatQueues, compactRuns,
   confirmCallbacks, questionCallbacks, emitRunStatus, scheduleIdleExtraction,
-  cancelIdleExtraction, getChatTitleForNotif, type ActiveRun, type QueuedSend,
+  cancelIdleExtraction, runTurnMemoryExtraction, getChatTitleForNotif,
+  type ActiveRun, type QueuedSend,
 } from './chatShared'
 
 // ── Pending attachment paths ─────────────────────────────────────────────────
@@ -827,8 +828,9 @@ async function runChatSendScoped(
         const facts = extractMemoriesFromConversation(params.content, fullText)
         facts.forEach(f => saveMemory(f))
 
-        // Фаза 3: планируем idle-extraction через 10 минут. Сбрасывается
-        // при новом chat:send. Extract делает LLM-вызов на fast-модели.
+        // Фаза 3 + end-of-task: см. ниже — один и тот же turn не должен уходить
+        // в LLM-извлечение дважды (раньше idle-таймер и немедленный extract
+        // срабатывали ОБА и делали два одинаковых LLM-вызова на один ответ).
         try {
           let idleProjectId: string | undefined
           const wctx = (() => { try { return getChatWorkdirContext(params.chatId) } catch { return null } })()
@@ -836,24 +838,32 @@ async function runChatSendScoped(
             const found = getAllProjects().find(p => p.workdir === wctx.workdir)
             idleProjectId = found?.id
           }
-          scheduleIdleExtraction(store, params.chatId, params.content, fullText, idleProjectId)
 
           // End-of-task триггер: если в этом turn'е НЕ было tool_calls —
-          // задача завершена. Запускаем extract немедленно (без 10мин idle),
-          // чтобы итоги задачи попали в память сразу. Параллельно с idle-extract
-          // (который добавит факты если за 10мин будет ещё turn).
+          // задача завершена, извлекаем факты сразу (без 10 мин ожидания).
           const hadToolCalls = Array.isArray(steps) && steps.some(
             (s: unknown) => typeof s === 'object' && s !== null && (s as { type: string }).type === 'tool_call'
           )
-          if (!hadToolCalls && params.content.trim().length >= 20 && !params.content.startsWith('/')) {
-            extractAndSaveFacts(store, {
-              chatId: params.chatId,
-              userMessage: params.content,
-              assistantMessage: fullText,
-              projectId: idleProjectId,
-            })
-              .then(r => log('[chat] end-of-task extraction: chatId=%s extracted=%d', params.chatId, r.extracted))
-              .catch(e => log('[chat] end-of-task extraction failed: %s', (e as Error).message))
+          const longEnough = params.content.trim().length >= 20 && !params.content.startsWith('/')
+          if (!hadToolCalls) {
+            // Немедленное извлечение И снятие возможного idle-таймера: без
+            // второго, отложенного вызова для этого же turn'а.
+            cancelIdleExtraction(params.chatId)
+            if (longEnough) {
+              void runTurnMemoryExtraction(store, {
+                chatId: params.chatId,
+                userMessage: params.content,
+                assistantMessage: fullText,
+                projectId: idleProjectId,
+                turnKey: assistantMsgId,
+              })
+            }
+          } else if (longEnough) {
+            // Агентный turn (были инструменты): следующий шаг может продолжить
+            // ту же задачу, поэтому извлекаем по простою через 10 минут — там
+            // же outcome-extraction из agent_logs. Тот же turn, что уже
+            // извлёкся, повторно в модель не уйдёт (дедуп по turnKey).
+            scheduleIdleExtraction(store, params.chatId, params.content, fullText, idleProjectId, assistantMsgId)
           }
         } catch { /* ok — extract опционален */ }
       }

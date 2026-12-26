@@ -93,6 +93,19 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Эмбеддер с ленивой загрузкой для фонового цикла индексации.
+///
+/// Цикл `semanticIndex` идёт каждые 15 минут и в большинстве случаев не находит
+/// изменённых строк (сравнение sha256 в SQLite). Раньше модель поднималась до
+/// этого сравнения — на ровном месте ~365 МБ RSS и загрузка весов на CPU/GPU.
+/// Теперь [`LazyEmbedder::get`] грузит её только при первом реальном эмбеддинге:
+/// проход по неизменённым строкам модель не трогает вовсе.
+pub struct LazyEmbedder<'a> {
+    model_path: &'a Path,
+    tokenizer_path: &'a Path,
+    loaded: Option<Arc<E5Embedder>>,
+}
+
 /// Отмечает использование модели — сбрасывает таймер простоя.
 fn touch_embedder() {
     LAST_USE_MS.store(now_ms(), Ordering::Relaxed);
@@ -113,6 +126,34 @@ pub fn embedder(model_path: &Path, tokenizer_path: &Path) -> Result<Arc<E5Embedd
     *slot = Some((model_path.to_path_buf(), Arc::clone(&loaded)));
     touch_embedder();
     Ok(loaded)
+}
+
+impl<'a> LazyEmbedder<'a> {
+    pub fn new(model_path: &'a Path, tokenizer_path: &'a Path) -> Self {
+        Self {
+            model_path,
+            tokenizer_path,
+            loaded: None,
+        }
+    }
+
+    /// Загружает модель при первом обращении и переиспользует её дальше.
+    ///
+    /// Ошибка загрузки пробрасывается наверх (а не глотается как ошибка
+    /// строки): битая/отсутствующая модель должна быть видна в отчёте цикла.
+    pub fn get(&mut self) -> Result<Arc<E5Embedder>> {
+        if let Some(existing) = &self.loaded {
+            return Ok(Arc::clone(existing));
+        }
+        let loaded = embedder(self.model_path, self.tokenizer_path)?;
+        self.loaded = Some(Arc::clone(&loaded));
+        Ok(loaded)
+    }
+
+    /// Была ли модель реально поднята в этом цикле (для логов/диагностики).
+    pub fn is_loaded(&self) -> bool {
+        self.loaded.is_some()
+    }
 }
 
 /// Освобождает модель (например, по команде `semanticUnload`).

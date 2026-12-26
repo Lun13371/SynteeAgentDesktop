@@ -141,10 +141,14 @@ export default function AnimatedBackground({ onReady }: AnimatedBackgroundProps)
   // состояния может не прийти (visibilityState остаётся 'hidden') — тогда
   // disable на старте убивал фон навсегда. Худший случай теперь: пара
   // секунд рендера в скрытое окно — дёшево.
-  const visible = animatedBackground && !hasPluginBg && style !== 'none'
+  // Прозрачность 0% = фон невидим (шейдер умножает цвет на u_opacity → 0):
+  // рендерить нечего, поэтому не создаём кадры и не жжём GPU.
+  const bgOpacity = animatedBgOpacity ?? 60
+  const visible = animatedBackground && !hasPluginBg && style !== 'none' && bgOpacity > 0
   useEffect(() => {
-    // Фон не рендерится (выключен / 'none' / плагинный слой) — шейдера не
-    // будет, кадра тоже: boot-gate не должен ждать worker'а.
+    // Фон не рендерится (выключен / 'none' / плагинный слой / нулевая
+    // прозрачность) — шейдера не будет, кадра тоже: boot-gate не должен ждать
+    // worker'а.
     if (!visible) notifyReady()
     send({ type: visible ? 'enable' : 'disable' } as BgMessage)
     const onVis = () => {
@@ -153,6 +157,31 @@ export default function AnimatedBackground({ onReady }: AnimatedBackgroundProps)
     document.addEventListener('visibilitychange', onVis)
     return () => document.removeEventListener('visibilitychange', onVis)
   }, [visible, notifyReady])
+
+  // Выход из статичного простоя: после ~2 минут тишины worker останавливает
+  // цикл и оставляет статичный кадр. Клавиатура/клик/колесо/фокус окна не
+  // двигают мышь (а для не-мышь-стилей setMouse вообще ничего не будит),
+  // поэтому шлём отдельный сигнал `wake`.
+  useEffect(() => {
+    let lastWake = 0
+    const wake = () => {
+      if (!visible) return
+      const now = performance.now()
+      if (now - lastWake < 500) return
+      lastWake = now
+      send({ type: 'wake' } as BgMessage)
+    }
+    window.addEventListener('keydown', wake, { passive: true })
+    window.addEventListener('pointerdown', wake, { passive: true })
+    window.addEventListener('wheel', wake, { passive: true })
+    window.addEventListener('focus', wake)
+    return () => {
+      window.removeEventListener('keydown', wake)
+      window.removeEventListener('pointerdown', wake)
+      window.removeEventListener('wheel', wake)
+      window.removeEventListener('focus', wake)
+    }
+  }, [visible])
 
   // Реактор-эффекты: при изменении любого значения отправляем в worker.
   // Цвет зависит от theme + accentColor + кастомной темы — раньше был
