@@ -1,5 +1,4 @@
 ﻿import { useState, useEffect, useRef, memo, useMemo, useCallback, Fragment } from 'react'
-import { createPortal } from 'react-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import AppIcon from '../AppIcon/AppIcon'
 import ToolResultRenderer, { CodeSurface } from './ToolResultRenderer'
@@ -19,8 +18,17 @@ import { stripAttachTokens } from '../../../../../shared/attachmentMarkdown'
 import { copyToClipboard } from '../../../utils/clipboard'
 import renderInlineAttachments from '../InlineAttachmentRenderer/InlineAttachmentRenderer'
 
-import { getToolMeta, TOOL_META } from '../../../../../shared/toolMeta'
 import { isFinalAnswerToolName } from '../../../../../shared/finalAnswer'
+import {
+  describeActivity,
+  summarizeGroup,
+  resultHint,
+  firstErrorLine,
+  isExplorationKind,
+  plural,
+  type ActivityDescriptor,
+  type GroupSummary,
+} from './describeTool'
 import './ToolChain.css'
 
 export interface ToolStep {
@@ -190,7 +198,7 @@ type ChainEntry =
   | { kind: 'thinking'; key: string; text: string; ms?: number; si: number }
   | { kind: 'text'; key: string; text: string; si: number }
   | { kind: 'single'; key: string; iter: Iteration; si: number }
-  | { kind: 'group'; key: string; meta: ReturnType<typeof getToolMeta>; iters: Iteration[]; si: number }
+  | { kind: 'group'; key: string; group: GroupSummary; iters: Iteration[]; si: number }
   | { kind: 'steer'; key: string; step: ToolStep; si: number }
   | { kind: 'assistant'; key: string; step: ToolStep; si: number }
 
@@ -252,18 +260,34 @@ function buildChain(
     const entry = flat[i]
     if (entry.kind !== 'single') { out.push(entry); i++; continue }
     const name = entry.iter.call.toolName
+    const descriptor = describeActivity(name, entry.iter.call.toolArgs)
+    const explore = isExplorationKind(descriptor.kind)
     const noGroup = !name || NO_GROUP_TOOLS.has(name)
     let j = i + 1
     if (!noGroup) {
       // Рассуждение/текст разрывает серию: внутри группы их не спрятать.
-      while (j < flat.length && flat[j].kind === 'single' && (flat[j] as { iter: Iteration }).iter.call.toolName === name) j++
+      while (j < flat.length && flat[j].kind === 'single') {
+        const nextIter = (flat[j] as { kind: 'single'; iter: Iteration }).iter
+        // Исследование группируется ПО СМЫСЛУ: чтение, поиск и интернет —
+        // «Изучил 6 файлов · 2 поиска». Правки и команды — только серии
+        // одного и того же действия: каждая правка важна сама по себе.
+        if (explore) {
+          if (!isExplorationKind(describeActivity(nextIter.call.toolName, nextIter.call.toolArgs).kind)) break
+        } else if (nextIter.call.toolName !== name) break
+        j++
+      }
     }
-    if (!noGroup && j - i >= 3) {
+    const runLength = j - i
+    const minGroup = explore ? 3 : 4
+    if (!noGroup && runLength >= minGroup) {
       const slice = flat.slice(i, j) as Array<{ kind: 'single'; iter: Iteration; si: number }>
       out.push({
         kind: 'group',
         key: `group-${entry.iter.id}`,
-        meta: getToolMeta(name, entry.iter.call.serverName),
+        group: summarizeGroup(slice.map(s => ({
+          toolName: s.iter.call.toolName,
+          failed: s.iter.result?.success === false,
+        }))),
         iters: slice.map(s => s.iter),
         si: entry.si,
       })
@@ -339,13 +363,11 @@ const SteerCard = memo(function SteerCard({ step, chatId }: { step: ToolStep; ch
       animate={{ opacity: 1, y: 0 }}
       transition={{ type: 'spring', stiffness: 460, damping: 32 }}
     >
-      <div className="tc2-rail">
-        <div className={`tc2-dot ${applied ? 'tc2-dot--steer' : 'tc2-dot--steer-pending'}`}>
-          <AppIcon name="zap" size="xs" />
-        </div>
-      </div>
-      <div className="tc2-iter-body tc2-steer-body">
+      <div className="tc2-steer-body">
         <div className="tc2-steer-head">
+          <span className={`tc2-steer-icon${applied ? '' : ' tc2-steer-icon--pending'}`} aria-hidden="true">
+            <AppIcon name="zap" size="xs" />
+          </span>
           <span className="tc2-steer-label">Вы — во время работы</span>
           <span className={`tc2-steer-state${applied ? ' tc2-steer-state--applied' : ''}`}>
             {applied ? 'внедрено в контекст' : 'ждёт границы раунда'}
@@ -416,24 +438,18 @@ const AssistantCard = memo(function AssistantCard({ step, isRunning }: {
 
   return (
     <div className="tc2-iter" data-tc-step={step.id}>
-      <div className="tc2-rail">
-        <div
-          className={working ? 'tc2-dot tc2-dot--pulse' : 'tc2-dot'}
-          style={{ '--dot-color': color } as React.CSSProperties}
-        >
-          {working ? <AppIcon name={icon as 'zap'} size="xs" /> : (
-            <svg className="tc2-dot-check" viewBox="0 0 16 16" fill="none">
-              <path d="M3.5 8.5l3 3L12.5 5" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          )}
-        </div>
+      <div
+        className={`tc2-rail${working ? ' tc2-rail--run' : ''}`}
+        style={{ '--row-color': color } as React.CSSProperties}
+      >
+        <AppIcon name={icon as 'zap'} size="xs" />
       </div>
       <div className="tc2-iter-body">
         <button className={`tc2-iter-header ${open ? 'tc2-iter-header--open' : ''}`} onClick={() => setOpen(v => !v)}>
-          <span className="tc2-iter-icon" style={{ color }}><AppIcon name={icon as 'zap'} size="sm" /></span>
-          <span className="tc2-iter-name" style={{ color }}>{title}</span>
-          <span className="tc2-iter-preview">{working ? 'Анализирую…' : preview}</span>
+          <span className="tc2-iter-verb" style={{ color }}>{title}</span>
+          <span className="tc2-iter-preview">{working ? 'анализирую…' : preview}</span>
           {!isHint && step.janitorTokensSaved ? <span className="tc2-assistant-badge">−{step.janitorTokensSaved} tok</span> : null}
+          <AppIcon name={open ? 'chevronUp' : 'chevronDown'} size="xs" />
         </button>
         {open && (
           <div className="tc2-assistant-body">
@@ -519,12 +535,13 @@ function traceFilePath(args: unknown): string {
 // Строка вложенного вызова — span'ы, чтобы её можно было положить внутрь
 // кнопки-заголовка карточки (в button блочные div'ы невалидны).
 const TraceRow = memo(function TraceRow({ entry }: { entry: TraceEntry }) {
-  const meta = getToolMeta(entry.name)
+  const argsObj = traceArgsObject(entry.args)
+  const descriptor = describeActivity(entry.name, argsObj)
   const path = traceFilePath(entry.args)
   const argsText = codeTraceArgs(entry.args) || 'без аргументов'
   // Счётчики правки — как в шапке обычной карточки edit_file. Если в трейсе
   // diff нет (старые записи), он собирается из аргументов вызова.
-  const diff = entry.diff ?? synthesizeDiffFromArgs(entry.name, traceArgsObject(entry.args))
+  const diff = entry.diff ?? synthesizeDiffFromArgs(entry.name, argsObj)
   const stat = diff ? countDiffLines(diff) : null
   // У этих тулов path — всегда каталог; для search_code решает сам путь
   // (папка без расширения / файл с расширением).
@@ -532,14 +549,14 @@ const TraceRow = memo(function TraceRow({ entry }: { entry: TraceEntry }) {
   const status = entry.status === 'success' ? '✓' : entry.status === 'running' ? '●' : '✗'
   return (
     <span className={`tc2-trace-row${entry.status === 'failure' ? ' tc2-trace-row--fail' : ''}${entry.status === 'running' ? ' tc2-trace-row--run' : ''}`}>
-      <span className="tc2-trace-icon" style={{ color: meta.color }}>
-        <AppIcon name={meta.icon as 'zap'} size="xs" />
+      <span className="tc2-trace-icon" style={{ color: descriptor.color }}>
+        <AppIcon name={descriptor.icon as 'zap'} size="xs" />
       </span>
-      <span className="tc2-trace-label">{meta.label}</span>
+      <span className="tc2-trace-label">{descriptor.verb}</span>
       <span className="tc2-trace-preview" title={argsText}>
         {path
           ? <FileChip path={path} showDir={false} isDir={pathIsDir || undefined} added={stat ? stat.adds : undefined} deleted={stat ? stat.dels : undefined} />
-          : argsText}
+          : descriptor.text || argsText}
       </span>
       <span className={`tc2-trace-status${entry.status === 'running' ? ' tc2-trace-status--run' : ''}`}>{status}</span>
     </span>
@@ -849,10 +866,9 @@ const DiffBlock = memo(function DiffBlock({ diff, path, isFail }: {
 
 // Один блок итерации
 const IterationBlock = memo(function IterationBlock({
-  iter, isLast, isRunning, mode, liveSessionId, chatId, workdir,
+  iter, isRunning, mode, liveSessionId, chatId, workdir,
 }: {
   iter: Iteration
-  isLast: boolean
   isRunning: boolean
   mode: ToolOutputMode
   liveSessionId?: string
@@ -863,7 +879,13 @@ const IterationBlock = memo(function IterationBlock({
   // Тулы закрыты по умолчанию; раскрытие — только по клику.
 }) {
   const remeasure = useChatRemeasure()
-  const meta = getToolMeta(iter.call.toolName, iter.call.serverName)
+  // Описание действия по-человечески: «Изменил auth.ts» вместо «Редактировать»
+  // и сырых аргументов. meta — совместимый псевдоним (icon/color/label).
+  const descriptor: ActivityDescriptor = useMemo(
+    () => describeActivity(iter.call.toolName, iter.call.toolArgs),
+    [iter.call.toolName, iter.call.toolArgs],
+  )
+  const meta = descriptor
   const failed = iter.result?.success === false
   // run_command: код завершения в шапке — сразу видно, почему карточка помечена
   // ошибкой, без раскрытия вывода ([exit: N] пишет сам run_command).
@@ -943,76 +965,56 @@ const IterationBlock = memo(function IterationBlock({
     return { added: adds, removed: dels }
   }, [iter.result?.diff])
 
-  // Файловые тулы показывают в свёрнутой шапке не сырой путь, а плашку файла
-  // ([JS] inspect-chat.mjs) — как в примере; для правок с +N −M.
-  const isFileTool = iter.call.toolName === 'read_file' || iter.call.toolName === 'read_files'
-    || iter.call.toolName === 'edit_file' || iter.call.toolName === 'write_file'
-  const filePathsArg = useMemo(() => {
-    const a = iter.call.toolArgs ?? {}
-    const single = a.path ?? a.file_path ?? a.filePath
-    if (typeof single === 'string' && single) return [single]
-    const list = Array.isArray(a.paths) ? a.paths : []
-    return list.filter((x): x is string => typeof x === 'string' && !!x)
-  }, [iter.call.toolArgs])
-  const filePathArg = filePathsArg[0] ?? ''
-  const extraFiles = Math.max(0, filePathsArg.length - 1)
+  // Файловые тулы показывают не сырой путь, а плашку файла ([JS] auth.ts);
+  // для остальных действий — человекочитаемая цель (команда, запрос, URL).
+  // descriptor уже нормализовал аргументы: [object Object] в строку не попадает.
+  const isFileTool = !!descriptor.file
+  const extraFiles = descriptor.more ?? 0
 
   // Живой трейс execute_code лежит на шаге ВЫЗОВА (результата ещё нет),
   // финальный — на шаге результата. Берём то, что есть, иначе во время
   // выполнения скрипта карточка не показывала вложенные тулы вообще.
   const codeMode = iter.result?.codeMode ?? iter.call.codeMode
 
-  const previewText = iter.call.toolName === 'execute_code'
-    ? codeMode
+  const targetText = iter.call.toolName === 'execute_code'
+    ? (codeMode
       ? codeTraceSummary(codeMode.trace)
-      : running ? 'Выполняется TypeScript-скрипт' : 'TypeScript-скрипт'
-    : iter.call.toolName === 'run_command'
-      ? String(iter.call.toolArgs?.command ?? Object.values(iter.call.toolArgs ?? {})[0] ?? '')
-      : String(Object.values(iter.call.toolArgs ?? {})[0] ?? '')
+      : running ? 'выполняется…' : '')
+    : descriptor.text ?? ''
+
+  // Короткая подпись результата и первая строка ошибки — прямо в строке:
+  // видно, что получилось («24 совпадения») и почему упало, без раскрытия.
+  const hint = useMemo(
+    () => resultHint(iter.call.toolName, iter.result?.content, iter.result?.success),
+    [iter.call.toolName, iter.result?.content, iter.result?.success],
+  )
+  const errLine = failed ? firstErrorLine(iter.result?.content) : ''
 
   return (
-    <div className="tc2-iter" data-tc-step={iter.id}>
-      <div className="tc2-rail">
-        <div
-          className={`tc2-dot${running || pending || analyzing ? ' tc2-dot--pulse' : ''}${failed || vaFailed ? ' tc2-dot--fail' : ''}`}
-          style={{ '--dot-color': statusColor } as React.CSSProperties}
-        >
-          {vaUnresolved ? (
-            // Результат-хендофф уже есть, но визуальный анализ не завершён —
-            // глаз вместо зелёной галочки (пульс — только при живом стриме).
-            <AppIcon name="eye" size="xs" />
-          ) : iter.result && !failed ? (
-            <svg className="tc2-dot-check" viewBox="0 0 16 16" fill="none">
-              <path d="M3.5 8.5l3 3L12.5 5" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          ) : iter.result && failed ? (
-            <svg className="tc2-dot-cross" viewBox="0 0 16 16" fill="none">
-              <path d="M5 5l6 6M11 5l-6 6" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
-            </svg>
-          ) : (
-            <AppIcon name={meta.icon as 'zap'} size="xs" />
-          )}
-        </div>
-        {!isLast && (
-          <div className={`tc2-rail-line ${(failed || vaFailed) ? 'tc2-rail-line--fail' : iter.result && !vaUnresolved ? 'tc2-rail-line--ok' : ''}`} />
-        )}
+    <div
+      className={`tc2-iter${failed ? ' tc2-iter--fail' : ''}${(running || pending || analyzing) ? ' tc2-iter--run' : ''}`}
+      data-tc-step={iter.id}
+    >
+      {/* Одна иконка действия слева. Никаких кружков, галочек и «гирлянды»:
+          состояние читается по цвету иконки и по строке статуса. */}
+      <div
+        className={`tc2-rail${(running || pending || analyzing) ? ' tc2-rail--run' : ''}${failed || vaFailed ? ' tc2-rail--fail' : ''}`}
+        style={{ '--row-color': statusColor } as React.CSSProperties}
+        aria-hidden="true"
+      >
+        <AppIcon name={vaUnresolved ? 'eye' : (meta.icon as 'zap')} size="xs" />
       </div>
 
       <div className="tc2-iter-body">
         <button
           className={`tc2-iter-header ${open ? 'tc2-iter-header--open' : ''} ${failed ? 'tc2-iter-header--fail' : ''} ${(running || pending || analyzing) ? 'tc2-iter-header--running' : ''}`}
           onClick={toggleOpen}
+          title={descriptor.label}
         >
-          <span className="tc2-iter-icon" style={{ color: meta.color }}>
-            <AppIcon name={meta.icon as 'zap'} size="sm" />
-          </span>
-          <span className="tc2-iter-label">{meta.label}</span>
-          {meta.isMcp && meta.server && (
-            <span className="tc2-iter-server">{meta.server}</span>
-          )}
-          {iter.call.toolName && !meta.isMcp && !TOOL_META[iter.call.toolName] && (
-            <code className="tc2-iter-name" title={iter.call.toolName}>{iter.call.toolName}</code>
-          )}
+          <span className="tc2-iter-verb">{descriptor.verb}</span>
+
+          {descriptor.service && <span className="tc2-iter-service">{descriptor.service}</span>}
+
           {iter.call.toolName === 'spawn_agent' && typeof iter.call.toolArgs?.role === 'string' && (
             <span
               className="tc2-iter-role-badge"
@@ -1022,28 +1024,29 @@ const IterationBlock = memo(function IterationBlock({
             </span>
           )}
 
-
-          {!open && filePathArg && (isFileTool ? (
+          {isFileTool ? (
             <>
               <FileChip
-                path={filePathArg}
+                path={descriptor.file as string}
                 added={diffStats?.added}
                 deleted={diffStats?.removed}
                 showDir={false}
+                isDir={descriptor.fileIsDir || undefined}
               />
               {extraFiles > 0 && <span className="tc2-iter-files-more">+{extraFiles}</span>}
             </>
-          ) : (
-            <span className="tc2-iter-preview" title={previewText}>
-              {truncate(previewText)}
+          ) : targetText && (
+            <span
+              className={`tc2-iter-preview${descriptor.textMono ? ' tc2-iter-preview--mono' : ''}`}
+              title={targetText}
+            >
+              {truncate(targetText)}
             </span>
-          ))}
+          )}
 
-          {/* Счётчики живут ВНУТРИ плашки файла (FileChip) — раньше рядом
-              рисовался ещё и отдельный diffstat, и цифры дублировались
-              («+27 +27»). Отдельный блок нужен только когда плашки нет:
-              у правки без пути в аргументах. */}
-          {diffStats && (diffStats.added > 0 || diffStats.removed > 0) && !(isFileTool && filePathArg) && (
+          {/* Счётчики живут ВНУТРИ плашки файла (FileChip). Отдельный блок
+              нужен только когда плашки нет: у правки без пути в аргументах. */}
+          {diffStats && (diffStats.added > 0 || diffStats.removed > 0) && !isFileTool && (
             <span className="tc2-iter-diffstat" title="Строк добавлено / удалено">
               {diffStats.added > 0 && <span className="tc2-diff-stat-add">+{diffStats.added}</span>}
               {diffStats.removed > 0 && <span className="tc2-diff-stat-del">−{diffStats.removed}</span>}
@@ -1052,29 +1055,34 @@ const IterationBlock = memo(function IterationBlock({
 
           <span className="tc2-iter-spacer" />
 
+          {/* Итог выполнения одной короткой подписью — без зелёных галочек. */}
+          {!running && !pending && hint && (
+            <span className="tc2-iter-hint">{hint}</span>
+          )}
+
           {iter.result && iter.call.timestamp && iter.result.timestamp && (
             <span className="tc2-iter-duration">{formatDuration(iter.result.timestamp - iter.call.timestamp)}</span>
           )}
 
-          {meta.isMcp && <span className="tc2-badge tc2-badge--mcp">MCP</span>}
-          {pending && <span className="tc2-badge tc2-badge--running">готовится</span>}
-          {running && <span className="tc2-badge tc2-badge--running">выполняется</span>}
-          {failed && <span className="tc2-badge tc2-badge--fail">ошибка</span>}
-          {exitCodeBadge && (
-            <span className="tc2-badge tc2-badge--fail" title="Код завершения команды (exit code)">
-              exit {exitCodeBadge}
+          {pending && <span className="tc2-iter-state">готовится</span>}
+          {running && <span className="tc2-iter-state tc2-iter-state--run">выполняется</span>}
+          {failed && (
+            <span className="tc2-iter-state tc2-iter-state--fail">
+              {exitCodeBadge ? `exit ${exitCodeBadge}` : 'ошибка'}
             </span>
           )}
-          {/* Native analyze_image: pending-результат не «успех» — показываем
-              живой анализ / прерванный / не удался вместо зелёной галочки. */}
-          {analyzing && <span className="tc2-badge tc2-badge--running">модель анализирует</span>}
-          {analysisInterrupted && <span className="tc2-badge tc2-badge--fail">анализ прерван</span>}
-          {vaFailed && <span className="tc2-badge tc2-badge--fail">анализ не удался</span>}
-          {vaStatus === 'responded' && <span className="tc2-badge tc2-badge--ok">ответ получен</span>}
-          {iter.result && !failed && !vaUnresolved && <span className="tc2-badge tc2-badge--ok">✓</span>}
+          {analyzing && <span className="tc2-iter-state tc2-iter-state--run">анализирует</span>}
+          {analysisInterrupted && <span className="tc2-iter-state tc2-iter-state--fail">анализ прерван</span>}
+          {vaFailed && <span className="tc2-iter-state tc2-iter-state--fail">анализ не удался</span>}
+          {vaStatus === 'responded' && <span className="tc2-iter-hint">ответ получен</span>}
 
           <AppIcon name={open ? 'chevronUp' : 'chevronDown'} size="xs" />
         </button>
+
+        {/* Ошибку видно сразу, без раскрытия: одна строка с причиной. */}
+        {failed && !open && errLine && (
+          <div className="tc2-err-line" title={errLine}>{errLine}</div>
+        )}
 
         {iter.call.toolName === 'execute_code' && codeMode && !open && mode !== 'compact' && (
           <CodeModeSummary trace={codeMode.trace} onExpand={toggleOpen} />
@@ -1290,7 +1298,7 @@ const IterationBlock = memo(function IterationBlock({
       </div>
     </div>
   )
-}, (prev, next) => prev.iter === next.iter && prev.isLast === next.isLast &&
+}, (prev, next) => prev.iter === next.iter && 
   prev.isRunning === next.isRunning && prev.mode === next.mode &&
   prev.liveSessionId === next.liveSessionId &&
   prev.chatId === next.chatId && prev.workdir === next.workdir)
@@ -1318,19 +1326,21 @@ const LiveTimer = memo(function LiveTimer({ startTime }: { startTime?: number })
   return <span className="tc2-elapsed tc2-elapsed--live">{elapsedStr}</span>
 })
 
-// ── Группа повторяющихся тулов ──────────────────────────────────────
-// Схлопывает N одинаковых итераций в одну раскрывающуюся строку.
+// ── Группа связанных действий ───────────────────────────────────────
+// Схлопывает серию исследовательских действий («6 файлов · 2 поиска») или
+// длинную серию одинаковых вызовов в одну раскрывающуюся строку. Во время
+// прогона группировка не применяется (см. buildChain) — дезориентировала бы.
 const GroupBlock = memo(function GroupBlock({
   group, mode, workdir,
 }: {
-  group: { type: 'group'; meta: ReturnType<typeof getToolMeta>; iters: Iteration[] }
+  group: { type: 'group'; summary: GroupSummary; iters: Iteration[] }
   mode: ToolOutputMode
   workdir?: string
 }) {
   const [open, setOpen] = useState(false)
   const remeasure = useChatRemeasure()
-  const { meta, iters } = group
-  const hasFailed = iters.some(i => i.result?.success === false)
+  const { summary, iters } = group
+  const hasFailed = summary.failed || iters.some(i => i.result?.success === false)
   const totalDur = iters.reduce((sum, i) => {
     if (i.result && i.call.timestamp && i.result.timestamp)
       return sum + (i.result.timestamp - i.call.timestamp)
@@ -1338,28 +1348,26 @@ const GroupBlock = memo(function GroupBlock({
   }, 0)
 
   return (
-    <div className="tc2-iter tc2-iter--group">
-      <div className="tc2-rail">
-        <div
-          className="tc2-dot tc2-dot--group"
-          style={{ '--dot-color': meta.color } as React.CSSProperties}
-        >
-          <AppIcon name={meta.icon as 'zap'} size="xs" />
-        </div>
+    <div className={`tc2-iter tc2-iter--group${hasFailed ? ' tc2-iter--fail' : ''}`}>
+      <div
+        className="tc2-rail"
+        style={{ '--row-color': summary.color } as React.CSSProperties}
+        aria-hidden="true"
+      >
+        <AppIcon name={summary.icon as 'zap'} size="xs" />
       </div>
       <div className="tc2-iter-body">
         <button
           className={`tc2-iter-header tc2-group-header ${open ? 'tc2-iter-header--open' : ''} ${hasFailed ? 'tc2-iter-header--fail' : ''}`}
           onClick={() => setOpen(o => !o)}
+          title={`${summary.verb} ${summary.text}`}
         >
-          <span className="tc2-iter-label">{meta.label}</span>
-          <span className="tc2-group-count">×{iters.length}</span>
+          <span className="tc2-iter-verb">{summary.verb}</span>
+          <span className="tc2-iter-preview">{summary.text}</span>
           <span className="tc2-iter-spacer" />
+          {hasFailed && <span className="tc2-iter-state tc2-iter-state--fail">ошибка</span>}
           {totalDur > 0 && <span className="tc2-iter-duration">{formatDuration(totalDur)}</span>}
-          {hasFailed
-            ? <span className="tc2-badge tc2-badge--fail">ошибка</span>
-            : <span className="tc2-badge tc2-badge--ok">✓</span>
-          }
+          <span className="tc2-group-count">{iters.length}</span>
           <AppIcon name={open ? 'chevronUp' : 'chevronDown'} size="xs" />
         </button>
         <AnimatePresence initial={false}>
@@ -1377,11 +1385,10 @@ const GroupBlock = memo(function GroupBlock({
               style={{ overflow: 'hidden' }}
               onAnimationComplete={() => remeasure?.()}
             >
-              {iters.map((iter, i) => (
+              {iters.map((iter) => (
                 <IterationBlock
                   key={iter.id}
                   iter={iter}
-                  isLast={i === iters.length - 1}
                   isRunning={false}
                   mode={mode}
                   workdir={workdir}
@@ -1395,91 +1402,6 @@ const GroupBlock = memo(function GroupBlock({
   )
 })
 
-// ── Чипы тулов в шапке + portal-tooltip ─────────────────────────────
-// CSS ::after tooltip обрезался всеми overflow:hidden родителями
-// (.tc2, .chat-body, .chat-scroll и т.д.). Portal в document.body
-// полностью обходит все overflow-клипперы.
-const ToolChips = memo(function ToolChips({
-  chipGroups, isRunning, toolsStr,
-}: {
-  chipGroups: { meta: ReturnType<typeof getToolMeta>; count: number; toolName?: string }[]
-  isRunning: boolean
-  toolsStr: string
-}) {
-  const wrapRef = useRef<HTMLDivElement>(null)
-  const [hovered, setHovered] = useState(false)
-  const [pos, setPos] = useState<{ top: number; left: number } | null>(null)
-  const openTimer = useRef<number | null>(null)
-  const closeTimer = useRef<number | null>(null)
-
-  const show = useCallback(() => {
-    if (closeTimer.current) { clearTimeout(closeTimer.current); closeTimer.current = null }
-    if (openTimer.current) clearTimeout(openTimer.current)
-    openTimer.current = window.setTimeout(() => {
-      if (!wrapRef.current) return
-      const r = wrapRef.current.getBoundingClientRect()
-      setPos({ top: r.bottom + 6, left: r.right })
-      setHovered(true)
-    }, 120)
-  }, [])
-
-  const hide = useCallback(() => {
-    if (openTimer.current) { clearTimeout(openTimer.current); openTimer.current = null }
-    if (closeTimer.current) clearTimeout(closeTimer.current)
-    closeTimer.current = window.setTimeout(() => setHovered(false), 200)
-  }, [])
-
-  useEffect(() => () => {
-    if (openTimer.current) clearTimeout(openTimer.current)
-    if (closeTimer.current) clearTimeout(closeTimer.current)
-  }, [])
-
-  return (
-    <>
-      <div
-        ref={wrapRef}
-        className="tc2-header-chips"
-        onMouseEnter={show}
-        onMouseLeave={hide}
-      >
-        {chipGroups.map(({ meta, count, toolName }, i) => (
-          <span
-            key={toolName ?? i}
-            className="tc2-mini-chip"
-            style={{ background: meta.color + '22', color: meta.color }}
-          >
-            <AppIcon name={meta.icon as 'zap'} size="xs" />
-            {count > 1 && <span className="tc2-mini-chip-count">{count}</span>}
-          </span>
-        ))}
-        {isRunning && <span className="tc2-mini-chip tc2-mini-chip--pulse">···</span>}
-      </div>
-      {createPortal(
-        <AnimatePresence>
-          {hovered && pos && (
-            <motion.div
-              className="tc2-chips-tooltip"
-              style={{ position: 'fixed', top: pos.top, left: pos.left, zIndex: 99999 }}
-              initial={{ opacity: 0, y: -4 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -4 }}
-              transition={{ duration: 0.15 }}
-              onMouseEnter={show}
-              onMouseLeave={hide}
-            >
-              {toolsStr}
-            </motion.div>
-          )}
-        </AnimatePresence>,
-        document.body,
-      )}
-    </>
-  )
-}, (prev, next) =>
-  prev.chipGroups === next.chipGroups &&
-  prev.isRunning === next.isRunning &&
-  prev.toolsStr === next.toolsStr,
-)
 
 const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, busy, label, elapsed, summary, toolProgress, thinkingText, thinkingMs, liveThinking, chatId, workdir, renderIterExtra }: {
   steps?: ToolStep[]
@@ -1532,9 +1454,26 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   const runCmdActive = toolProgress?.['run_command']?.stage === 'start'
   const liveMode = isRunning || !!busy
   const autoOpen = isRunning || (liveMode && iters.length > 0)
-  const [collapsed, setCollapsed] = useState(!autoOpen)
   const itersRef = useRef<HTMLDivElement>(null)
   const innerRef = useRef<HTMLDivElement>(null)
+
+  // ── Раскрытие ленты: во время работы открыта, после — сводка ────────
+  // Пока прогон идёт, ход работы виден целиком. Когда прогон закончился,
+  // лента сама сворачивается в одну строку «Работал 48 с · 16 действий» —
+  // в чате остаётся чистый ответ, а детали доступны по клику.
+  // Ручной выбор пользователя (раскрыл/свернул сам) живёт в user и
+  // сбрасывается при смене состояния прогона: новый прогон снова открыт.
+  const [collapseState, setCollapseState] = useState<{ auto: boolean; user: boolean | null }>({
+    auto: autoOpen,
+    user: null,
+  })
+  if (collapseState.auto !== autoOpen) {
+    setCollapseState({ auto: autoOpen, user: null })
+  }
+  const collapsed = collapseState.user ?? !autoOpen
+  const toggleCollapsed = () => {
+    setCollapseState(s => ({ ...s, user: !(s.user ?? !autoOpen) }))
+  }
 
   // ── Текст модели в ленте рендерится тем же markdown-пайплайном, что ответ ──
   // Наборы плагинов совпадают с MessageBubble: маршрут по наличию математики
@@ -1562,7 +1501,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   //   • кнопка «к последним» — производная от фактической геометрии и
   //     состояния, показывается только в живом окне и только когда реально
   //     далеко от низа; в follow её не бывает.
-  const { showJumpButton, pinToBottom } = useSmartScroll({
+  const { pinToBottom } = useSmartScroll({
     preset: 'toolchain',
     scrollRef: itersRef,
     contentRef: innerRef,
@@ -1574,19 +1513,6 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   // фриз. Показываем последние ITERS_PAGE, кнопка «предыдущие» расширяет окно
   // к началу. Live-хвост (последние действия) виден всегда.
   const [itersExtra, setItersExtra] = useState(0)
-
-  // ── Авто-раскрытие цепочки при старте ──────────────────────────────
-  // Не сворачиваем ленту по завершении: автоматическое закрытие через секунду
-  // прерывало чтение результата и воспринималось как «тулы сами схлопнулись».
-  // Закрыть блок можно вручную по шапке.
-  const [wasAutoOpen, setWasAutoOpen] = useState(autoOpen)
-  if (wasAutoOpen !== autoOpen) {
-    setWasAutoOpen(autoOpen)
-    if (autoOpen) {
-      setCollapsed(false)
-      setItersExtra(0)
-    }
-  }
 
   // ── Мемоизированные агрегаты — раньше 4× filter/some на каждом рендере ──
   // ToolChain ре-рендерится при каждом токен-флеше (50мс) во время стриминга.
@@ -1630,18 +1556,9 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   // стоял ДО 4 useMemo → нарушение Rules of Hooks → React может бросить
   // исключение при смене iters.length с 0 на >0. Теперь все хуки до return.
 
-  // Агрегация мини-чипов по типу тула — вместо N одинаковых чипов
-  // показываем [icon ×count] на каждый тип.
-  const chipGroups = useMemo(() => {
-    const map = new Map<string, { meta: ReturnType<typeof getToolMeta>; count: number; toolName?: string }>()
-    for (const { call } of iters) {
-      const key = call.toolName ?? 'unknown'
-      const entry = map.get(key) ?? { meta: getToolMeta(call.toolName, call.serverName), count: 0, toolName: call.toolName }
-      entry.count++
-      map.set(key, entry)
-    }
-    return [...map.values()]
-  }, [iters])
+  // Сводка шапки: сколько действий всего. Раньше здесь агрегировались
+  // цветные мини-чипы по типам тулов — «гирлянда» дублировала ленту.
+  const actionCount = iters.length
 
   // Текущее действие для живой шапки — последний iter без результата.
   const currentRunningIter = useMemo(() => {
@@ -1659,10 +1576,12 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   // действия «пропадает с задержкой». Название и аргумент меняются одним
   // блоком по ID вызова, таймер тикает только пока шаг реален.
   const headerIter = currentRunningIter ?? (iters.length > 0 ? iters[iters.length - 1] : null)
-  const headerMeta = headerIter ? getToolMeta(headerIter.call.toolName, headerIter.call.serverName) : null
-  const headerArg = headerIter?.call.toolArgs
-    ? truncate(String(Object.values(headerIter.call.toolArgs)[0] ?? ''), 40)
-    : ''
+  // Действие «прямо сейчас» — тем же человеческим языком, что и строки ленты
+  // («Изменил auth.ts»), а не имя функции с сырым аргументом.
+  const headerAction = useMemo(
+    () => (headerIter ? describeActivity(headerIter.call.toolName, headerIter.call.toolArgs) : null),
+    [headerIter],
+  )
 
   // Время старта для тикающего таймера (стабильное — timestamp первого шага).
   const runStartTime = allSteps[0]?.timestamp
@@ -1709,12 +1628,6 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   // (автоскролл живого окна перенесён в общий Smart Scroll — вызов
   // useSmartScroll выше: одна машина состояний на все области прокрутки.)
 
-  // Кнопка «к последним»: прыжок в низ и прилипание (окно «липкого низа»
-  // движка дожимает низ после перемеров).
-  const jumpToBottom = useCallback(() => {
-    pinToBottom(true)
-  }, [pinToBottom])
-
   // Открыл окно заново — сразу прилипаем к хвосту. Эффект висит только на
   // РАСКРЫТИИ окна (collapsed false): isRunning дёргается на каждом туле, и
   // сброс на его смене утаскивал читающего внутри тулчейна вниз посреди
@@ -1746,10 +1659,10 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
         <div className="tc2-compact-row" ref={innerRef}>
           {isRunning && <span className="tc2-spinner" />}
           {iters.map(({ id, call }, i) => {
-            const meta = getToolMeta(call.toolName, call.serverName)
+            const action = describeActivity(call.toolName, call.toolArgs)
             return (
-              <span key={id} data-tc-step={id} className="tc2-compact-chip" style={{ '--chip-color': meta.color } as React.CSSProperties}>
-                <AppIcon name={meta.icon as 'zap'} size="xs" />
+              <span key={id} data-tc-step={id} className="tc2-compact-chip">
+                <AppIcon name={action.icon as 'zap'} size="xs" />
                 {i < iters.length - 1 && <span className="tc2-compact-arrow">›</span>}
               </span>
             )
@@ -1760,24 +1673,23 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   )
   }
 
-  // liveMode объявлен выше (до эффекта автоскролла) — здесь только строка
-  // инструментов и разметка.
-  const toolsStr = chipGroups.map(g => `${g.meta.label}${g.count > 1 ? ` ×${g.count}` : ''}`).join(' · ')
-
   return (
-    <div className={`tc2${summary ? ' tc2--summary' : ''}${liveMode ? ' tc2--running' : ''}`}>
-      {liveMode && (
-        <span className="tc2-border-arc" aria-hidden="true">
-          <span className="tc2-edge-top" />
-          <span className="tc2-edge-right" />
-          <span className="tc2-edge-bottom" />
-          <span className="tc2-edge-left" />
-        </span>
-      )}
-      <div className="tc2-header" onClick={() => setCollapsed(c => !c)}>
-        {/* Дымка-блик шапки: градиент бежит через transform, а не через
-            background-position — иначе repaint шапки каждый кадр. */}
-        <span className="tc2-header-glow" aria-hidden="true" />
+    <div className={`tc2${summary ? ' tc2--summary' : ''}${liveMode ? ' tc2--running' : ''}${collapsed ? ' tc2--collapsed' : ''}`}>
+      {/* Шапка — не карточка, а строка чата: тонкая, без рамки и фона.
+          Во время работы она называет ТЕКУЩЕЕ действие, после — итог
+          («Работал 48 с · 16 действий»), а лента раскрывается по клику. */}
+      <div
+        className="tc2-header"
+        onClick={toggleCollapsed}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            toggleCollapsed()
+          }
+        }}
+      >
         <span className="tc2-collapse-btn">
           <AppIcon name={collapsed ? 'chevronRight' : 'chevronDown'} size="xs" />
         </span>
@@ -1788,37 +1700,45 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
             : liveMode
               ? <>
                   <span className="tc2-spinner" />
-                  {headerMeta && headerIter ? (
+                  {headerAction && headerIter ? (
                     <span key={headerIter.id} className="tc2-live-action">
-                      <span className="tc2-header-title">{headerMeta.label}</span>
-                      {headerArg && <code className="tc2-header-current-arg">{headerArg}</code>}
+                      <span className="tc2-live-verb">{headerAction.verb}</span>
+                      {headerAction.file && (
+                        <FileChip path={headerAction.file} showDir={false} isDir={headerAction.fileIsDir || undefined} />
+                      )}
+                      {!headerAction.file && headerAction.text && (
+                        <span className="tc2-live-target" title={headerAction.text}>
+                          {truncate(headerAction.text, 46)}
+                        </span>
+                      )}
                     </span>
-                  ) : <span className="tc2-header-title">Агент работает</span>}
-                  {currentRunningIter && <LiveTimer startTime={runStartTime} />}
+                  ) : <span className="tc2-live-verb">Думаю…</span>}
+                  <LiveTimer startTime={runStartTime} />
                 </>
               : (() => {
-                  // «Выполнено за 22с · 3 действия» — одной фразой вместо
-                  // бейджа-счётчика + отдельного бейджа с часами: строка короче
-                  // и читается как итог работы, а не как набор индикаторов.
-                  const plural = totalDone === 1 ? 'действие' : totalDone < 5 ? 'действия' : 'действий'
+                  // Итог одной фразой: «Работал 48 с · 16 действий».
+                  const n = totalDone || actionCount
                   return (
                     <span className="tc2-header-title tc2-header-title--done">
-                      {elapsedMs != null ? `Выполнено за ${formatDoneDuration(elapsedMs)}` : 'Выполнено'}
+                      {elapsedMs != null ? `Работал ${formatDoneDuration(elapsedMs)}` : 'Работа'}
                       <span className="tc2-header-dot"> · </span>
-                      <span className={hasFailed ? 'tc2-header-count tc2-header-count--fail' : 'tc2-header-count'}>
-                        {totalDone} {plural}
+                      <span className="tc2-header-count">
+                        {n} {plural(n, 'действие', 'действия', 'действий')}
                       </span>
                       {hasFailed && (
-                        <span className="tc2-status-badge tc2-status-badge--fail tc2-header-fail-badge">
-                          {failedCount}
-                        </span>
+                        <>
+                          <span className="tc2-header-dot"> · </span>
+                          <span className="tc2-header-count tc2-header-count--fail">
+                            {failedCount} {plural(failedCount, 'ошибка', 'ошибки', 'ошибок')}
+                          </span>
+                        </>
                       )}
                     </span>
                   )
                 })()
           }
           {/* Часы-бейдж нужны только для блоков с внешним label (там нет
-              фразы «Выполнено за …» в заголовке). */}
+              фразы «Работал …» в заголовке). */}
           {label && elapsedStr && !liveMode && (
             <span className="tc2-elapsed-badge">
               <AppIcon name="clock" size="xs" />
@@ -1826,8 +1746,6 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
             </span>
           )}
         </div>
-
-        <ToolChips chipGroups={chipGroups} isRunning={liveMode} toolsStr={toolsStr} />
       </div>
 
 
@@ -1843,8 +1761,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                 Показать ещё {Math.min(ITERS_CHUNK, hiddenCount)} из {hiddenCount} предыдущих действий
               </button>
             )}
-            {visibleChain.map((entry, vIdx) => {
-              const isLastVisible = vIdx === visibleChain.length - 1
+            {visibleChain.map((entry) => {
               // Рассуждение — строкой ленты (Think внутри окна хода работы).
               if (entry.kind === 'thinking') {
                 return (
@@ -1891,7 +1808,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                     // ключ ремонтировал GroupBlock при сдвиге окна видимых
                     // итераций → раскрытая группа схлопывалась.
                     key={entry.key}
-                    group={{ type: 'group', meta: entry.meta, iters: entry.iters }}
+                    group={{ type: 'group', summary: entry.group, iters: entry.iters }}
                     mode={mode}
                     workdir={workdir}
                   />
@@ -1910,7 +1827,6 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                 <Fragment key={iter.id}>
                   <IterationBlock
                     iter={iter}
-                    isLast={isLastVisible}
                     isRunning={!!isRunning}
                     mode={mode}
                     liveSessionId={runCmdActive && iter.call.toolName === 'run_command' && !iter.result ? runCmdSessionId : undefined}
@@ -1925,31 +1841,17 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
             {/* Пульс — ждём следующего тула. При наличии live-thinking не нужен:
                 строку «Думаю…» заменяет сам блок рассуждения ниже. */}
             {isRunning && iters.length > 0 && iters[iters.length - 1].result && !liveThinking && (
-              <div className="tc2-iter">
-                <div className="tc2-rail">
-                  <div className="tc2-dot tc2-dot--thinking" />
-                </div>
-                <div className="tc2-iter-body">
-                  <div className="tc2-thinking-row">
-                    <span className="tc2-spinner" />
-                    <span className="tc2-thinking-label">Думаю…</span>
-                  </div>
-                </div>
+              <div className="tc2-think-row">
+                <span className="tc2-spinner" />
+                <span className="tc2-thinking-label">Думаю…</span>
               </div>
             )}
 
             {/* Старт — нет тулов ещё */}
             {isRunning && iters.length === 0 && !liveThinking && (
-              <div className="tc2-iter">
-                <div className="tc2-rail">
-                  <div className="tc2-dot tc2-dot--thinking" />
-                </div>
-                <div className="tc2-iter-body">
-                  <div className="tc2-thinking-row">
-                    <span className="tc2-spinner" />
-                    <span className="tc2-thinking-label">Анализирую задачу…</span>
-                  </div>
-                </div>
+              <div className="tc2-think-row">
+                <span className="tc2-spinner" />
+                <span className="tc2-thinking-label">Анализирую задачу…</span>
               </div>
             )}
 
@@ -1969,14 +1871,6 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
             )}
           </div>
         </div>
-        {/* Пользователь прокрутил вверх читать — автоскролл отпущен.
-            Кнопка возвращает к хвосту и снова прилипает. */}
-        {showJumpButton && !collapsed && liveMode && (
-          <button className="tc2-jump-down" onClick={jumpToBottom} title="К последним действиям">
-            <AppIcon name="chevronDown" size="xs" />
-            <span>к последним</span>
-          </button>
-        )}
       </div>
     </div>
   )
