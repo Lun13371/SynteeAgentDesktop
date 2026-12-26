@@ -119,6 +119,15 @@ function isHeavyMessageWindow(msgs: readonly Message[]): boolean {
   return chars > 2000
 }
 
+/** Совпадает ли отрисованная лента с ожидаемой: по ссылке или по крайним
+ *  сообщениям (id уникальны). Ссылка — быстрый путь; крайние id — страховка на
+ *  случай, если стор успел заменить массив (patchMessage/finalize) до коммита. */
+function sameMessageList(a: readonly Message[], b: readonly Message[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length || a.length === 0) return false
+  return a[0].id === b[0].id && a[a.length - 1].id === b[b.length - 1].id
+}
+
 // ── Module-level empty константы для узких live-селекторов ──────────────
 // setLiveState делает { ...prev, ...partial } — при text-флаше (50мс)
 // меняется только text, остальные поля сохраняют ссылки. Селекторы
@@ -355,7 +364,13 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   // selectChat проверяет, что её не перебили, — иначе поздний await
   // вернул бы UI на уже покинутый чат и снял вуаль поверх чужого контента.
   const chatSwitchSeqRef = useRef(0)
-  const isInitialScrollRef = useRef(true)
+  // ── Первичное позиционирование ленты при переключении чата ────────────────
+  // { chatId, messages } — ждём коммит ИМЕННО этих сообщений и только тогда
+  // прыгаем в низ (+ движок удерживает низ, пока виртуализатор перемеряет
+  // ряды). Раньше прыжок делался прямо в selectChat — по ленте ЕЩЁ старого
+  // чата, а новый открывался с унаследованным scrollTop: в длинном чате это
+  // середина, и автоскролл «доезжал» только если шёл стрим.
+  const pendingPinRef = useRef<{ chatId: string; messages: Message[] } | null>(null)
   // Guard: при manual /compact ленту применяет сам invoke (setMessages с
   // результатом), поэтому слушатель CHAT_COMPACTED не должен перезагружать
   // окно сообщений. Привязан к chatId: глобальный флаг глушил перезагрузку
@@ -829,7 +844,8 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
       // после СЛЕДУЮЩЕГО (например, фонового) сжатия в этом чате.
       if (manualCompactJustDoneRef.current?.chatId === d.chatId) {
         manualCompactJustDoneRef.current = null
-        isInitialScrollRef.current = true
+        // pinAutoscroll(true) — прыжок в низ + окно удержания низа в движке,
+        // пока виртуализатор перемеряет ряды перечитанной ленты.
         requestAnimationFrame(() => pinAutoscroll(true))
         window.syntee.context.calculate(d.chatId).catch(() => {})
         return
@@ -843,11 +859,10 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
         // выше, не выдёргиваем его к низу — окно истории заменяется, но
         // scrollTop остаётся где был.
         const wasPinned = pinnedRef.current
+        // Прыжок в низ — только после коммита новой ленты (pinOnCommit),
+        // иначе он случится по старому окну сообщений.
+        if (wasPinned) pinOnCommit(d.chatId, res.messages)
         setMessagesWindow(d.chatId, res.messages, res.hasMore)
-        if (wasPinned) {
-          isInitialScrollRef.current = true
-          requestAnimationFrame(() => pinAutoscroll(true))
-        }
         if (isLightCleanup) {
           const k = (n: number) => n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n)
           toast(`Результаты инструментов очищены — освобождено ~${k(lightSaved)} токенов`, 'info')
@@ -1566,22 +1581,29 @@ const chatId = compactingCurrentChatIdRef.current
     return () => ro.disconnect()
   }, [])
 
-  // Первый скролл при открытии чата — мгновенно к низу + прилип. Дальнейшее
-  // следование за ростом контента (токены, тулы, todo) делает rAF-loop
-  // движка автоскролла — отдельные эффекты/RO не нужны.
-  useEffect(() => {
-    if (isLoadingMessages || displayMessages.length === 0) return
-    if (isInitialScrollRef.current) {
-      requestAnimationFrame(() => { pinAutoscroll(true); isInitialScrollRef.current = false })
-    }
-    // currentChatId в deps обязателен: окно истории почти всегда ровно 50
-    // сообщений (или вся короткая история), поэтому при переключении между
-    // двумя чатами длина ленты ЧАСТО НЕ МЕНЯЕТСЯ. Без currentChatId эффект
-    // не перезапускался → новый чат открывался с сохранённым scrollTop
-    // предыдущего (середина ленты вместо низа).
-    // В deps именно messages.length, а не displayMessages.length: displayMessages
-    // объявлен НИЖЕ по коду, его чтение в массиве зависимостей — TDZ.
-  }, [messages.length, isTyping, isLoadingMessages, isCompactingHere, pinAutoscroll, currentChatId])
+  // ── Первичное позиционирование ленты ─────────────────────────────────────
+  // pinOnCommit: запомнить, что после коммита ИМЕННО этих сообщений ленту надо
+  // поставить в низ. Сам прыжок делает эффект ниже — в useLayoutEffect, до
+  // отрисовки кадра, поэтому пользователь не видит никакого движения ленты.
+  const pinOnCommit = useCallback((chatId: string, msgs: Message[]) => {
+    pendingPinRef.current = { chatId, messages: msgs }
+  }, [])
+
+  // Как только в DOM попали сообщения ЦЕЛЕВОГО чата — прыжок в низ + окно
+  // удержания низа движка (пока виртуализатор перемеряет ряды). Раньше прыжок
+  // делался до подмены сообщений (по ленте старого чата), а новый длинный чат
+  // открывался с унаследованным scrollTop: в середине, и автоскролл «доезжал»
+  // только при активном стриме.
+  useLayoutEffect(() => {
+    const pending = pendingPinRef.current
+    if (!pending) return
+    // Переключение уже отменено (кликнули другой чат) — заявка протухла.
+    if (!currentChatId || currentChatId !== pending.chatId) { pendingPinRef.current = null; return }
+    if (isLoadingMessages) return                     // окно ещё грузится (вуаль/скелетон)
+    if (!sameMessageList(messages, pending.messages)) return   // ещё лента предыдущего чата
+    pendingPinRef.current = null
+    pinAutoscroll(true)
+  }, [messages, currentChatId, isLoadingMessages, pinAutoscroll])
 
   // ── Индикатор переключения чата: показать / убрать ──────────────────────
   // showVeil монтирует индикатор и сразу же отдаёт кадр браузеру: fade-in
@@ -1629,8 +1651,10 @@ const chatId = compactingCurrentChatIdRef.current
     // вуаль не нужна — маскировать нечего, и лишний кадр задержки ни к чему.
     const hadChat = !!st0.currentChatId
 
-    isInitialScrollRef.current = true
-    pinAutoscroll(true)
+    // НЕ прыгаем в низ здесь: лента ещё показывает сообщения старого чата, и
+    // прыжок увёл бы в низ именно её, а новый чат открылся бы с унаследованным
+    // scrollTop. Прыжок делает pinOnCommit + useLayoutEffect эффект — ровно
+    // после коммита сообщений целевого чата.
     // Сбрасываем unread-бейдж этого чата (пользователь его увидел)
     markChatRead(id)
 
@@ -1665,6 +1689,7 @@ const chatId = compactingCurrentChatIdRef.current
     // и не блокируют первый рендер. Раньше 2 последовательных IPC-раунда
     // (getLiveState → getQueue) стояли ДО проверки кеша → скелетон на 120мс+.
     if (cached) {
+      pinOnCommit(id, cached.messages)
       setMessagesWindow(id, cached.messages, cached.hasOlder)
       // Запускаем 3 фоновых IPC параллельно (не блокируют рендер):
       void Promise.all([
@@ -1691,11 +1716,8 @@ const chatId = compactingCurrentChatIdRef.current
           const cachedLastId = c?.messages.length ? c.messages[c.messages.length - 1].id : null
           const freshLastId = r.messages.length ? r.messages[r.messages.length - 1].id : null
           if (cachedLastId !== freshLastId) {
+            if (isCurrent) pinOnCommit(id, r.messages)
             setMessagesWindow(id, r.messages, r.hasMore)
-            if (isCurrent) {
-              isInitialScrollRef.current = true
-              requestAnimationFrame(() => pinAutoscroll(true))
-            }
           } else if (isCurrent && st.hasOlderMessages !== r.hasMore) {
             setHasOlderMessages(r.hasMore)
           }
@@ -1728,6 +1750,8 @@ const chatId = compactingCurrentChatIdRef.current
       // Race-guard: пока шли await'ы, пользователь мог кликнуть другой чат.
       // cleanup в finally всё равно отработает — isLoadingMessages не залипнет.
       if (useChatStore.getState().currentChatId === id) {
+        // Прыжок в низ — после коммита именно этой ленты (см. pinOnCommit).
+        pinOnCommit(id, res.messages)
         setMessagesWindow(id, res.messages, res.hasMore)
       }
     } catch {
@@ -1742,7 +1766,7 @@ const chatId = compactingCurrentChatIdRef.current
       if (seq === chatSwitchSeqRef.current) hideVeil()
     }
     // Deps: все используемые значения — стабильные store-actions/useCallback'и.
-  }, [setCurrentChat, markChatRead, setMessagesWindow, setHasOlderMessages, pinAutoscroll, showVeil, hideVeil])
+  }, [setCurrentChat, markChatRead, setMessagesWindow, setHasOlderMessages, pinOnCommit, showVeil, hideVeil])
 
   const createNewChat = useCallback(async (projectId?: string) => {
     let pid = projectId ?? activeProjectId
@@ -1771,7 +1795,6 @@ const chatId = compactingCurrentChatIdRef.current
     setCurrentChat(chat.id)
     setMessages([])
     pinAutoscroll()
-    isInitialScrollRef.current = true
   }, [activeProjectId, isIncognito, activeMode, setProjects, setActiveProject, setChats, setCurrentChat, setMessages, pinAutoscroll])
 
   const createNewProject = useCallback(async (mode: 'empty' | 'existing' = 'existing') => {
@@ -1798,7 +1821,6 @@ const chatId = compactingCurrentChatIdRef.current
     setCurrentChat(chat.id)
     setMessages([])
     pinAutoscroll()
-    isInitialScrollRef.current = true
   }, [isIncognito, activeMode, setChats, setCurrentChat, setMessages, pinAutoscroll])
 
   /**
@@ -1822,7 +1844,6 @@ const chatId = compactingCurrentChatIdRef.current
     addMessage(userMsg)
     initChatSend(chatId)
     pinAutoscroll()
-    isInitialScrollRef.current = true
   }, [setProjects, setActiveProject, setChats, setCurrentChat, setMessages, addMessage, pinAutoscroll])
 
   // ── Вкладки чатов в шапке ──

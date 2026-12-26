@@ -45,6 +45,10 @@ export interface ScrollEngineOptions {
 const KEY_SCROLL = new Set(['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' '])
 /** Сколько раз пробуем прикрепиться, если контейнер ещё не смонтирован. */
 const MAX_ATTACH_ATTEMPTS = 40
+/** Сколько низ должен простоять неподвижно, чтобы окно удержания закрылось. */
+const STICK_SETTLE_MS = 220
+/** Жёсткий предел продления окна удержания низа (перемеры виртуализатора). */
+const STICK_MAX_MS = 5000
 
 export class ScrollEngine {
   private opts: ScrollEngineOptions
@@ -69,7 +73,13 @@ export class ScrollEngine {
 
   private gestureAt = 0
   private pointerDown = false
+  /** Окно удержания низа: после прыжка/первичного позиционирования низ держится
+   *  МГНОВЕННО (без капа шага), пока виртуализатор перемеряет ряды и высота
+   *  ленты «плывёт». `stickUntil` продлевается, пока низ не устоится,
+   *  `stickMaxUntil` — жёсткий предел, `stickSettleAt` — когда низ встал. */
   private stickUntil = 0
+  private stickMaxUntil = 0
+  private stickSettleAt = 0
   private navUntil = 0
   private anchor: ReadingAnchor | null = null
   private touchY: number | null = null
@@ -106,6 +116,32 @@ export class ScrollEngine {
     const preset = this.preset
     if (!preset.buttonEnabled) return false
     return this.opts.buttonEnabled !== false
+  }
+
+  // ── Удержание низа ───────────────────────────────────────────────────────
+
+  /** Завести окно удержания низа (прыжок/первичное позиционирование ленты). */
+  private armStick(): void {
+    const now = performance.now()
+    this.stickUntil = now + this.preset.stickMs
+    this.stickMaxUntil = now + STICK_MAX_MS
+    this.stickSettleAt = 0
+  }
+
+  /** Продлить окно, пока геометрия «плывёт» (но не дальше жёсткого предела). */
+  private extendStick(now: number): void {
+    if (this.preset.stickMs <= 0) return
+    this.stickUntil = Math.min(now + this.preset.stickMs, this.stickMaxUntil)
+  }
+
+  private stickActive(now = performance.now()): boolean {
+    return this.preset.stickMs > 0 && now < this.stickUntil && now < this.stickMaxUntil
+  }
+
+  private releaseStick(): void {
+    this.stickUntil = 0
+    this.stickMaxUntil = 0
+    this.stickSettleAt = 0
   }
 
   // ── Жизненный цикл ───────────────────────────────────────────────────────
@@ -161,6 +197,7 @@ export class ScrollEngine {
     this.releaseListeners()
     this.stopLoop()
     this.cancelShow()
+    this.releaseStick()
     if (this.layoutRaf !== null) { cancelAnimationFrame(this.layoutRaf); this.layoutRaf = null }
     if (this.scrollRaf !== null) { cancelAnimationFrame(this.scrollRaf); this.scrollRaf = null }
     if (this.attachTimer !== null) { clearTimeout(this.attachTimer); this.attachTimer = null }
@@ -238,7 +275,7 @@ export class ScrollEngine {
     const gate = this.followAllowed()
     if (instant || !gate) {
       this.jumpToBottom()
-      this.stickUntil = performance.now() + this.preset.stickMs
+      this.armStick()
     }
     this.startLoop()
   }
@@ -247,7 +284,7 @@ export class ScrollEngine {
   unpin(): void {
     if (this._state === 'reading') return
     this._state = 'reading'
-    this.stickUntil = 0
+    this.releaseStick()
     this.stopLoop()
     this.capture()
     this.updateButton()
@@ -257,7 +294,7 @@ export class ScrollEngine {
   beginNavigate(): void {
     this._state = 'navigating'
     this.anchor = null
-    this.stickUntil = 0
+    this.releaseStick()
     this.stopLoop()
     this.navUntil = performance.now() + this.preset.navSuppressMs
     this.cancelShow()
@@ -301,6 +338,9 @@ export class ScrollEngine {
     // Жест внутри вложенной области (терминал, reasoning, тело тула) — не наш.
     if (wheelConsumedByNested(target, el, deltaY)) return
     this.gestureAt = performance.now()
+    // Пользователь взялся за колесо — окно удержания низа закрываем: дальше
+    // его намерение важнее (вверх — чтение, вниз — обычный follow-догон).
+    this.releaseStick()
     const m = readMetrics(el)
     if (deltaY < 0) {
       if (this._state !== 'reading') this.unpin()
@@ -319,6 +359,7 @@ export class ScrollEngine {
     this.gestureAt = performance.now()
     if (button !== 0 && button !== 1) return
     this.pointerDown = true
+    this.releaseStick()
     if (this._state === 'reading' && !this.anchor) this.capture()
     if (button === 1) this.unpin()
   }
@@ -326,6 +367,7 @@ export class ScrollEngine {
   touchStartIntent(clientY: number | null): void {
     this.gestureAt = performance.now()
     this.touchY = clientY
+    this.releaseStick()
     if (this._state === 'reading' && !this.anchor) this.capture()
   }
 
@@ -385,6 +427,7 @@ export class ScrollEngine {
     const target = e.target as Node | null
     if (!target || !(el === target || el.contains(target))) return
     this.gestureAt = performance.now()
+    this.releaseStick()
     if (this._state === 'reading') this.capture()
   }
 
@@ -400,7 +443,12 @@ export class ScrollEngine {
     const el = this.el
     if (!el) return
     const preset = this.preset
-    this.opts.onScroll?.()
+    const now = performance.now()
+    const stick = this.stickActive(now)
+    // В окне удержания низа scroll-события идут от перемеров виртуализатора:
+    // при переключении чата лента стартует с scrollTop≈0/сжатой высоты, и
+    // догрузка старых сообщений у верха тут не нужна (лишняя страница истории).
+    if (!stick) this.opts.onScroll?.()
 
     const m = readMetrics(el)
     const prevTop = this.lastTop
@@ -409,7 +457,6 @@ export class ScrollEngine {
     this.lastHeight = m.scrollHeight
 
     const shrank = m.scrollHeight < prevHeight - 1
-    const now = performance.now()
     const userActive = now - this.gestureAt < preset.gestureWindowMs || this.pointerDown
     const movedDown = m.scrollTop > prevTop + 0.5
     const movedUp = m.scrollTop < prevTop - 2
@@ -450,7 +497,18 @@ export class ScrollEngine {
 
     // ── Прилипли к низу ───────────────────────────────────────────────────
     // Движение вверх не из-за сжатия контента — пользователь ушёл читать.
+    // Но в окне удержания низа (первичное позиционирование ленты) это не
+    // пользователь, а перемеры виртуализатора: высота ленты уточнилась, и
+    // scrollTop отклонился от низа. Возвращаем низ и продлеваем окно.
     if (movedUp && !shrank) {
+      if (stick) {
+        this.jumpToBottom()
+        this.stickSettleAt = 0
+        this.extendStick(now)
+        this.updateButton()
+        this.startLoop()
+        return
+      }
       this.unpin()
       return
     }
@@ -469,8 +527,17 @@ export class ScrollEngine {
 
     if (this._state === 'follow') {
       if (m.distance <= 0.5) return
-      const stick = performance.now() < this.stickUntil
-      if (!stick && !this.followAllowed()) {
+      const now = performance.now()
+      if (this.stickActive(now)) {
+        // Удержание низа: содержимое выросло (виртуализатор перемерил ряды) —
+        // прыгаем в низ мгновенно и продлеваем окно, пока высота не устоится.
+        this.jumpToBottom()
+        this.stickSettleAt = 0
+        this.extendStick(now)
+        this.startLoop()
+        return
+      }
+      if (!this.followAllowed()) {
         // Автодоводка выключена (idle) — просто держим низ, без анимации.
         this.jumpToBottom()
         return
@@ -490,9 +557,9 @@ export class ScrollEngine {
   private startLoop(): void {
     if (this.rafId !== null || this._state !== 'follow') return
     if (!this.el) return
-    const stick = performance.now() < this.stickUntil
-    if (!stick && !this.followAllowed()) return
-    this.lastFrameAt = performance.now()
+    const now = performance.now()
+    if (!this.stickActive(now) && !this.followAllowed()) return
+    this.lastFrameAt = now
     this.rafId = requestAnimationFrame(this.tick)
   }
 
@@ -508,15 +575,39 @@ export class ScrollEngine {
     const el = this.el
     if (!el || this._state !== 'follow') return
     const now = performance.now()
-    const stick = now < this.stickUntil
+    const stick = this.stickActive(now)
     if (!stick && !this.followAllowed()) return
 
     const m = readMetrics(el)
+    if (stick) {
+      // Удержание низа (первичное позиционирование ленты / прыжок): держим низ
+      // МГНОВЕННО, без капа шага. Пока виртуализатор перемеряет ряды, высота
+      // ленты растёт/сжимается, и плавный догон (maxStepPx за кадр) за ней не
+      // успевает — лента оставалась где-то в середине чата.
+      if (m.distance > 0.5) {
+        this.jumpToBottom()
+        this.stickSettleAt = 0
+        this.extendStick(now)
+        this.rafId = requestAnimationFrame(this.tick)
+        return
+      }
+      this.lastTop = el.scrollTop
+      this.lastHeight = m.scrollHeight
+      // Низ встал — окно закрываем после короткой паузы (перемеры идут
+      // асинхронно, и следующий кадр может снова увести scrollTop вверх).
+      if (this.stickSettleAt === 0) this.stickSettleAt = now
+      if (now - this.stickSettleAt >= STICK_SETTLE_MS) {
+        this.releaseStick()
+        if (this.followAllowed()) this.rafId = requestAnimationFrame(this.tick)
+        return
+      }
+      this.rafId = requestAnimationFrame(this.tick)
+      return
+    }
+
     if (m.distance <= 0.5) {
       this.lastTop = el.scrollTop
       this.lastHeight = m.scrollHeight
-      // В окне «липкого низа» ждём перемеров виртуализатора.
-      if (stick) this.rafId = requestAnimationFrame(this.tick)
       return
     }
 
