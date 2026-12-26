@@ -808,6 +808,11 @@ const synteeAPI = {
     setVerificationCommand: (id: string, command: string | null) => ipcRenderer.invoke('projects:setVerificationCommand', id, command),
     setContextFiles: (id: string, files: string[], autoDiscover: boolean, disabledDiscoveryFiles?: string[]) => ipcRenderer.invoke('projects:setContextFiles', id, files, autoDiscover, disabledDiscoveryFiles),
     setAppearance: (id: string, color: string, icon: string) => ipcRenderer.invoke('projects:setAppearance', id, color, icon),
+    // Батч-статусы для сайдбара: доступность папки + память + карта кода.
+    getStatuses: () => ipcRenderer.invoke('projects:getStatuses') as Promise<import('../shared/types').ProjectStatus[]>,
+    getStatus: (id: string) => ipcRenderer.invoke('projects:getStatus', id) as Promise<import('../shared/types').ProjectStatus | null>,
+    // Перепривязка проекта к другой папке (переезд/переименование каталога).
+    setWorkdir: (id: string, workdir: string) => ipcRenderer.invoke('projects:setWorkdir', id, workdir) as Promise<import('../shared/types').ProjectRelinkResult>,
   },
 
   // Extensions — активация проекта для авто-детекта MCP/skills

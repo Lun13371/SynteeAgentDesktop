@@ -720,6 +720,9 @@ declare const synteeAPI: {
         setVerificationCommand: (id: string, command: string | null) => Promise<any>;
         setContextFiles: (id: string, files: string[], autoDiscover: boolean, disabledDiscoveryFiles?: string[]) => Promise<any>;
         setAppearance: (id: string, color: string, icon: string) => Promise<any>;
+        getStatuses: () => Promise<import("../shared/types").ProjectStatus[]>;
+        getStatus: (id: string) => Promise<import("../shared/types").ProjectStatus | null>;
+        setWorkdir: (id: string, workdir: string) => Promise<import("../shared/types").ProjectRelinkResult>;
     };
     extensions: {
         setActiveProject: (projectId: string | null) => Promise<any>;

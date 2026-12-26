@@ -65,6 +65,26 @@ export function setProjectAppearance(id: string, color: string, icon: string): v
   getDB().prepare('UPDATE projects SET color = ?, icon = ? WHERE id = ?').run(color, icon, id)
 }
 
+/**
+ * Перепривязка проекта к другой папке (папку удалили/переименовали/перенесли).
+ *
+ * Чаты хранят workdir денормализованно (кэш из projects) — обновляем и их,
+ * иначе инструменты агента продолжат работать в старом, уже несуществующем
+ * каталоге. projectContext: undefined — оставить прежний, null — сбросить
+ * (контекст старой папки после переезда заведомо неверен).
+ */
+export function setProjectWorkdir(id: string, workdir: string, projectContext?: string | null): void {
+  const db = getDB()
+  db.transaction(() => {
+    if (projectContext === undefined) {
+      db.prepare('UPDATE projects SET workdir = ? WHERE id = ?').run(workdir, id)
+    } else {
+      db.prepare('UPDATE projects SET workdir = ?, project_context = ? WHERE id = ?').run(workdir, projectContext, id)
+    }
+    db.prepare('UPDATE chats SET workdir = ? WHERE project_id = ?').run(workdir, id)
+  })()
+}
+
 export function deleteProject(id: string, deleteChats = false): void {
   const db = getDB()
   db.transaction(() => {

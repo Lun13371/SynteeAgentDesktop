@@ -9,6 +9,8 @@ import IconButton from '../../ui/IconButton/IconButton'
 import ChatContextMenu, { type ContextMenuPos } from '../../ui/ChatContextMenu/ChatContextMenu'
 import ExtensionsPopover from '../../ui/ExtensionsPopover/ExtensionsPopover'
 import { ProjectSettingsModal } from '../../ui/ProjectSettingsModal/ProjectSettingsModal'
+import { ProjectInfoCard, ProjectStatusRow, useProjectStatuses } from './ProjectHealth'
+import { useSettingsStore } from '../../../store/settings.store'
 import ShareChatModal from '../../ui/ShareChatModal/ShareChatModal'
 import ChatImportDialog from '../../ui/ChatImportDialog/ChatImportDialog'
 import ChatExportDialog from '../../ui/ChatExportDialog/ChatExportDialog'
@@ -151,6 +153,10 @@ function dateGroup(ts: number): DateGroupKey {
 // переживает перезапуск приложения. По умолчанию — раскрытая форма.
 const RAIL_KEY = 'syntee:sidebarRail'
 
+// Задержка появления hover-карточки проекта: быстрое проведение мыши по
+// списку не должно открывать панели.
+const HEALTH_CARD_DELAY = 260
+
 // Персист галочки «включать вложения» для переносимого экспорта (.syntee-chat).
 // Значение по умолчанию — включено; '0' = пользователь выключил.
 const TRANSFER_ATTACHMENTS_KEY = 'syntee:chatTransferIncludeAttachments'
@@ -240,6 +246,14 @@ function Sidebar({
   const runStatusByChat = useChatStore(s => s.runStatusByChat)
   const unreadStatusByChat = useChatStore(s => s.unreadStatusByChat)
   const dropChatState = useChatStore(s => s.dropChatState)
+
+  // ── Состояние проектов (папка / память / карта) ──
+  // Один батч-IPC + поллинг: строка статуса и hover-карточка должны показывать
+  // реальное положение дел, а не сохранённый в БД путь.
+  const memoryEnabled = useSettingsStore(s => s.get<boolean>('memoryEnabled', true))
+  const projectMemoryEnabled = useSettingsStore(s => s.get<boolean>('projectMemoryEnabled', true))
+  const memoryChipEnabled = memoryEnabled && projectMemoryEnabled
+  const { statuses, refresh: refreshProjectStatus } = useProjectStatuses(projects)
 
   // Ref для chats чтобы chat:renamed effect не ре-подписывался при каждом
   // изменении chats (после каждого ответа setChats(all) → новый ref →
@@ -887,6 +901,77 @@ function Sidebar({
     window.syntee.shell.openPath(project.workdir)
   }
 
+  // ── Hover-карточка состояния проекта ──
+  // Открывается с задержкой по наведению на заголовок проекта и закрывается
+  // с задержкой, чтобы курсор успевал перейти на саму карточку (она в портале).
+  const [healthCard, setHealthCard] = useState<{ projectId: string; anchor: { top: number; left: number } } | null>(null)
+  const healthOpenT = useRef<number | null>(null)
+  const healthCloseT = useRef<number | null>(null)
+
+  const cancelHealthOpen = () => {
+    if (healthOpenT.current) { clearTimeout(healthOpenT.current); healthOpenT.current = null }
+  }
+
+  const openHealthCard = (project: Project, el: HTMLElement) => {
+    if (healthCloseT.current) { clearTimeout(healthCloseT.current); healthCloseT.current = null }
+    cancelHealthOpen()
+    healthOpenT.current = window.setTimeout(() => {
+      healthOpenT.current = null
+      const rect = el.getBoundingClientRect()
+      setHealthCard({ projectId: project.id, anchor: { top: rect.top, left: rect.right + 8 } })
+    }, HEALTH_CARD_DELAY)
+  }
+
+  const keepHealthCard = () => {
+    if (healthCloseT.current) { clearTimeout(healthCloseT.current); healthCloseT.current = null }
+  }
+
+  const scheduleHealthClose = () => {
+    cancelHealthOpen()
+    if (healthCloseT.current) clearTimeout(healthCloseT.current)
+    healthCloseT.current = window.setTimeout(() => {
+      healthCloseT.current = null
+      setHealthCard(null)
+    }, 180)
+  }
+
+  useEffect(() => () => {
+    if (healthOpenT.current) clearTimeout(healthOpenT.current)
+    if (healthCloseT.current) clearTimeout(healthCloseT.current)
+  }, [])
+
+  /** Клик по чипу памяти → страница памяти с уже выбранным проектом. */
+  const openProjectMemory = (project: Project) => {
+    setHealthCard(null)
+    useNavStore.getState().openMemory(project.id)
+  }
+
+  /**
+   * Восстановление привязки: папку удалили/переименовали/перенесли.
+   * Чаты, память и настройки остаются — меняется только workdir.
+   */
+  const handleProjectRelink = async (project: Project) => {
+    setHealthCard(null)
+    const workdir = await window.syntee.projects.pickWorkdir() as string | null
+    if (!workdir) return
+    const res = await window.syntee.projects.setWorkdir(project.id, workdir)
+    if (!res?.success) {
+      useToast.getState().add(res?.error ?? 'Не удалось привязать проект к папке', 'error')
+      return
+    }
+    const updated = await window.syntee.projects.getAll() as Project[]
+    onProjectsUpdate?.(updated)
+    // workdir чатов денормализован из проекта — перечитываем список чатов.
+    const allChats = await window.syntee.chat.getAll() as Chat[]
+    onChatsUpdate?.(allChats)
+    refreshProjectStatus(project.id)
+    useToast.getState().add(`Проект «${project.name}» привязан к папке`, 'success')
+  }
+
+  const handleProjectRecheck = (project: Project) => {
+    refreshProjectStatus(project.id)
+  }
+
   const handleEditVerifyCmd = (project: Project) => {
     setEditingVerifyCmdId(project.id); setVerifyCmdVal(project.verificationCommand ?? '')
   }
@@ -1000,12 +1085,23 @@ function Sidebar({
     const items = projectChats(project)
     const isCollapsed = collapsedProjects.has(project.id)
     const isActive = activeProjectId === project.id
+    const status = statuses[project.id]
+    // Сколько чатов проекта работает прямо сейчас — вторая строка статуса.
+    const runningChats = items.filter(c => {
+      const s = runStatusByChat[c.id]?.status
+      return s === 'running' || s === 'queued' || s === 'compacting'
+    }).length
     return (
       <div key={project.id} className={`sidebar-project ${isActive ? 'sidebar-project--active' : ''}`}>
+        {/* Липкая шапка проекта: при прокрутке длинного списка чатов папка
+            остаётся наверху, а чаты уходят под полупрозрачную шторку. */}
+        <div className="sidebar-project-head">
         <motion.div
           className="sidebar-project-header"
           onClick={() => onSelectProject?.(project.id)}
           onContextMenu={e => handleProjectCtx(e, project)}
+          onMouseEnter={(e) => openHealthCard(project, e.currentTarget)}
+          onMouseLeave={scheduleHealthClose}
           whileHover={{ scale: 1.01 }}
           whileTap={{ scale: 0.99 }}
           transition={springHover}
@@ -1058,6 +1154,18 @@ function Sidebar({
             <AppIcon name="plus" size="xs" />
           </motion.button>
         </motion.div>
+        {/* Строка состояния: папка + память + активность. Видна всегда —
+            именно она отвечает на вопрос «что с этим проектом». */}
+        <ProjectStatusRow
+          status={status}
+          memoryEnabled={memoryChipEnabled}
+          runningChats={runningChats}
+          onOpenMemory={() => openProjectMemory(project)}
+          onFixFolder={() => { void handleProjectRelink(project) }}
+          onMouseEnter={keepHealthCard}
+          onMouseLeave={scheduleHealthClose}
+        />
+        </div>{/* /.sidebar-project-head */}
         {/* Инлайн-редактор команды проверки — открывается из контекстного
             меню проекта. Статичное отображение убрано ради компактности. */}
         {editingVerifyCmdId === project.id ? (
@@ -1094,6 +1202,10 @@ function Sidebar({
       </div>
     )
   }
+
+  // Проект и его чаты для hover-карточки (проект мог исчезнуть — тогда null).
+  const healthProject = healthCard ? projects.find(p => p.id === healthCard.projectId) ?? null : null
+  const healthChats = healthProject ? projectChats(healthProject) : []
 
   const hasAnyChats = chats.filter(c => !c.isArchived && matchesProjectFilter(c)).length > 0
 
@@ -1220,6 +1332,7 @@ function Sidebar({
                 Скрываем, если пользователь скрыл «Без проекта» в фильтрах. */}
             {!hiddenProjects.has('__noproject__') && noProjectChats.length > 0 && (
               <div className="sidebar-project sidebar-project--noproject">
+                <div className="sidebar-project-head">
                 <motion.div
                   className="sidebar-project-header"
                   onClick={() => onSelectProject?.(null)}
@@ -1242,6 +1355,7 @@ function Sidebar({
                     <span className="sidebar-project-count">{noProjectChats.length}</span>
                   )}
                 </motion.div>
+                </div>{/* /.sidebar-project-head */}
                 <AnimatePresence initial={false}>
                   {!collapsedProjects.has('__noproject__') && (
                     <motion.div
@@ -1358,6 +1472,33 @@ function Sidebar({
         onSaved={(updated) => {
           onProjectsUpdate?.(projects.map(p => p.id === updated.id ? { ...p, ...updated } : p))
         }}
+      />
+
+      {/* Hover-карточка состояния проекта. Смонтирована всегда — AnimatePresence
+          внутри проигрывает exit-анимацию при закрытии. */}
+      <ProjectInfoCard
+        open={!!healthCard && !!healthProject}
+        project={healthProject}
+        status={healthCard ? statuses[healthCard.projectId] : undefined}
+        chats={healthChats}
+        memoryEnabled={memoryChipEnabled}
+        anchor={healthCard?.anchor ?? null}
+        onOpenFolder={() => { if (healthProject) handleProjectOpenFolder(healthProject) }}
+        onOpenSettings={() => {
+          if (!healthProject) return
+          setSettingsModalProject(healthProject)
+          setHealthCard(null)
+        }}
+        onOpenMemory={() => { if (healthProject) openProjectMemory(healthProject) }}
+        onFixFolder={() => { if (healthProject) void handleProjectRelink(healthProject) }}
+        onRecheck={() => { if (healthProject) handleProjectRecheck(healthProject) }}
+        onDelete={() => {
+          if (!healthProject) return
+          setHealthCard(null)
+          void handleProjectDelete(healthProject)
+        }}
+        onHoverStart={keepHealthCard}
+        onHoverEnd={scheduleHealthClose}
       />
 
       {/* Модалка удаления проекта с галочкой «удалить чаты». */}
@@ -1595,11 +1736,14 @@ function Sidebar({
                 const count = projectChats(p).length
                 // Точка на плитке: внутри проекта сейчас открыт активный чат
                 const hasActiveChat = chats.some(c => c.id === currentChatId && (c.projectId ?? null) === p.id)
+                // Проблема с папкой видна и в свёрнутом rail-режиме.
+                const folderState = statuses[p.id]?.folder
+                const folderBroken = folderState === 'missing' || folderState === 'denied' || folderState === 'unreachable'
                 return (
                   <motion.button
                     key={p.id}
                     className={`sidebar-rail-proj ${isActive ? 'sidebar-rail-proj--active' : ''}`}
-                    title={`${p.name}${count > 0 ? ` — ${count} чат.` : ''}`}
+                    title={`${p.name}${count > 0 ? ` — ${count} чат.` : ''}${folderBroken ? ' · папка недоступна' : ''}`}
                     style={{
                       background: `color-mix(in srgb, ${projectColor(p)} 20%, var(--bg-primary))`,
                       color: projectColor(p),
@@ -1614,6 +1758,7 @@ function Sidebar({
                   >
                     <ProjectIcon project={p} size="sm" />
                     {hasActiveChat && <span className="sidebar-rail-proj-live" />}
+                    {folderBroken && <span className="sidebar-rail-proj-warn" title="Папка проекта недоступна" />}
                   </motion.button>
                 )
               })}

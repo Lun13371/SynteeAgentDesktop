@@ -92,6 +92,22 @@ export function getMemoryStatsForProject(projectId?: string): {
 }
 
 /**
+ * Счётчики проектной памяти по ВСЕМ проектам одним запросом — для сайдбара
+ * (строка статуса и hover-карточка). Отдельный getMemoryStatsForProject на
+ * каждый проект означал бы N запросов на каждый поллинг статусов.
+ */
+export function getProjectMemoryCounts(): Record<string, number> {
+  const rows = getDB().prepare(
+    `SELECT project_id as id, COUNT(*) as c FROM memory_items
+     WHERE scope = 'project' AND project_id IS NOT NULL
+     GROUP BY project_id`
+  ).all() as Array<{ id: string; c: number }>
+  const out: Record<string, number> = {}
+  for (const row of rows) out[row.id] = row.c
+  return out
+}
+
+/**
  * Реиндекс всех embeddings (после переключения TF-IDF ↔ neural).
  * Дорого — O(N) embedding calls. Вызывать из UI по кнопке.
  */

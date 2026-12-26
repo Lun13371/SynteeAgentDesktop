@@ -169,6 +169,35 @@
 .sidebar-project--active {
   background: transparent;
 }
+/* ── Липкая шапка проекта ──────────────────────────────────────────────
+   При прокрутке длинного списка чатов шапка папки остаётся приклеенной
+   к верху списка: всегда видно, внутри какого проекта ты сейчас сидишь.
+   Фон полупрозрачный с blur — уходящие под шапку чаты растворяются в
+   стекле, а не обрезаются жёсткой границей. */
+.sidebar-project-head {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--bg-secondary) 78%, transparent);
+  backdrop-filter: blur(14px) saturate(140%);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+}
+/* Мягкий сход под шапкой: чаты не обрываются по резкой линии. */
+.sidebar-project-head::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 10px;
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--bg-secondary) 70%, transparent),
+    transparent
+  );
+  pointer-events: none;
+}
 .sidebar-project-header {
   display: flex; align-items: center; gap: 4px;
   padding: 8px 6px 6px 6px;
@@ -737,6 +766,18 @@
   width: 8px; height: 8px;
   border-radius: 50%;
   background: var(--accent);
+  border: 2px solid var(--bg-secondary);
+  pointer-events: none;
+}
+
+/* Проблема с папкой проекта — видна даже в свёрнутом rail-режиме.
+   Левый нижний угол: не конфликтует с точкой активного чата. */
+.sidebar-rail-proj-warn {
+  position: absolute;
+  bottom: -2px; right: -2px;
+  width: 8px; height: 8px;
+  border-radius: 50%;
+  background: #f87171;
   border: 2px solid var(--bg-secondary);
   pointer-events: none;
 }

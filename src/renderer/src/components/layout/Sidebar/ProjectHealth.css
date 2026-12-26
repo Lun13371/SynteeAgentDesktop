@@ -1,0 +1,397 @@
+/* ─────────────────────────────────────────────────────────────────────
+   ProjectHealth — состояние проекта в сайдбаре.
+
+   Строка статуса живёт под заголовком проекта и не должна «кричать»:
+   приглушённый текст, цветные точки только для состояний. Проблема с
+   папкой — единственный случай, когда строка становится заметной.
+   ───────────────────────────────────────────────────────────────────── */
+
+.ph-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 0 8px 5px 24px;
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.ph-row-main {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* ── Состояние папки ── */
+.ph-folder {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+  transition: color 0.12s;
+}
+
+.ph-folder:hover { color: var(--text-secondary); }
+
+.ph-folder--danger { color: #f87171; }
+.ph-folder--danger:hover { color: #fca5a5; }
+.ph-folder--warning { color: #fbbf24; }
+.ph-folder--warning:hover { color: #fcd34d; }
+
+.ph-folder-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ph-sep {
+  color: var(--text-muted);
+  opacity: 0.6;
+  flex-shrink: 0;
+}
+
+/* ── Чип памяти ── */
+.ph-memory {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s, color 0.12s;
+}
+
+.ph-memory:hover {
+  background: var(--overlay-3);
+  color: var(--text-primary);
+}
+
+.ph-memory--off { opacity: 0.6; }
+
+.ph-memory-count { line-height: 1; }
+
+/* ── Активность: индексация / работа в чатах ── */
+.ph-activity {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-left: 11px;
+  color: var(--text-muted);
+}
+
+.ph-activity--warning { color: #fbbf24; opacity: 0.9; }
+
+.ph-activity-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ph-progress {
+  display: block;
+  height: 2px;
+  width: calc(100% - 4px);
+  border-radius: var(--radius-pill);
+  background: var(--overlay-4);
+  overflow: hidden;
+}
+
+.ph-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.3s ease;
+}
+
+/* Спиннер активности — общий `.sidebar-chat-spinner` (тот же, что у
+   работающих чатов и во вкладках): один визуальный язык на весь сайдбар. */
+.ph-activity .sidebar-chat-spinner {
+  width: 9px;
+  height: 9px;
+  border-width: 1.5px;
+}
+
+/* ─────────────────────────────────────────────────────────────────────
+   Hover-карточка проекта (портал, справа от сайдбара)
+   ───────────────────────────────────────────────────────────────────── */
+
+.ph-card {
+  position: fixed;
+  z-index: 9999;
+  width: 300px;
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 12px);
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-lg);
+  backdrop-filter: blur(var(--glass-blur, 20px)) saturate(var(--glass-saturate, 180%));
+  color: var(--text-primary);
+  font-size: 12px;
+  user-select: none;
+}
+
+.ph-card::-webkit-scrollbar { width: 4px; }
+.ph-card::-webkit-scrollbar-thumb {
+  background: var(--overlay-4);
+  border-radius: var(--radius-pill);
+}
+
+.ph-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.ph-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  background: var(--overlay-3);
+  flex-shrink: 0;
+}
+
+.ph-card-titles {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ph-card-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ph-card-folder {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.ph-card-folder--danger { color: #f87171; }
+.ph-card-folder--warning { color: #fbbf24; }
+.ph-card-folder--success { color: var(--text-secondary); }
+
+/* ── Путь к папке ── */
+.ph-card-path {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--overlay-1);
+}
+
+.ph-card-path-text {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Consolas, monospace);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  direction: rtl;
+  text-align: left;
+}
+
+.ph-card-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s, color 0.12s;
+}
+
+.ph-card-copy:hover {
+  background: var(--overlay-4);
+  color: var(--text-primary);
+}
+
+/* ── Предупреждение о папке ── */
+.ph-card-warning {
+  display: flex;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid rgba(248, 113, 113, 0.28);
+  border-radius: var(--radius-sm);
+  background: rgba(248, 113, 113, 0.1);
+  color: #f87171;
+}
+
+.ph-card-warning-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ph-card-warning-title {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.ph-card-warning-text {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+
+/* ── Статистика ── */
+.ph-card-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 10px;
+}
+
+.ph-stat {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.ph-stat-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ph-stat-value {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ph-card-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+/* ── Действия ── */
+.ph-card-actions,
+.ph-card-recover {
+  display: flex;
+  gap: 6px;
+}
+
+.ph-action {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--overlay-2);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.ph-action:hover:not(:disabled) {
+  background: var(--overlay-4);
+  color: var(--text-primary);
+}
+
+.ph-action:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ph-action--primary {
+  border-color: var(--border-strong);
+  background: var(--accent-subtle);
+  color: var(--text-primary);
+}
+
+.ph-action--primary:hover:not(:disabled) {
+  background: var(--overlay-5);
+}
+
+.ph-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.ph-card-foot-note {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.ph-card-delete {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: color 0.12s;
+}
+
+.ph-card-delete:hover { color: #f87171; }
+
+/* Уважение к prefers-reduced-motion: гасим только анимации внутри
+   собственной строки статуса (классы спиннеров общие с остальным сайдбаром). */
+@media (prefers-reduced-motion: reduce) {
+  .ph-row .sidebar-chat-spinner,
+  .ph-row .app-icon--spin {
+    animation: none;
+  }
+}
