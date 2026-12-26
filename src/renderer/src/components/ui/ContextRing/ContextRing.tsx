@@ -41,7 +41,13 @@ function formatCost(cents: number): string {
   return `$${(cents / 100).toFixed(2)}`
 }
 
-const PANEL_WIDTH = 300
+const PANEL_WIDTH = 360
+/** Ниже этой высоты панель уже невозможно читать — лучше прокрутка, но и
+ *  верхний край окна перекрывать нельзя, поэтому это нижний предел. */
+const PANEL_MIN_HEIGHT = 160
+/** Зазор до кольца и отступ от краёв окна. */
+const PANEL_GAP = 8
+const PANEL_EDGE = 16
 
 export default function ContextRing({
   info, compactSessionStats, chatId, goal, onCompact,
@@ -50,10 +56,14 @@ export default function ContextRing({
   const [panelOpen, setPanelOpen] = useState(false)
   const [managerChatId, setManagerChatId] = useState<string | null>(null)
   const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(null)
-  const [panelPos, setPanelPos] = useState({ bottom: 0, left: 0 })
+  const [panelPos, setPanelPos] = useState({ bottom: 0, left: 0, maxHeight: 0 })
   const ringRef = useRef<HTMLButtonElement>(null)
   const [accountCost, setAccountCost] = useState<number | null>(null)
   const [accountLoading, setAccountLoading] = useState(false)
+  // Раскрывающиеся блоки. Новые состояния добавляются В КОНЕЦ списка:
+  // порядок useState — часть контракта для тестовой заглушки хуков.
+  const [costDetailsOpen, setCostDetailsOpen] = useState(false)
+  const [goalOpen, setGoalOpen] = useState(false)
   const lastAccountFetch = useRef(0)
 
   // Настройки сжатия — единственный источник порогов рекомендации/авто.
@@ -63,10 +73,35 @@ export default function ContextRing({
   const totalTokens = info?.total ?? 0
   const compactRecommended = thresholds.recommendAt > 0 && totalTokens >= thresholds.recommendAt
   const compactCritical = thresholds.autoAt > 0 && totalTokens >= thresholds.autoAt
+  const lightReached = thresholds.lightAt > 0 && totalTokens >= thresholds.lightAt
   const tokensToRecommend = Math.max(0, thresholds.recommendAt - totalTokens)
+  const hasCompactStats = !!compactSessionStats && compactSessionStats.count > 0
   // Кнопка говорит, что именно произойдёт при текущем объёме контекста
   // (режим выбирает main по своему замеру — подпись по тем же порогам).
   const compactSuggestion = suggestCompact(totalTokens, thresholds)
+
+  // Кэш: отдельный показатель, в разбивку по частям запроса не входит —
+  // кэшируется весь промпт целиком.
+  const cacheRead = info?.breakdown?.cacheReadTokens ?? 0
+  const cacheWrite = info?.breakdown?.cacheWriteTokens ?? 0
+  const cacheShare = cacheRead > 0
+    ? Math.min(100, Math.round((cacheRead / Math.max(1, info?.total ?? 0)) * 100))
+    : 0
+
+  // Сегменты полосы заполнения: только НЕпересекающиеся части запроса.
+  // Результаты инструментов, протокол и кэш уже лежат внутри истории и
+  // промпта — в полосу они не добавляются, иначе сумма превысила бы 100%.
+  const barParts = info ? [
+    { key: 'system', label: 'Системный промпт', value: info.systemPrompt },
+    { key: 'history', label: 'История чата', value: info.history },
+    { key: 'tools', label: 'Схемы инструментов', value: info.toolCallsTokens },
+    { key: 'draft', label: 'Черновик', value: info.currentInput },
+    { key: 'reserved', label: 'Резерв ответа', value: info.reserved },
+  ].filter(p => p.value > 0) : []
+  const barSum = barParts.reduce((sum, p) => sum + p.value, 0)
+  // Знаменатель — окно модели, но не меньше самой суммы частей: при
+  // переполнении полоса остаётся в пределах дорожки.
+  const barDenom = Math.max(info?.limit ?? 0, barSum, 1)
 
   const enableAutoCompact = () => {
     const store = useSettingsStore.getState()
@@ -107,7 +142,10 @@ export default function ContextRing({
   const openPanel = () => {
     if (!ringRef.current) return
     const rect = ringRef.current.getBoundingClientRect()
-    const bottom = window.innerHeight - rect.top + 8
+    const bottom = window.innerHeight - rect.top + PANEL_GAP
+    // Высота ограничена свободным местом над кольцом: панель не уезжает за
+    // верхний край окна, а длинное содержимое прокручивается внутри.
+    const maxHeight = Math.max(PANEL_MIN_HEIGHT, rect.top - PANEL_EDGE)
     let left = rect.left - 20
     // не выезжаем за правый край колонки чата (а не окна — колонка
     // центрирована, справа от неё пустота)
@@ -116,8 +154,8 @@ export default function ContextRing({
       left = colRight - PANEL_WIDTH
     }
     // не уходим за левый край
-    if (left < 8) left = 8
-    setPanelPos({ bottom, left })
+    if (left < PANEL_GAP) left = PANEL_GAP
+    setPanelPos({ bottom, left, maxHeight })
     setPanelOpen(true)
   }
 
@@ -136,8 +174,15 @@ export default function ContextRing({
       const panel = document.getElementById('ctx-panel')
       if (!panel?.contains(e.target as Node)) setPanelOpen(false)
     }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPanelOpen(false)
+    }
     document.addEventListener('mousedown', handler)
-    return () => document.removeEventListener('mousedown', handler)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', handler)
+      document.removeEventListener('keydown', onKey)
+    }
   }, [panelOpen])
 
   return (
@@ -185,228 +230,347 @@ export default function ContextRing({
             <motion.div
               id="ctx-panel"
               className="ctx-panel"
-              style={{ bottom: panelPos.bottom, left: panelPos.left }}
+              style={{ bottom: panelPos.bottom, left: panelPos.left, maxHeight: panelPos.maxHeight }}
               initial={{ opacity: 0, y: 12, scale: 0.96 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 12, scale: 0.96 }}
               transition={{ type: 'spring', stiffness: 420, damping: 32 }}
             >
-              <div className="ctx-panel-header">
-                <span className="ctx-panel-title">Контекст запроса</span>
-                <span className="ctx-panel-model">{info.modelId}</span>
+              <div className="ctx-head">
+                <span className="ctx-panel-title">Контекст</span>
+                <span className="ctx-panel-model" title={info.modelId}>{info.modelId}</span>
                 <button className="ctx-panel-close" onClick={() => setPanelOpen(false)}>✕</button>
               </div>
 
-              <div className="ctx-bar-wrap">
-                <div
-                  className={`ctx-bar-fill${info.warning ? ' warn' : ''}${info.critical ? ' crit' : ''}`}
-                  style={{ width: `${Math.min(100, percent)}%` }}
-                />
-              </div>
-              <div className="ctx-bar-label">
-                {info.source === 'real' ? '✓' : '≈'} {formatNum(info.total)} / {formatNum(info.limit)} токенов ({percent.toFixed(1)}%)
-                {info.source === 'estimate' && <span title="Оценка по токенизатору модели; ✓ — точное значение от провайдера"> оценка</span>}
-              </div>
-
-              <div className="ctx-rows">
-                <div className="ctx-row">
-                  <span className="ctx-row-label">System prompt</span>
-                  <span className="ctx-row-val">{formatNum(info.systemPrompt)} tok</span>
-                </div>
-                <div className="ctx-row">
-                  <span className="ctx-row-label">История чата</span>
-                  <span className="ctx-row-val">
-                    {formatNum(info.history)} tok
-                    {info.historyMessages > 0 && <span className="ctx-row-sub"> ({info.historyMessages} сообщ.)</span>}
+              {/* Заполнение — закреплено над прокручиваемой частью */}
+              <div className="ctx-summary">
+                <div className="ctx-fill">
+                  <span className="ctx-fill-val">
+                    <span className="ctx-fill-src" title="✓ — точное значение от провайдера, ≈ — оценка по токенизатору модели">
+                      {info.source === 'real' ? '✓' : '≈'}
+                    </span>
+                    <strong>{formatNum(info.total)}</strong>
+                    <span className="ctx-fill-limit">/ {formatNum(info.limit)}</span>
+                    {info.source === 'estimate' && (
+                      <span className="ctx-fill-est" title="Оценка по токенизатору модели; ✓ — точное значение от провайдера">оценка</span>
+                    )}
+                  </span>
+                  <span className={`ctx-fill-pct${info.critical ? ' is-crit' : info.warning ? ' is-warn' : ''}`}>
+                    {percent.toFixed(1)}%
                   </span>
                 </div>
-                {info.toolCallsTokens > 0 && (
-                  <div className="ctx-row ctx-row-indent">
-                    <span className="ctx-row-label">Схемы инструментов</span>
-                    <span className="ctx-row-val">
-                      {formatNum(info.toolCallsTokens)} tok
-                    </span>
-                  </div>
-                )}
-                {/* Реальная детализация из main (breakdown) — только если
-                    значение действительно пришло: нули и undefined не рисуем,
-                    чтобы не показывать выдуманные цифры. */}
-                {info.breakdown?.toolResults != null && info.breakdown.toolResults > 0 && (
-                  <div className="ctx-row ctx-row-indent">
-                    <span className="ctx-row-label">↳ Результаты инструментов</span>
-                    <span className="ctx-row-val">{formatNum(info.breakdown.toolResults)} tok</span>
-                  </div>
-                )}
-                {info.breakdown?.protocol != null && info.breakdown.protocol > 0 && (
-                  <div className="ctx-row ctx-row-indent">
-                    <span className="ctx-row-label">↳ Протокол запроса</span>
-                    <span className="ctx-row-val">{formatNum(info.breakdown.protocol)} tok</span>
-                  </div>
-                )}
-                <div className="ctx-row">
-                    <span className="ctx-row-label">Черновик</span>
-                  <span className="ctx-row-val">{formatNum(info.currentInput)} tok</span>
-                </div>
-                {info.breakdown?.cacheReadTokens != null && info.breakdown.cacheReadTokens > 0 && (
-                  <div className="ctx-row ctx-row-indent">
-                    <span className="ctx-row-label">↳ Кэш (чтение)</span>
-                    <span className="ctx-row-val">
-                      {formatNum(info.breakdown.cacheReadTokens)} tok
-                    </span>
-                  </div>
-                )}
-                {info.breakdown?.cacheWriteTokens != null && info.breakdown.cacheWriteTokens > 0 && (
-                  <div className="ctx-row ctx-row-indent">
-                    <span className="ctx-row-label">↳ Кэш (запись)</span>
-                    <span className="ctx-row-val">
-                      {formatNum(info.breakdown.cacheWriteTokens)} tok
-                    </span>
-                  </div>
-                )}
-                {info.reserved > 0 && <div className="ctx-row ctx-row-reserved">
-                  <span className="ctx-row-label">Резерв ответа</span>
-                  <span className="ctx-row-val">{formatNum(info.reserved)} tok</span>
-                </div>}
-                <div className="ctx-row ctx-row-total">
-                  <span className="ctx-row-label">Итого</span>
-                  <span className="ctx-row-val">{formatNum(info.total)} / {formatNum(info.limit)}</span>
+                <div className={`ctx-bar-wrap${info.warning ? ' is-warn' : ''}${info.critical ? ' is-crit' : ''}`}>
+                  {barParts.map(part => (
+                    <span
+                      key={part.key}
+                      className={`ctx-bar-seg ctx-bar-seg--${part.key}`}
+                      style={{ width: `${(part.value / barDenom) * 100}%` }}
+                      title={`${part.label}: ${formatNum(part.value)} tok`}
+                    />
+                  ))}
                 </div>
               </div>
 
-              {goal && (
-                <section className="ctx-goal-card">
-                  <strong>🎯 {goal.objective}</strong>
-                  <small>Ходов оценено: {goal.turnsEvaluated} · ~{goal.tokensSpent} токенов · раундов: {goal.steps}{goal.maxSteps > 0 ? `/${goal.maxSteps}` : ''}</small>
-                  <small>Статус: {goal.status}{goal.lastReason ? ` · ${goal.lastReason}` : ''}</small>
-                  <small>Управление целью — в карточке над полем ввода. Условие проверяет отдельная модель после каждого хода.</small>
-                </section>
-              )}
-              {/* Рекомендация/статус сжатия — по тем же порогам, что и main
-                  (getCompactThresholds). Числа реальные: total из push-события
-                  context:usage, пороги — из настроек/окна модели. */}
-              {thresholds.recommendAt > 0 && (
-                <section className={`ctx-compact-advice${compactCritical ? ' ctx-compact-advice--crit' : ''}`}>
-                  <div className="ctx-compact-advice-head">
-                    <AppIcon name="layers" size="xs" tone={compactCritical ? 'warning' : 'accent'} />
-                    <span>
-                      {compactCritical
-                        ? 'Порог авто-сжатия достигнут'
-                        : compactRecommended
-                          ? 'Рекомендуем сжать контекст'
-                          : `До рекомендации ${formatNum(tokensToRecommend)} tok`}
-                    </span>
+              <div className="ctx-scroll">
+                {info.warning && (
+                  <div className={`ctx-alert${info.critical ? ' ctx-alert-crit' : ''}`}>
+                    {info.critical ? '⚠ Контекст почти заполнен!' : '⚠ Контекст заполнен более чем на 80%'}
                   </div>
-                  <div className="ctx-compact-advice-sub">
-                    Рекомендация — {formatNum(thresholds.recommendAt)} tok · очистка инструментов — {formatNum(thresholds.lightAt)} tok · полное сжатие — {formatNum(thresholds.autoAt)} tok
-                    {compactPrefs.smartAutoCompact ? ' · авто включено' : ' · авто выключено'}
+                )}
+
+                {/* Разбивка: две колонки, вложенные части приглушены.
+                    Точные числа и пояснения — в тултипах. */}
+                <div className="ctx-grid">
+                  <div className="ctx-cell" title="Системный промпт — инструкции, память и контекст проекта">
+                    <span className="ctx-cell-label">Системный промпт</span>
+                    <span className="ctx-cell-val">{formatNum(info.systemPrompt)}</span>
                   </div>
-                  <div className="ctx-compact-advice-actions">
-                    {compactActive ? (
-                      // Пока сжатие идёт, кнопка НЕ запускает второе: она
-                      // отменяет текущее. Раньше здесь висело «Сжать сейчас»
-                      // без блокировки — повторный клик отправлял второй IPC,
-                      // main отвечал «сжатие уже идёт», а renderer в своём
-                      // finally гасил индикатор и отмену ПЕРВОЙ операции.
-                      <button
-                        type="button"
-                        className="context-manager-launch ctx-compact-advice-btn ctx-compact-advice-btn--cancel"
-                        onClick={() => { setPanelOpen(false); onCompactCancel?.() }}
-                        disabled={!onCompactCancel}
-                        title="Отменить сжатие — контекст останется без изменений"
-                      >
-                        Отменить сжатие
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="context-manager-launch ctx-compact-advice-btn"
-                        onClick={() => { setPanelOpen(false); void onCompact?.() }}
-                        disabled={!onCompact}
-                        title={onCompact ? compactSuggestion.hint : 'Сжатие недоступно в этом окне'}
-                      >
-                        {compactSuggestion.label}
-                      </button>
-                    )}
-                    {!compactActive && !compactPrefs.smartAutoCompact && (
-                      <button
-                        type="button"
-                        className="ctx-compact-advice-toggle"
-                        onClick={enableAutoCompact}
-                        title="Включить авто-сжатие контекста"
-                      >
-                        Включить авто
-                      </button>
-                    )}
-                  </div>
-                  {compactActive && (
-                    // Реальный этап операции, а не выдуманный процент.
-                    <div className="ctx-compact-advice-phase">
-                      <AppIcon name="refreshCw" size="xs" tone="accent" animation="spin" />
-                      <span>
-                        {compactTrigger === 'auto' ? 'Фоновое сжатие' : 'Сжатие'}
-                        {compactPhase ? ` · ${COMPACT_PHASE_LABELS[compactPhase]}` : ''}
-                      </span>
+                  {info.toolCallsTokens > 0 && (
+                    <div
+                      className="ctx-cell"
+                      title={`Схемы инструментов${info.toolCallsCount > 0 ? ` — ${info.toolCallsCount} шт.` : ''}: описания доступных инструментов в каждом запросе`}
+                    >
+                      <span className="ctx-cell-label">Схемы инструментов</span>
+                      <span className="ctx-cell-val">{formatNum(info.toolCallsTokens)}</span>
                     </div>
                   )}
-                </section>
-              )}
-
-              {chatId && <button type="button" className="context-manager-launch" onClick={() => {
-                setPanelOpen(false)
-                setManagerChatId(chatId)
-              }}>Управлять контекстом</button>}
-
-              <div className="ctx-pricing">
-                <div className="ctx-pricing-row">
-                  <span className="ctx-pricing-label">{hasRecordedRequests ? 'Последний вызов API ≈' : 'Следующий вызов ≈'}</span>
-                  <span className="ctx-pricing-val">{requestCost != null ? formatCost(requestCost) : '—'}</span>
-                </div>
-                {info.pricing ? (
-                  <>
-                    <div className="ctx-pricing-rates">
-                      ${(info.pricing.inputPerM / 100).toFixed(2)}/M in · ${(info.pricing.outputPerM / 100).toFixed(2)}/M out
+                  <div
+                    className="ctx-cell"
+                    title={`История чата${info.historyMessages > 0 ? ` — ${info.historyMessages} сообщ.` : ''}`}
+                  >
+                    <span className="ctx-cell-label">История чата</span>
+                    <span className="ctx-cell-val">{formatNum(info.history)}</span>
+                  </div>
+                  <div className="ctx-cell" title="Черновик — текст в поле ввода, попадёт в следующий запрос">
+                    <span className="ctx-cell-label">Черновик</span>
+                    <span className="ctx-cell-val">{formatNum(info.currentInput)}</span>
+                  </div>
+                  {/* Реальная детализация из main (breakdown) — только если
+                      значение действительно пришло: нули и undefined не рисуем,
+                      чтобы не показывать выдуманные цифры. Вложенные части уже
+                      входят в историю/промпт. */}
+                  {info.breakdown?.toolResults != null && info.breakdown.toolResults > 0 && (
+                    <div className="ctx-cell ctx-cell--nested" title="Результаты инструментов — входят в историю чата">
+                      <span className="ctx-cell-label">Результаты тулов</span>
+                      <span className="ctx-cell-val">{formatNum(info.breakdown.toolResults)}</span>
                     </div>
-                  </>
-                ) : (
-                  <span className="ctx-pricing-nodata">Нет данных о ценах</span>
-                )}
-                {info.sessionRequests > 0 && <>
-                  <div className="ctx-pricing-row">
-                    <span className="ctx-pricing-label">Чат · {info.sessionRequests} выз. API ≈</span>
-                    <span className="ctx-pricing-val">{info.sessionCostCents != null ? formatCost(info.sessionCostCents) : '—'}</span>
-                  </div>
-                  <div className="ctx-pricing-rates">
-                    {info.sessionIncludesAuxiliary ? 'Текстовые API, субагенты и фоновая обработка.' : 'Учтённые запросы.'}
-                    {info.accountingStartedAt ? ` Учёт с ${new Date(info.accountingStartedAt).toLocaleDateString()}.` : ''}
-                  </div>
-                  {info.sessionUnpricedRequests > 0 && <div className="ctx-pricing-incomplete">Без цены или usage · {info.sessionUnpricedRequests} выз. Сумма неполная.</div>}
-                </>}
-                <div className="ctx-pricing-rates">Оценка по токенам и тарифам. Медиа и неизвестные списания сверяйте с сервером.</div>
-                <div className="ctx-pricing-row ctx-pricing-account" title="Все запросы аккаунта Syntee за последние 24 часа, включая другие чаты и устройства. Данные сервера на момент открытия панели.">
-                  <span className="ctx-pricing-label">Аккаунт · 24 ч · сервер</span>
-                  <span className="ctx-pricing-val">{accountLoading ? '…' : accountCost != null ? formatCost(accountCost) : '—'}</span>
+                  )}
+                  {info.breakdown?.protocol != null && info.breakdown.protocol > 0 && (
+                    <div className="ctx-cell ctx-cell--nested" title="Протокол запроса — служебные поля сообщений, входят в историю чата">
+                      <span className="ctx-cell-label">Протокол запроса</span>
+                      <span className="ctx-cell-val">{formatNum(info.breakdown.protocol)}</span>
+                    </div>
+                  )}
+                  {info.reserved > 0 && (
+                    <div className="ctx-cell ctx-cell--reserved" title="Резерв ответа — место, оставляемое под ответ модели">
+                      <span className="ctx-cell-label">Резерв ответа</span>
+                      <span className="ctx-cell-val">{formatNum(info.reserved)}</span>
+                    </div>
+                  )}
                 </div>
-                {info.breakdown?.cacheReadTokens != null && info.breakdown.cacheReadTokens > 0 && (
-                  <div className="ctx-cache-badge">
-                    ⚡ Кэшировано {Math.round((info.breakdown.cacheReadTokens / Math.max(1, info.total)) * 100)}% контекста
+
+                {(cacheRead > 0 || cacheWrite > 0) && (
+                  <div
+                    className="ctx-cache"
+                    title="Попадания в prompt-кэш провайдера: чтение из кэша дешевле свежих входящих токенов"
+                  >
+                    <span className="ctx-cache-main">⚡ Кэш {cacheShare}%</span>
+                    {cacheRead > 0 && (
+                      <span className="ctx-cache-item" title={`Чтение из кэша: ${formatNum(cacheRead)} tok`}>
+                        ↓ {formatNum(cacheRead)}
+                      </span>
+                    )}
+                    {cacheWrite > 0 && (
+                      <span className="ctx-cache-item" title={`Запись в кэш: ${formatNum(cacheWrite)} tok`}>
+                        ↑ {formatNum(cacheWrite)}
+                      </span>
+                    )}
                   </div>
                 )}
+
+                {/* Сжатие — по тем же порогам, что и main (getCompactThresholds).
+                    Числа реальные: total из push-события context:usage. */}
+                {(thresholds.recommendAt > 0 || hasCompactStats || chatId) && (
+                  <section className={`ctx-compact${compactCritical ? ' ctx-compact--crit' : ''}`}>
+                    <div className="ctx-compact-head">
+                      <AppIcon name="layers" size="xs" tone={compactCritical ? 'warning' : 'accent'} />
+                      <span className="ctx-compact-title">Сжатие</span>
+                      {compactPrefs.smartAutoCompact ? (
+                        <span className="ctx-compact-auto" title="Авто-сжатие включено: очистка инструментов и резюме запускаются сами">
+                          ● Авто
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="ctx-compact-auto ctx-compact-auto--off"
+                          onClick={enableAutoCompact}
+                          title="Включить авто-сжатие контекста"
+                        >
+                          ○ Включить авто
+                        </button>
+                      )}
+                    </div>
+
+                    {thresholds.recommendAt > 0 && (
+                      <>
+                        <div className="ctx-compact-status">
+                          {compactCritical
+                            ? 'Порог авто-сжатия достигнут'
+                            : compactRecommended
+                              ? 'Рекомендуем сжать контекст'
+                              : `До рекомендации ${formatNum(tokensToRecommend)} tok`}
+                        </div>
+                        <div className="ctx-compact-steps">
+                          <div
+                            className={`ctx-step${lightReached ? ' is-on' : ''}`}
+                            title={`С этого порога тихо сворачиваются повторные и устаревшие результаты инструментов — без вызова AI и без потери переписки (${formatNum(thresholds.lightAt)} tok)`}
+                          >
+                            <span className="ctx-step-label">Очистка</span>
+                            <span className="ctx-step-val">{formatNum(thresholds.lightAt)}</span>
+                          </div>
+                          <div
+                            className={`ctx-step${compactRecommended ? ' is-on' : ''}`}
+                            title={`С этого порога появляется ненавязчивое напоминание о сжатии (${formatNum(thresholds.recommendAt)} tok)`}
+                          >
+                            <span className="ctx-step-label">Рекомендация</span>
+                            <span className="ctx-step-val">{formatNum(thresholds.recommendAt)}</span>
+                          </div>
+                          <div
+                            className={`ctx-step ctx-step--crit${compactCritical ? ' is-on' : ''}`}
+                            title={`С этого порога включается полное сжатие: старая история уходит в резюме, свежий хвост остаётся дословно (${formatNum(thresholds.autoAt)} tok)`}
+                          >
+                            <span className="ctx-step-label">Полное</span>
+                            <span className="ctx-step-val">{formatNum(thresholds.autoAt)}</span>
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    {compactSessionStats && compactSessionStats.count > 0 && (
+                      <div className="ctx-compact-stats">
+                        <AppIcon name="layers" size="xs" tone="accent" />
+                        <span>
+                          Сжатий: <strong>{compactSessionStats.count}</strong>
+                          <span className="ctx-compact-stats-sep"> · </span>
+                          сэкономлено <strong>{formatNum(compactSessionStats.totalTokensSaved)}</strong> tok
+                        </span>
+                      </div>
+                    )}
+
+                    {(thresholds.recommendAt > 0 || chatId) && (
+                      <div className="ctx-actions">
+                        {thresholds.recommendAt > 0 && (compactActive ? (
+                          // Пока сжатие идёт, кнопка НЕ запускает второе: она
+                          // отменяет текущее. Раньше здесь висело «Сжать сейчас»
+                          // без блокировки — повторный клик отправлял второй IPC,
+                          // main отвечал «сжатие уже идёт», а renderer в своём
+                          // finally гасил индикатор и отмену ПЕРВОЙ операции.
+                          <button
+                            type="button"
+                            className="context-manager-launch ctx-act-btn ctx-act-btn--cancel"
+                            onClick={() => { setPanelOpen(false); onCompactCancel?.() }}
+                            disabled={!onCompactCancel}
+                            title="Отменить сжатие — контекст останется без изменений"
+                          >
+                            Отменить сжатие
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="context-manager-launch ctx-act-btn"
+                            onClick={() => { setPanelOpen(false); void onCompact?.() }}
+                            disabled={!onCompact}
+                            title={onCompact ? compactSuggestion.hint : 'Сжатие недоступно в этом окне'}
+                          >
+                            {compactSuggestion.label}
+                          </button>
+                        ))}
+                        {chatId && (
+                          <button
+                            type="button"
+                            className="context-manager-launch ctx-act-btn ctx-act-btn--manage"
+                            onClick={() => {
+                              setPanelOpen(false)
+                              setManagerChatId(chatId)
+                            }}
+                            title="Управлять контекстом: история, архив инструментов, файлы"
+                          >
+                            Управление
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {compactActive && (
+                      // Реальный этап операции, а не выдуманный процент.
+                      <div className="ctx-compact-phase">
+                        <AppIcon name="refreshCw" size="xs" tone="accent" animation="spin" />
+                        <span>
+                          {compactTrigger === 'auto' ? 'Фоновое сжатие' : 'Сжатие'}
+                          {compactPhase ? ` · ${COMPACT_PHASE_LABELS[compactPhase]}` : ''}
+                        </span>
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {/* Цель — краткая строка + раскрытие: иначе карточка съедает
+                    пол-панели текстом, который нужен редко. */}
+                {goal && (
+                  <section className="ctx-goal-card">
+                    <button
+                      type="button"
+                      className="ctx-goal-head"
+                      aria-expanded={goalOpen}
+                      onClick={() => setGoalOpen(v => !v)}
+                      title={goal.objective}
+                    >
+                      <span className="ctx-goal-icon">🎯</span>
+                      <span className="ctx-goal-objective">{goal.objective}</span>
+                      <AppIcon name={goalOpen ? 'chevronDown' : 'chevronRight'} size="xs" tone="muted" />
+                    </button>
+                    <div className="ctx-goal-summary">
+                      <span className="ctx-goal-dot" />
+                      {goal.status} · {goal.steps}{goal.maxSteps > 0 ? `/${goal.maxSteps}` : ''} раундов · ~{formatNum(goal.tokensSpent)} tok
+                    </div>
+                    <div className={`ctx-goal-body${goalOpen ? ' is-open' : ''}`}>
+                      <div className="ctx-goal-body-inner">
+                        <span>Ходов оценено: {goal.turnsEvaluated} · ~{formatNum(goal.tokensSpent)} токенов · раундов: {goal.steps}{goal.maxSteps > 0 ? `/${goal.maxSteps}` : ''}</span>
+                        <span>Статус: {goal.status}{goal.lastReason ? ` · ${goal.lastReason}` : ''}</span>
+                        <span>Управление целью — в карточке над полем ввода. Условие проверяет отдельная модель после каждого хода.</span>
+                      </div>
+                    </div>
+                  </section>
+                )}
+
+                {/* Стоимость: три показателя в ряд, тарифы и пояснения — под
+                    раскрытием. Неполнота суммы видна всегда, без раскрытия. */}
+                <section className="ctx-cost">
+                  <div className="ctx-cost-head">
+                    <span className="ctx-cost-title">Стоимость</span>
+                    <button
+                      type="button"
+                      className="ctx-cost-toggle"
+                      aria-expanded={costDetailsOpen}
+                      onClick={() => setCostDetailsOpen(v => !v)}
+                      title="Тарифы, учёт и пояснения к оценке"
+                    >
+                      <AppIcon name={costDetailsOpen ? 'chevronDown' : 'chevronRight'} size="xs" tone="muted" />
+                      Тарифы и подробности
+                    </button>
+                  </div>
+                  <div className="ctx-cost-metrics">
+                    <div className="ctx-metric" title="Оценка стоимости одного запроса с текущим контекстом">
+                      <span className="ctx-metric-label">{hasRecordedRequests ? 'Последний вызов' : 'Следующий вызов'}</span>
+                      <span className="ctx-metric-val">{requestCost != null ? `≈ ${formatCost(requestCost)}` : '—'}</span>
+                    </div>
+                    {info.sessionRequests > 0 && (
+                      <div className="ctx-metric" title="Суммарная оценка по всем учтённым запросам этого чата">
+                        <span className="ctx-metric-label">Чат · {info.sessionRequests} выз. API</span>
+                        <span className="ctx-metric-val">{info.sessionCostCents != null ? `≈ ${formatCost(info.sessionCostCents)}` : '—'}</span>
+                      </div>
+                    )}
+                    <div
+                      className="ctx-metric"
+                      title="Все запросы аккаунта Syntee за последние 24 часа, включая другие чаты и устройства. Данные сервера на момент открытия панели."
+                    >
+                      <span className="ctx-metric-label">Аккаунт · 24 ч · сервер</span>
+                      <span className="ctx-metric-val">{accountLoading ? '…' : accountCost != null ? formatCost(accountCost) : '—'}</span>
+                    </div>
+                  </div>
+                  {info.sessionRequests > 0 && info.sessionUnpricedRequests > 0 && (
+                    <div className="ctx-pricing-incomplete">
+                      Без цены или usage · {info.sessionUnpricedRequests} выз. Сумма неполная.
+                    </div>
+                  )}
+                  <div className={`ctx-cost-details${costDetailsOpen ? ' is-open' : ''}`}>
+                    <div className="ctx-cost-details-inner">
+                      {info.pricing ? (
+                        <div className="ctx-cost-rates">
+                          <span>Входящие · ${(info.pricing.inputPerM / 100).toFixed(2)} / 1M</span>
+                          <span>Исходящие · ${(info.pricing.outputPerM / 100).toFixed(2)} / 1M</span>
+                        </div>
+                      ) : (
+                        <span className="ctx-pricing-nodata">Нет данных о ценах</span>
+                      )}
+                      {info.sessionRequests > 0 && (
+                        <>
+                          <div className="ctx-pricing-rates">
+                            {info.sessionIncludesAuxiliary ? 'Текстовые API, субагенты и фоновая обработка.' : 'Учтённые запросы.'}
+                            {info.accountingStartedAt ? ` Учёт с ${new Date(info.accountingStartedAt).toLocaleDateString()}.` : ''}
+                          </div>
+                          <div className="ctx-pricing-rates">
+                            Аккаунт — все запросы Syntee за 24 часа, включая другие чаты и устройства. Данные сервера на момент открытия панели.
+                          </div>
+                        </>
+                      )}
+                      <div className="ctx-pricing-rates">
+                        Оценка по токенам и тарифам. Медиа и неизвестные списания сверяйте с сервером.
+                      </div>
+                    </div>
+                  </div>
+                </section>
               </div>
-
-              {compactSessionStats && compactSessionStats.count > 0 && (
-                <div className="ctx-compact-stats">
-                  <AppIcon name="layers" size="xs" tone="accent" />
-                  <span>Сжатий: <strong>{compactSessionStats.count}</strong></span>
-                  <span className="ctx-compact-stats-sep">·</span>
-                  <span>сэкономлено <strong>{formatNum(compactSessionStats.totalTokensSaved)}</strong> tok</span>
-                </div>
-              )}
-
-              {info.warning && (
-                <div className={`ctx-alert${info.critical ? ' ctx-alert-crit' : ''}`}>
-                  {info.critical ? '⚠ Контекст почти заполнен!' : '⚠ Контекст заполнен более чем на 80%'}
-                </div>
-              )}
             </motion.div>
           )}
         </AnimatePresence>,
