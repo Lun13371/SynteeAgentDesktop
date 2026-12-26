@@ -26,7 +26,8 @@
 
 import type { AssistantsSettings, JanitorActionKind } from '../../shared/assistants'
 import type { ChatMessage } from './contextManager'
-import { Janitor, type JanitorArchiveEntry } from './janitor'
+import { Janitor, collectRecallRefs, type JanitorArchiveEntry } from './janitor'
+import type { CleanupKindBreakdown } from '../../shared/compactPreview'
 
 export interface LightCleanupAction {
   /** Message.id (реальное сообщение БД), которому принадлежит tool-результат. */
@@ -50,6 +51,33 @@ export interface LightCleanupResult {
   archive: JanitorArchiveEntry[]
   /** Калиброванная оценка экономии (токены). */
   totalTokensSaved: number
+  /** Сколько сообщений просмотрел анализ. */
+  scannedMessages: number
+  /** Разбивка действий по видам очистки. */
+  byKind: CleanupKindBreakdown
+}
+
+/** Разбивка действий джанитора по видам очистки (для UI и статистики). */
+export function cleanupKindBreakdown(actions: ReadonlyArray<{ kind: JanitorActionKind }>): CleanupKindBreakdown {
+  const byKind: CleanupKindBreakdown = { dedup: 0, reread: 0, stale: 0 }
+  for (const action of actions) {
+    if (action.kind === 'dedup_tool_call') byKind.dedup++
+    else if (action.kind === 'collapse_reread') byKind.reread++
+    else if (action.kind === 'summarize_stale') byKind.stale++
+  }
+  return byKind
+}
+
+/** Предпросмотр очистки: что и сколько свернулось бы прямо сейчас. */
+export interface LightCleanupPreview {
+  /** Есть что применять (и экономия выше минимального порога). */
+  available: boolean
+  actionCount: number
+  totalTokensSaved: number
+  scannedMessages: number
+  byKind: CleanupKindBreakdown
+  /** janitor-disabled / nothing-to-clean / little-benefit / no-messages. */
+  skipReason?: string
 }
 
 /**
@@ -78,6 +106,8 @@ export function runLightToolCleanup(
     actions: [],
     archive,
     totalTokensSaved: 0,
+    scannedMessages: messages.length,
+    byKind: { dedup: 0, reread: 0, stale: 0 },
   })
 
   if (!messages.length) return empty('nothing-to-clean')
@@ -87,7 +117,7 @@ export function runLightToolCleanup(
   if (!settings.enabled || !settings.janitorEnabled) return empty('janitor-disabled')
 
   const janitor = new Janitor(settings)
-  if (archive.length) janitor.hydrateArchive(archive)
+  if (archive.length) janitor.hydrateArchive(archive, { keepIds: collectRecallRefs(messages) })
 
   const report = janitor.scan(messages, 0, 'deep', undefined, opts.calibrationKey)
   if (report.actions.length === 0) return empty('nothing-to-clean')
@@ -121,6 +151,66 @@ export function runLightToolCleanup(
     actions,
     archive: janitor.getArchiveEntries(),
     totalTokensSaved: actions.reduce((sum, a) => sum + a.tokensSaved, 0),
+    scannedMessages: report.scannedMessages,
+    byKind: cleanupKindBreakdown(actions),
+  }
+}
+
+/**
+ * Минимальная экономия для ФОНОВОЙ (авто) очистки инструментов.
+ *
+ * Чем больше контекст, тем крупнее должен быть выигрыш: персист переписывает
+ * старую часть истории, а значит инвалидирует префиксный кэш провайдера.
+ * Освободить 800 токенов из 350k — не «экономия», а лишняя работа.
+ * Ручная очистка сюда не попадает (там решает пользователь).
+ */
+export function adaptiveMinSavingsTokens(currentTokens: number, configured = 0): number {
+  const t = Number.isFinite(currentTokens) ? currentTokens : 0
+  const floor = t < 100_000 ? 1_000
+    : t < 200_000 ? 2_000
+      : t < 400_000 ? 4_000
+        : t < 600_000 ? 6_000
+          : 8_000
+  return Math.max(Math.max(0, Math.round(configured)), floor)
+}
+
+/**
+ * Предпросмотр очистки без применения: тот же скан, та же история, тот же
+ * архив — но ничего не пишется. Нужен кнопке кольца контекста («Очистить
+ * инструменты · ≈32k» / «Инструменты очищены ✓»), чтобы она не предлагала
+ * работу, которой нет.
+ */
+export function previewLightToolCleanup(
+  messages: ChatMessage[],
+  settings: AssistantsSettings,
+  opts: {
+    calibrationKey?: string
+    archive?: JanitorArchiveEntry[]
+    minSavingsTokens?: number
+  } = {},
+): LightCleanupPreview {
+  const empty = (skipReason: string): LightCleanupPreview => ({
+    available: false,
+    actionCount: 0,
+    totalTokensSaved: 0,
+    scannedMessages: messages.length,
+    byKind: { dedup: 0, reread: 0, stale: 0 },
+    skipReason,
+  })
+  if (!messages.length) return empty('nothing-to-clean')
+  if (!settings.enabled || !settings.janitorEnabled) return empty('janitor-disabled')
+  const janitor = new Janitor(settings)
+  if (opts.archive?.length) janitor.hydrateArchive(opts.archive, { keepIds: collectRecallRefs(messages) })
+  const report = janitor.scan(messages, 0, 'deep', undefined, opts.calibrationKey)
+  if (report.actions.length === 0) return empty('nothing-to-clean')
+  const minSavings = Math.max(0, opts.minSavingsTokens ?? settings.janitorMinSavingsTokens ?? 0)
+  if (report.totalTokensSaved < minSavings) return empty('little-benefit')
+  return {
+    available: true,
+    actionCount: report.actions.length,
+    totalTokensSaved: report.totalTokensSaved,
+    scannedMessages: report.scannedMessages,
+    byKind: cleanupKindBreakdown(report.actions),
   }
 }
 

@@ -642,6 +642,7 @@ declare const synteeAPI: {
         } | null>;
         compact: (chatId: string, args?: string) => Promise<any>;
         compactSuggested: (chatId: string) => Promise<any>;
+        compactPreview: (chatId: string) => Promise<any>;
         compactCancel: (chatId: string) => Promise<any>;
         compactCanRestore: (chatId: string, dividerMessageId: string) => Promise<boolean>;
         compactRestore: (chatId: string, dividerMessageId?: string) => Promise<any>;

@@ -40,10 +40,32 @@ export interface CompactSummaryEntry {
 /** Текущая версия схемы состояния мини-агентов. */
 export const ASSISTANT_STATE_VERSION = 2
 
-/** Хвост архива: достаточно для restore недавних компакций, не свалка. */
-const MAX_ARCHIVE_ENTRIES = 50
+/** Хвост архива: достаточно для восстановления недавних компакций, не свалка.
+ *  Должен совпадать с MAX_JANITOR_ARCHIVE_ENTRIES (janitor) — иначе записи,
+ *  которые джanitor считает живыми, молча отрезались бы при персисте.
+ *  Синхронность проверяет тест tool-cleanup-p0-p2. */
+const MAX_ARCHIVE_ENTRIES = 200
 /** Сколько резюме прошлых сжатий храним для recall (старые не нужны). */
 const MAX_COMPACT_SUMMARIES = 12
+
+/**
+ * Обрезка архива до лимита записей БЕЗ потери живых ссылок.
+ *
+ * Раньше здесь был простой `slice(-N)`: он выбрасывал самые старые записи,
+ * даже если в истории на них ещё есть `[recall:id]` — ссылка оставалась, а
+ * оригинала не было. Теперь записи, на которые ссылается контекст
+ * (`keepIds`), сохраняются всегда, а оставшееся место занимают самые свежие.
+ * Порядок «старые → новые» сохраняется.
+ */
+function capArchive(entries: JanitorArchiveEntry[], keepIds?: Iterable<string>): JanitorArchiveEntry[] {
+  if (entries.length <= MAX_ARCHIVE_ENTRIES) return entries
+  const keep = new Set(keepIds ?? [])
+  const referencedIds = new Set(entries.filter(e => keep.has(e.id)).map(e => e.id))
+  const room = Math.max(0, MAX_ARCHIVE_ENTRIES - referencedIds.size)
+  const rest = room > 0 ? entries.filter(e => !referencedIds.has(e.id)).slice(-room) : []
+  const tailIds = new Set(rest.map(e => e.id))
+  return entries.filter(e => referencedIds.has(e.id) || tailIds.has(e.id))
+}
 
 function stateFile(userDataPath: string, chatId: string): string {
   const safe = chatId.replace(/[^a-zA-Z0-9_-]/g, '_')
@@ -93,15 +115,31 @@ export function mergeCompactSummaries(
   return list.slice(-MAX_COMPACT_SUMMARIES)
 }
 
-export function saveAssistantState(userDataPath: string, chatId: string, state: AssistantState): void {
+/**
+ * Сохраняет состояние чата. Возвращает false, если записать не удалось:
+ * вызывающий (лёгкая очистка) обязан отменить операцию, иначе в истории
+ * появились бы `[recall:id]` без оригинала.
+ *
+ * Незаданное поле (`undefined`) НЕ означает «очистить»: берётся значение с
+ * диска. Раньше вызов, обновлявший только `janitorArchive`, молча стирал
+ * индекс прошлых резюме (`compactSummaries`) — recall_context терял их.
+ */
+export function saveAssistantState(
+  userDataPath: string,
+  chatId: string,
+  state: AssistantState,
+  opts: { keepIds?: Iterable<string> } = {},
+): boolean {
   try {
     mkdirSync(join(userDataPath, 'assistants-state'), { recursive: true })
+    const previous = existsSync(stateFile(userDataPath, chatId)) ? loadAssistantState(userDataPath, chatId) : null
     const payload = {
       version: ASSISTANT_STATE_VERSION,
-      constitution: state.constitution ?? [],
-      janitorArchive: (state.janitorArchive ?? []).slice(-MAX_ARCHIVE_ENTRIES),
-      compactSummaries: (state.compactSummaries ?? []).slice(-MAX_COMPACT_SUMMARIES),
+      constitution: state.constitution ?? previous?.constitution ?? [],
+      janitorArchive: capArchive(state.janitorArchive ?? previous?.janitorArchive ?? [], opts.keepIds),
+      compactSummaries: (state.compactSummaries ?? previous?.compactSummaries ?? []).slice(-MAX_COMPACT_SUMMARIES),
     }
     writeFileSync(stateFile(userDataPath, chatId), JSON.stringify(payload))
-  } catch { /* персист не критичен */ }
+    return true
+  } catch { /* персист не критичен: решает вызывающий */ return false }
 }

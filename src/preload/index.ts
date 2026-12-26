@@ -691,6 +691,10 @@ const synteeAPI = {
     // контекста (чистка инструментов → при необходимости smart-компакция с
     // резюме). Возвращает тот же результат, что и chat:compact.
     compactSuggested: (chatId: string) => ipcRenderer.invoke('chat:compactSuggested', chatId),
+    // Предпросмотр лёгкой очистки: есть ли что чистить, сколько это даст
+    // токенов, разбивка по видам и итог последней очистки. Кнопка кольца
+    // показывает по нему подпись и статус «Инструменты очищены».
+    compactPreview: (chatId: string) => ipcRenderer.invoke('chat:compactPreview', chatId),
     // Отмена идущего сжатия (Stop, карточка-напоминание, индикатор). Прерывает
     // LLM-стрим резюме БЕЗ применения частичного результата (summary/divider не
     // пишутся). Возвращает { cancelled, runId?, reason? }: reason='saving' —

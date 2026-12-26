@@ -124,7 +124,11 @@ export async function measureChatContext(
   // Раньше сжатие брало getLiveMessages() (только граница divider'а) и могло
   // затянуть в резюме сообщения, которые пользователь исключил из контекста.
   const liveMessages = filterContextHistory(chatId, getMessagesAfterLatestCompactCached(chatId))
-  const rawHistory = buildContextHistory(liveMessages)
+  // Та же AI-копия, что уйдёт в модель (включая per-tool потолок, P1-16).
+  const rawHistory = buildContextHistory(liveMessages, {
+    toolTruncEnabled: settings.toolTruncEnabled,
+    toolMaxChars: settings.toolMaxChars,
+  })
 
   const assistants = getAssistantsSettings()
   const archive = assistants.enabled && assistants.janitorEnabled

@@ -13,6 +13,8 @@ import './ContextRing.css'
 interface ContextRingProps {
   info: ContextInfo | null
   compactSessionStats?: { count: number; totalTokensSaved: number }
+  /** Предпросмотр лёгкой очистки (chat:compactPreview): есть ли что чистить. */
+  cleanupPreview?: import('../../../../../shared/compactPreview').CleanupPreview | null
   chatId?: string
   goal?: import('../../../../../shared/types/goal').ChatGoal | null
   onGoalChange?: (goal: import('../../../../../shared/types/goal').ChatGoal | null) => void
@@ -50,7 +52,7 @@ const PANEL_GAP = 8
 const PANEL_EDGE = 16
 
 export default function ContextRing({
-  info, compactSessionStats, chatId, goal, onCompact,
+  info, compactSessionStats, cleanupPreview, chatId, goal, onCompact,
   onCompactCancel, compactActive, compactPhase, compactTrigger,
 }: ContextRingProps) {
   const [panelOpen, setPanelOpen] = useState(false)
@@ -78,7 +80,8 @@ export default function ContextRing({
   const hasCompactStats = !!compactSessionStats && compactSessionStats.count > 0
   // Кнопка говорит, что именно произойдёт при текущем объёме контекста
   // (режим выбирает main по своему замеру — подпись по тем же порогам).
-  const compactSuggestion = suggestCompact(totalTokens, thresholds)
+  // cleanupPreview добавляет второй факт: есть ли реально что чистить.
+  const compactSuggestion = suggestCompact(totalTokens, thresholds, cleanupPreview)
 
   // Кэш: отдельный показатель, в разбивку по частям запроса не входит —
   // кэшируется весь промпт целиком.
@@ -417,6 +420,57 @@ export default function ContextRing({
                       </div>
                     )}
 
+                    {/* Предпросмотр очистки инструментов: что реально можно
+                        свернуть сейчас и что дала последняя очистка. */}
+                    {cleanupPreview && (
+                      <div
+                        className="ctx-compact-clean"
+                        title="Анализ повторных и устаревших результатов инструментов в активной истории"
+                      >
+                        {!cleanupPreview.janitorEnabled ? (
+                          <span className="ctx-compact-clean-head">Очистка инструментов выключена</span>
+                        ) : cleanupPreview.available ? (
+                          <>
+                            <span className="ctx-compact-clean-head">
+                              Готово к очистке: <strong>{cleanupPreview.actions}</strong>
+                              {cleanupPreview.estimatedSavings > 0 && <> · ≈{formatNum(cleanupPreview.estimatedSavings)} tok</>}
+                            </span>
+                            <span className="ctx-compact-clean-break">
+                              дубли {cleanupPreview.byKind.dedup}
+                              <span className="ctx-compact-stats-sep"> · </span>
+                              перечитывания {cleanupPreview.byKind.reread}
+                              <span className="ctx-compact-stats-sep"> · </span>
+                              устаревшие {cleanupPreview.byKind.stale}
+                            </span>
+                            {cleanupPreview.scannedMessages > 0 && (
+                              <span className="ctx-compact-clean-meta">
+                                просмотрено {formatNum(cleanupPreview.scannedMessages)} сообщ.
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            <span className="ctx-compact-clean-head">
+                              Чистить нечего
+                              {cleanupPreview.lastCleanup && (
+                                <> · последняя очистка −{formatNum(cleanupPreview.lastCleanup.saved)} tok</>
+                              )}
+                            </span>
+                            {cleanupPreview.lastCleanup && (
+                              <span className="ctx-compact-clean-break">
+                                свёрнуто {cleanupPreview.lastCleanup.actions}
+                                {cleanupPreview.lastCleanup.scannedMessages
+                                  ? ` · обработано ${formatNum(cleanupPreview.lastCleanup.scannedMessages)} сообщ.`
+                                  : ''}
+                                <span className="ctx-compact-stats-sep"> · </span>
+                                {cleanupPreview.lastCleanup.trigger === 'auto' ? 'авто' : 'вручную'}
+                              </span>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
+
                     {(thresholds.recommendAt > 0 || chatId) && (
                       <div className="ctx-actions">
                         {thresholds.recommendAt > 0 && (compactActive ? (
@@ -437,7 +491,7 @@ export default function ContextRing({
                         ) : (
                           <button
                             type="button"
-                            className="context-manager-launch ctx-act-btn"
+                            className={`context-manager-launch ctx-act-btn${compactSuggestion.idle ? ' ctx-act-btn--idle' : ''}`}
                             onClick={() => { setPanelOpen(false); void onCompact?.() }}
                             disabled={!onCompact}
                             title={onCompact ? compactSuggestion.hint : 'Сжатие недоступно в этом окне'}

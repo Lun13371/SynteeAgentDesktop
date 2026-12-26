@@ -149,7 +149,13 @@ export interface Message {
   compactSummary?: string
   /** Статистика сжатия (заполняется только у compact-разделителей).
    *  Используется ContextRing для показа кол-ва сжатий и сэкономленных токенов. */
-  compactStats?: { removedCount: number; tokensBefore: number; tokensAfter: number; tokensSaved: number }
+  compactStats?: {
+    removedCount: number; tokensBefore: number; tokensAfter: number; tokensSaved: number
+    /** Сколько сообщений просмотрел анализ (лёгкая очистка). */
+    scannedMessages?: number
+    /** Разбивка очистки по видам: точные дубли / перечитывания / устаревшие. */
+    byKind?: { dedup: number; reread: number; stale: number }
+  }
   /** Граница AI-контекста для compact-разделителя: сообщения с createdAt
    *  больше этого значения попадают в live-историю, меньшие — отсечены
    *  резюме. Вынесена отдельно от createdAt, чтобы плашка стояла В КОНЦЕ

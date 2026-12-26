@@ -65,6 +65,7 @@ import {
   persistTailToolTrimWithSnapshot,
 } from './chatCompaction'
 import { getSystemPrompt } from './chatSystemPrompt'
+import { adaptiveMinSavingsTokens } from '../../core/context/lightCompaction'
 import { readContextStore, measureChatContext } from './chatContextMeasure'
 import {
   abortCompactOperation, acquireCompactSlot, compactRuns, CompactAbortedError,
@@ -650,7 +651,12 @@ export async function runSmartCompactIfDue(
       chatId, tokens, lightAt, autoAt, measured.contextWindow, measured.modelId)
 
     // ── Ступень 1: лёгкая очистка инструментов (без AI) ────────────────────
-    const light = await runLightCompact({ store, chatId, win, trigger: 'auto', measured })
+    // Фоновая очистка должна экономить заметно относительно текущего контекста:
+    // персист переписывает старую историю и инвалидирует префиксный кэш.
+    const light = await runLightCompact({
+      store, chatId, win, trigger: 'auto', measured,
+      minSavingsTokens: adaptiveMinSavingsTokens(tokens),
+    })
     if (light.cancelled) {
       // Отмену пользователем не запоминаем: следующий ход попробует снова.
       smartSkips.delete(chatId)
@@ -761,15 +767,21 @@ export async function runSuggestedCompact(opts: {
   log('[chat:compact:suggested] chatId=%s tokens=%d lightAt=%d autoAt=%d window=%d',
     chatId, measured.tokens, lightAt, autoAt, measured.contextWindow)
 
+  // P0-2: подпись кнопки считается по тем же порогам (suggestCompact):
+  // «Сжать с резюме» — только когда контекст выше autoAt. Ниже этого порога
+  // кнопка обещает бесплатную очистку без AI, поэтому уходить в суммаризатор
+  // «потому что чистить нечего» нельзя.
+  const summaryWanted = autoAt > 0 && measured.tokens >= autoAt
+
   // Ступень 1 — чистка инструментов. Всегда первая: 0 токенов, 0 потерь.
   const light = await runLightCompact({ store, chatId, win, trigger: 'manual', measured })
   if (light.cancelled || light.error) return light
 
   const cleaned = !!light.stats
   const afterLight = light.stats?.tokensAfter ?? measured.tokens
-  // Резюме нужно, если чистки не хватило до порога полной компакции либо
-  // чистить было нечего, а пользователь всё равно просит место.
-  const needSummary = cleaned ? afterLight >= autoAt : true
+  // Резюме нужно, если оно было обещано И чистка не опустила контекст ниже
+  // autoAt (или чистить было нечего).
+  const needSummary = summaryWanted && (!cleaned || afterLight >= autoAt)
   if (!needSummary) {
     log('[chat:compact:suggested] light-only chatId=%s tokens %d→%d (autoAt=%d)',
       chatId, measured.tokens, afterLight, autoAt)

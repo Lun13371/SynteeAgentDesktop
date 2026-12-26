@@ -60,7 +60,7 @@ import { sanitizeToolInstructions, splitSystemPromptForCache } from '../prompts/
 import { executeCode, EphemeralArtifactStore } from '../codeMode'
 import type { CodeTraceEntry } from '../codeMode'
 import {
-  formatCompactSummaryList, formatRecallSearch, Janitor, readCompactSummary, searchContextRecall,
+  collectRecallRefs, formatCompactSummaryList, formatRecallSearch, Janitor, readCompactSummary, searchContextRecall,
 } from '../context/janitor'
 import { PlanProgress } from '../context/planProgress'
 import { runOrderedTools } from './toolSchedule'
@@ -327,10 +327,16 @@ export class Agent {
     }
   }
 
-  /** Слив состояния мини-агентов на диск (конституция + recall-архив).
-   *  Воркер живёт один запрос — без этого ограничения юзера и архив
-   *  умирают между сообщениями чата. */
-  private persistStateNow(): void {
+  /**
+   * Слив состояния мини-агентов на диск (конституция + recall-архив).
+   * Воркер живёт один запрос — без этого ограничения юзера и архив
+   * умирают между сообщениями чата.
+   *
+   * `messages` — текущая история рана: по ней считаются живые `[recall:id]`,
+   * чтобы обрезка архива по лимиту не выбросила запись, на которую модель
+   * ещё ссылается.
+   */
+  private persistStateNow(messages?: AgentMessage[]): void {
     if (!this.persistAssistantState || !this.chatId || !this.userDataPath) return
     // Резюме сжатий пишет main (во время рана туда могло добавиться новое) —
     // объединяем с диском, иначе наша запись затёрла бы свежее резюме.
@@ -344,6 +350,8 @@ export class Agent {
       constitution: this.constitution.list(),
       janitorArchive: this.janitor.getArchiveEntries(),
       compactSummaries: summaries,
+    }, {
+      keepIds: collectRecallRefs(messages as Array<{ content?: unknown }> | undefined),
     })
   }
 
@@ -422,7 +430,7 @@ export class Agent {
     })
     callbacks.onContextUpdate?.({ modelId: model?.modelId, providerId: model?.providerId, promptTokens: after.estimated, breakdown: after.breakdown })
     // Архив вырос — сливаем на диск, чтобы [recall:id] пережил смену воркера.
-    if (applied.some(a => a.kind === 'summarize_stale')) this.persistStateNow()
+    if (applied.some(a => a.kind === 'summarize_stale')) this.persistStateNow(messages)
     log('[Agent] janitor: %d actions, estimated %d tokens saved (%dms)', applied.length, saved, report.durationMs)
   }
 
@@ -2338,6 +2346,8 @@ export class Agent {
             // от переполнения контекста — rolling-компакция.
             || fn.name.startsWith('plugin__')
             || fn.name.startsWith('mcp__')
+          // Список синхронизирован с core/context/toolResultPolicy (его
+          // применяет пересборка истории из БД — P1-16).
           const perToolMax = (fn.name === 'search_code' || fn.name === 'get_file_outline')
             ? Math.max(ctxSettings.toolMaxChars, 20000)
             : ctxSettings.toolMaxChars

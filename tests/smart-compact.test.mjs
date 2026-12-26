@@ -118,13 +118,18 @@ const smart = (messages, settings, summaryFn, prevSummary) =>
 
 // ── getCompactThresholds ────────────────────────────────────────────────────
 
-test('пороги: 50%/220k · 60%/280k · light 70%/200k · auto 80%/500k', () => {
+test('пороги: 50%/220k · 60%/280k · light 70%/200k · auto 75% окна (не ниже прежних 80%/500k)', () => {
   const j = (t) => JSON.stringify(t)
   // 1M-окно: рекомендация 220k (20%), повтор 280k, тихая чистка инструментов
-  // 200k (успевает РАНЬШЕ карточки), полное сжатие 500k.
-  assert.equal(j(getCompactThresholds(1_000_000, {})), j({ recommendAt: 220000, repeatAt: 280000, lightAt: 200000, autoAt: 500000 }))
+  // 200k (успевает РАНЬШЕ карточки), полное сжатие — 75% окна = 750k.
+  assert.equal(j(getCompactThresholds(1_000_000, {})), j({ recommendAt: 220000, repeatAt: 280000, lightAt: 200000, autoAt: 750000 }))
+  // Малые окна: 75% ниже прежних 80%, поэтому порог остаётся прежним.
   assert.equal(j(getCompactThresholds(200_000, {})), j({ recommendAt: 100000, repeatAt: 120000, lightAt: 140000, autoAt: 160000 }))
   assert.equal(j(getCompactThresholds(128_000, {})), j({ recommendAt: 64000, repeatAt: 76800, lightAt: 89600, autoAt: 102400 }))
+  // У полной ступени нет абсолютного потолка: она растёт вместе с окном.
+  assert.equal(getCompactThresholds(1_050_000, {}).autoAt, 787500)
+  assert.equal(getCompactThresholds(2_000_000, {}).autoAt, 1_500_000)
+  assert.equal(getCompactThresholds(700_000, {}).autoAt, 525000, 'перелом: 500k-кап vs 75% окна')
 })
 
 test('пороги: рекомендация выше «пола» контекста после сжатия', () => {

@@ -9,7 +9,8 @@ import { useShallow } from 'zustand/react/shallow'
 import { v4 as uuid } from 'uuid'
 import { useContextCounter } from '../../hooks/useContextCounter'
 import { useCompactReminder } from '../../hooks/useCompactReminder'
-import { clearCompactSnooze, saveCompactSnooze } from '../../utils/compactThresholds'
+import { useCleanupPreview } from '../../hooks/useCleanupPreview'
+import { clearCompactSnooze, loadCompactSnooze, saveCompactSnooze } from '../../utils/compactThresholds'
 import { useChatAutoscroll } from '../../hooks/useChatAutoscroll'
 import { useMessageJump } from '../../hooks/useMessageJump'
 import { useBackgroundLoadFullChat } from '../../hooks/useBackgroundLoadFullChat'
@@ -789,8 +790,17 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
       // возвращало карточку мгновенно и предлагало сжимать уже сжатое.
       // Откат сжатия (restore) наоборот снимает «молчание»: контекст снова
       // большой, и напоминание снова уместно.
+      //
+      // Лёгкая очистка инструментов НЕ перевзводит напоминание: она снимает
+      // лишь несколько тысяч токенов (повторы и устаревшие tool-результаты),
+      // «пол» контекста не меняет, а порог карточки после неё уезжал на +10%
+      // окна — и при частой авто-очистке напоминание не показывалось никогда.
+      // Единственное, что она делает с snooze: снимает «✕» (пользователь
+      // просил молчать до следующего сжатия, а оно состоялось).
       if (d.trigger === 'restore') clearCompactSnooze(d.chatId)
-      else saveCompactSnooze(d.chatId, 'compacted', d.tokensAfter)
+      else if (d.kind === 'light') {
+        if (loadCompactSnooze(d.chatId)?.mode === 'closed') clearCompactSnooze(d.chatId)
+      } else saveCompactSnooze(d.chatId, 'compacted', d.tokensAfter)
       if (d.chatId !== currentChatId) return
       // Текущий чат: перечитываем только что записанный snooze, чтобы карточка
       // ушла с экрана и не вернулась до прироста контекста.
@@ -1929,8 +1939,11 @@ const chatId = compactingCurrentChatIdRef.current
       // Сжатие состоялось — напоминание перевзводим ПО ПРИРОСТУ: база — токены
       // сразу после сжатия. Простое стирание snooze возвращало карточку тут же
       // (порог рекомендации ниже «пола» после сжатия), и она предлагала сжимать
-      // уже сжатое.
-      saveCompactSnooze(compactChatId, 'compacted', result.stats?.tokensAfter)
+      // уже сжатое. Лёгкая очистка (/compact light) контекст почти не двигает —
+      // её порог напоминания не перевзводим (см. chat:compacted выше).
+      if (result.stats?.mode !== 'light') {
+        saveCompactSnooze(compactChatId, 'compacted', result.stats?.tokensAfter)
+      }
       if (currentChatIdRef.current === compactChatId) compactReminderRefreshRef.current?.()
     } catch (e) {
       releaseGuard()
@@ -2943,6 +2956,17 @@ const chatId = compactingCurrentChatIdRef.current
     return { count, totalTokensSaved }
   }, [messages])
 
+  // Предпросмотр очистки инструментов: кнопка кольца и карточка-напоминание
+  // показывают по нему фактическую работу («Очистить · ≈32k» / «очищены ✓»),
+  // а не только порог по токенам. Хук объявлен здесь, потому что зависит от
+  // compactSessionStats (счётчик сжатий перевзводит запрос).
+  const cleanupPreview = useCleanupPreview({
+    chatId: currentChatId,
+    tokens: contextInfo?.total ?? 0,
+    compactCount: compactSessionStats.count,
+    enabled: showContextRing && !isIncognito && !!currentChatId,
+  })
+
   const displayMessages = useMemo(() => {
     let result = messages
     if (showLiveBubble) {
@@ -3458,6 +3482,7 @@ const chatId = compactingCurrentChatIdRef.current
                   limit={compactReminder.limit}
                   percent={compactReminder.percent}
                   thresholds={compactReminder.thresholds}
+                  cleanupPreview={cleanupPreview}
                   autoEnabled={compactReminder.prefs.smartAutoCompact}
                   smartActive={isSmartCompactingHere}
                   compacting={isManualCompactingHere}
@@ -3465,6 +3490,7 @@ const chatId = compactingCurrentChatIdRef.current
                   canRun={compactReminder.canRun}
                   blockedReason={compactReminder.blockedReason}
                   onCompact={() => { void runCompact(undefined, { suggested: true }) }}
+                  onCompactSmart={() => { void runCompact('smart') }}
                   onCancel={() => cancelCompact(currentChatId)}
                   onEnableAuto={enableSmartAutoCompact}
                   onSnooze={compactReminder.snoozeRepeat}
@@ -3504,6 +3530,7 @@ const chatId = compactingCurrentChatIdRef.current
               onBrowserModeChange={handleBrowserModeChange}
               workdir={currentWorkdir}
               compactSessionStats={compactSessionStats}
+              cleanupPreview={cleanupPreview}
               customCommands={customCommands}
               attachments={draftAttachments}
               onAttachmentsChange={handleAttachmentsChange}

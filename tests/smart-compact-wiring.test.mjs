@@ -45,7 +45,8 @@ test('main: автосжатие считает порог ЕДИНЫМ заме
   // только если после лёгкой очистки контекст всё ещё выше autoAt.
   assert.match(run, /const \{ lightAt, autoAt \} = getCompactThresholds/)
   assert.match(run, /if \(tokens < lightAt\) return/)
-  assert.match(run, /const light = await runLightCompact\(\{ store, chatId, win, trigger: 'auto', measured \}\)/)
+  assert.match(run, /const light = await runLightCompact\(\{\s*store, chatId, win, trigger: 'auto', measured,/)
+  assert.match(run, /minSavingsTokens: adaptiveMinSavingsTokens\(tokens\)/)
   assert.match(run, /const afterLight = light\.stats\?\.tokensAfter \?\? tokens/)
   assert.match(run, /if \(afterLight < autoAt\) \{/)
   assert.match(run, /const result = await runChatCompact\(\{/)

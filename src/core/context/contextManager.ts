@@ -118,9 +118,10 @@ export interface ContextSettings {
   compactRecommendTokens: number
   /**
    * Порог ПОЛНОЙ авто-компакции (AI-резюме), токены.
-   * 0 = авто (min(80% окна, 500k)). Лёгкая очистка инструментов (без AI)
-   * идёт раньше — на lightAt = min(70%, 200k), и только если она не сняла
-   * давление, запускается полное сжатие.
+   * 0 = авто: 75% окна, но не ниже прежних min(80% окна, 500k) — на 1M это 750k,
+   * на 200k — 160k. Лёгкая очистка инструментов (без AI) идёт раньше — на
+   * lightAt = min(70%, 200k), и только если она не сняла давление, запускается
+   * полное сжатие.
    */
   compactAutoTokens: number
 }
@@ -142,8 +143,8 @@ export const DEFAULT_CONTEXT_SETTINGS: ContextSettings = {
   compactReminders: true,
   showCompactResult: true,
   compactRelevance: true,
-  compactRecommendTokens: 0,   // 0 = авто: min(50% окна, 150k)
-  compactAutoTokens: 0,        // 0 = авто: min(80% окна, 500k)
+  compactRecommendTokens: 0,   // 0 = авто: min(50% окна, 220k)
+  compactAutoTokens: 0,        // 0 = авто: 75% окна (без абсолютного потолка)
 }
 
 export function getContextSettings(input: Record<string, unknown> | Partial<ContextSettings>): ContextSettings {
@@ -155,20 +156,24 @@ export function getContextSettings(input: Record<string, unknown> | Partial<Cont
 }
 
 // ─── Пороги сжатия ───────────────────────────────────────────────────────────
-// Четыре ступени относительно окна модели, каждая с абсолютным потолком:
+// Четыре ступени относительно окна модели:
 //   recommend — «пора подумать о сжатии»:    min(50% окна, 220k)
 //   repeat    — «напомнить ещё раз»:         min(60% окна, 280k)
 //   light     — лёгкая очистка инструментов: min(70% окна, 200k)
-//   auto      — полная smart-компакция (AI): min(80% окна, 500k)
+//   auto      — полная smart-компакция (AI): 75% окна (без потолка)
 //
 // Двухступенчатость: на light контекст чистится БЕЗ вызова суммаризатора
 // (повторы, перечитывания, устаревшие тяжёлые tool-результаты → резюме в
 // архиве), и только если после этого контекст всё ещё выше auto, запускается
-// полная smart-компакция с резюме. Раньше уже на 250k (1M-окно) сжималась
-// вся старая история — теперь на 1M-окне резюме пишется только с 500k.
+// полная smart-компакция с резюме.
 //
-// Абсолютные потолки важны для моделей с 1M+ контекста: 80% от 1M = 800k —
-// это уже не «рабочий» контекст, а свалка, поэтому auto упирается в 500k.
+// У полной ступени абсолютного потолка НЕТ: она считается от окна модели —
+// 75% окна (на 1M это 750k, на 1.05M — 787.5k), но НЕ НИЖЕ прежней ступени
+// min(80% окна, 500k). Так на больших окнах полное сжатие приходит позже
+// (раньше кап 500k срабатывал, когда модель с 1M ещё спокойно работала), а
+// на малых окнах порог не снижается. Напоминания (220k / 280k) и тихая чистка
+// (200k) остаются с потолками — они про «пора обратить внимание», а не про
+// объём окна.
 // Переопределения пользователя (compactRecommendTokens / compactAutoTokens,
 // 0 = авто) валидируются: нечисловые/отрицательные → авто, слишком большие →
 // clamp по окну. Ступени сжатия упорядочены light < auto, напоминания —
@@ -187,8 +192,10 @@ const COMPACT_REPEAT_PCT = 60
 const COMPACT_REPEAT_CAP = 280_000
 const COMPACT_LIGHT_PCT = 70
 const COMPACT_LIGHT_CAP = 200_000
-const COMPACT_AUTO_PCT = 80
-const COMPACT_AUTO_CAP = 500_000
+const COMPACT_AUTO_PCT = 75
+/** Прежняя ступень полного сжатия: порог не опускаем ниже неё (малые окна). */
+const COMPACT_AUTO_LEGACY_PCT = 80
+const COMPACT_AUTO_LEGACY_CAP = 500_000
 
 export interface CompactThresholds {
   /** Порог, после которого пользователю показывается напоминание. */
@@ -206,7 +213,7 @@ export function getCompactThresholds(
   settings: Partial<ContextSettings> = {},
 ): CompactThresholds {
   const window = Number.isFinite(windowTokens) && windowTokens > 0 ? Math.floor(windowTokens) : 128_000
-  const base = (pct: number, cap: number): number => Math.max(1, Math.min(Math.floor(window * pct / 100), cap))
+  const base = (pct: number, cap = Number.POSITIVE_INFINITY): number => Math.max(1, Math.min(Math.floor(window * pct / 100), cap))
   // Валидированное переопределение: 0 / NaN / <0 / мусор → авто-значение.
   const pick = (override: unknown, auto: number): number => {
     const n = typeof override === 'number' && Number.isFinite(override) && override > 0 ? Math.floor(override) : auto
@@ -214,7 +221,12 @@ export function getCompactThresholds(
   }
 
   let recommendAt = pick(settings.compactRecommendTokens, base(COMPACT_RECOMMEND_PCT, COMPACT_RECOMMEND_CAP))
-  const autoAt = pick(settings.compactAutoTokens, base(COMPACT_AUTO_PCT, COMPACT_AUTO_CAP))
+  // Полная ступень: 75% окна, но не ниже прежнего min(80% окна, 500k) —
+  // на малых окнах порог не снижается, на больших растёт вместе с окном.
+  const autoAt = pick(
+    settings.compactAutoTokens,
+    Math.max(base(COMPACT_AUTO_LEGACY_PCT, COMPACT_AUTO_LEGACY_CAP), base(COMPACT_AUTO_PCT)),
+  )
   const gap = window >= 4 ? 1 : 0
   // Ступени втискиваются сверху вниз: light всегда < auto, recommend < repeat.
   // Ручной порог auto ниже авто-значения не ломает порядок — он просто сдвигает
@@ -257,6 +269,10 @@ export interface ChatMessage {
   janitorCollapsed?: boolean
   /** Failed, visual or diff results must retain their exact contents. */
   janitorProtected?: boolean
+  /** Результат усечён ТОЛЬКО в AI-копии истории (per-tool потолок как в ране).
+   *  В БД лежит полный оригинал, поэтому персист такой view-усечённый текст
+   *  обратно в tool_steps писать нельзя. */
+  viewTruncated?: boolean
   tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>
   tool_call_id?: string
   name?: string
@@ -823,6 +839,10 @@ async function trimTailToolResults(
     if (m.role !== 'tool' || typeof m.content !== 'string') continue
     verbatim++
     if (verbatim <= TAIL_VERBATIM_TOOL_RESULTS) continue
+    // Защищённые результаты (ошибки, diff, визуал, пины) и синтетические
+    // пометки не режутся даже в хвосте мега-хода: раньше эта ветка не
+    // смотрела на janitorProtected и могла обрезать диагностику правки.
+    if (m.janitorProtected || m.imagePaths?.length || m.synthesizedContent) continue
     if (m.content.length > TAIL_TOOL_CAP_CHARS) {
       next[i] = { ...m, content: truncateToolResult(m.content, TAIL_TOOL_CAP_CHARS) }
       trimmed++

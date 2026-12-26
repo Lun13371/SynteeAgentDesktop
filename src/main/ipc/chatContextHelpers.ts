@@ -1,7 +1,20 @@
 import type { Message, ReplyTarget } from '../../shared/types'
 import type { ChatMessage } from '../../core/context/contextManager'
+import { truncateToolResultForAi } from '../../core/context/toolResultPolicy'
 import { stripAttachTokens } from '../../shared/attachmentMarkdown'
 import { STEER_MARKER } from '../../shared/steer'
+
+/**
+ * Как пересобирать историю для AI-запроса.
+ *
+ * `toolTruncEnabled` / `toolMaxChars` — та же политика усечения, что в ране
+ * агента (`truncateToolResultForAi`): модель на каждом ходе видит один и тот
+ * же по размеру результат, а не «6000 симв в ране, 180k из БД на следующем».
+ */
+export interface BuildContextHistoryOptions {
+  toolTruncEnabled?: boolean
+  toolMaxChars?: number
+}
 
 /**
  * Сколько tool-call'ов было в чате — для метаданных кольца контекста.
@@ -57,7 +70,7 @@ export function formatReplyQuote(replyTo: ReplyTarget[]): string {
  *   - planData с toolSteps → полный разворот tool_calls + tool_results
  * UI PlanCard читает planData из БД напрямую, эта функция его не затрагивает.
  */
-export function messageToContextMessages(message: Message, includeTodo = true): ChatMessage[] {
+export function messageToContextMessages(message: Message, includeTodo = true, options: BuildContextHistoryOptions = {}): ChatMessage[] {
   const steps = message.toolSteps ?? []
   const todo = includeTodo ? message.todo : undefined
 
@@ -311,10 +324,15 @@ export function messageToContextMessages(message: Message, includeTodo = true): 
     for (const call of validCalls) {
       const toolResult = iter.results.get(call.callId)
       if (!toolResult) continue  // скип — result отсутствует
+      const raw = toolResult.content ?? ''
+      const view = toolResult.synthesized
+        ? { text: raw, truncated: false }
+        : truncateToolResultForAi(raw, call.toolName, options)
       result.push({
         role: 'tool',
-        content: toolResult.content ?? '',
+        content: view.text,
         ...(toolResult.synthesized ? { synthesizedContent: true } : {}),
+        ...(view.truncated ? { viewTruncated: true } : {}),
         ...(toolResult.janitorProtected ? { janitorProtected: true } : {}),
         ...(toolResult.imagePaths?.length ? { imagePaths: toolResult.imagePaths } : {}),
         tool_call_id: call.callId,
@@ -336,7 +354,7 @@ export function messageToContextMessages(message: Message, includeTodo = true): 
 }
 
 /** A todo is a complete snapshot. Replay the latest visible snapshot only. */
-export function buildContextHistory(messages: Message[]): ChatMessage[] {
+export function buildContextHistory(messages: Message[], options: BuildContextHistoryOptions = {}): ChatMessage[] {
   let latestTodo = messages.length - 1
   while (latestTodo >= 0) {
     const message = messages[latestTodo]
@@ -344,7 +362,7 @@ export function buildContextHistory(messages: Message[]): ChatMessage[] {
     latestTodo--
   }
   return messages.flatMap((message, index) =>
-    messageToContextMessages(message, index === latestTodo)
+    messageToContextMessages(message, index === latestTodo, options)
       // sourceRole — роль РЕАЛЬНОГО Message из БД. Один Message может
       // развернуться в несколько ChatMessage (tool-раунды, §steer-реплики
       // с ролью 'user', todo-маркеры), поэтому по `role` нельзя понять,

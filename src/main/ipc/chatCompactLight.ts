@@ -29,13 +29,14 @@ import {
 } from '../../core/db'
 import { loadAssistantState, saveAssistantState } from '../../core/context/assistantState'
 import { mergeJanitorArchive, runLightToolCleanup } from '../../core/context/lightCompaction'
+import { collectRecallRefs } from '../../core/context/janitor'
 import { getAssistantsSettings } from '../assistants/bridge'
 import { measureChatContext } from './chatContextMeasure'
 import { invalidateHistoryCache } from './historyCache'
 import { slimMessagesForUI } from './slimMessages'
 import { activeRuns, activeRunMeta, emitRunStatus } from './chatShared'
 import { drainQueue, updateForegroundBusy } from './chatRunSupport'
-import { chatFeedTailAt, createLightCleanupDivider, emitChatCompacted, persistTailToolTrimWithSnapshot } from './chatCompaction'
+import { chatFeedTailAt, countPersistedTrims, createLightCleanupDivider, emitChatCompacted, persistTailToolTrimWithSnapshot } from './chatCompaction'
 import { buildContextUsagePayload } from '../../shared/contextUsage'
 import { forgetContextUsage, rememberContextUsage } from './contextUsageCache'
 import { getChatCost } from '../services/usageLedger'
@@ -120,6 +121,7 @@ export async function runLightCompact(opts: ChatCompactOptions): Promise<ChatCom
     const cleanup = runLightToolCleanup(measured.rawHistory, assistants, {
       calibrationKey: measured.calibration,
       archive: state?.janitorArchive,
+      minSavingsTokens: opts.minSavingsTokens,
     })
     if (!cleanup.compressed) {
       const reason = cleanup.skipReason ?? 'nothing-to-clean'
@@ -157,15 +159,30 @@ export async function runLightCompact(opts: ChatCompactOptions): Promise<ChatCom
 
     setCompactPhase(win, operation, 'saving')
 
+    // P0-6: если правки не осядут в БД (например, у шагов нет toolSteps или
+    // callId), очистку нельзя применять и тем более отчитываться о ней.
+    // Считаем план ДО записи архива, чтобы не оставить осиротевшие записи.
+    if (countPersistedTrims(cleanup.messages, measured.liveMessages) === 0) {
+      log('[chat:compact:light] nothing to persist chatId=%s trigger=%s', chatId, trigger)
+      return {
+        skipped: true,
+        skipReason: 'nothing-to-commit',
+        message: isAuto ? undefined : 'Очистка не применилась к истории — контекст не изменён.',
+        runId: operation.runId,
+      }
+    }
+
     const db = getDB()
     // Плашка в ленте — тот же разделитель, что у полной компакции, но с
-    // args='light': границу live-истории она НЕ двигает (см. getMessagesAfterLatestCompact),
+    // args='light': границу live-истории она НЕ двигает (см. getMessagesAfterCompact),
     // зато показывает статистику и умеет откатываться.
     const divider = createLightCleanupDivider(chatId, {
       collapsedCount: cleanup.actions.length,
       tokensBefore,
       tokensAfter,
       trigger,
+      scannedMessages: cleanup.scannedMessages,
+      byKind: cleanup.byKind,
       // Плашка в ленте — строго после последнего сообщения.
       createdAt: chatFeedTailAt(chatId),
     })
@@ -174,10 +191,32 @@ export async function runLightCompact(opts: ChatCompactOptions): Promise<ChatCom
     // tool-результаты (откат виден, а контекст остаётся сжатым).
     const existingArchiveIds = new Set((state?.janitorArchive ?? []).map(e => e.id))
     const addedArchiveIds = cleanup.archive.filter(e => !existingArchiveIds.has(e.id)).map(e => e.id)
+
+    // P0-5: оригиналы для `[recall:id]` обязаны лежать на диске ДО того, как
+    // результат в БД заменится ссылкой. Архив аддитивен и идемпотентен,
+    // поэтому пишем его первым; отказ записи отменяет очистку целиком.
+    const archiveSaved = saveAssistantState(userDataPath, chatId, {
+      constitution: state?.constitution ?? [],
+      janitorArchive: mergeJanitorArchive(state?.janitorArchive, cleanup.archive),
+    }, {
+      // Записи с живыми [recall:id] не выбрасываем при обрезке архива:
+      // иначе ссылка остаётся, а оригинала нет.
+      keepIds: collectRecallRefs(cleanup.messages),
+    })
+    if (!archiveSaved) {
+      log('[chat:compact:light] archive persist failed chatId=%s — cleanup aborted', chatId)
+      compactOutcome = 'error'
+      return {
+        error: 'Не удалось сохранить архив оригиналов — очистка отменена, контекст не изменён.',
+        runId: operation.runId,
+      }
+    }
+
     const tx = db.transaction(() => {
       // 1) Ужатые tool-результаты → tool_steps (снимок прежних значений —
       //    для отката). Без этого следующий запрос пересобрал бы полный вес.
       const trim = persistTailToolTrimWithSnapshot(cleanup.messages, measured.liveMessages)
+      if (trim.count === 0) return trim
       // 2) Плашка в ленту (saveMessage дёргает invalidateHistoryCache).
       saveMessage(divider)
       // 3) Снимок для отката: резюме не менялось, менялись только tool_steps
@@ -202,13 +241,16 @@ export async function runLightCompact(opts: ChatCompactOptions): Promise<ChatCom
       return { cancelled: true, message: 'Сжатие отменено — контекст не изменён', runId: operation.runId }
     }
     const trimmed = tx()
-
-    // 3) Recall-архив — на диск: `[recall:id]` в персистентных tool_steps
-    //    должен пережить смену воркера и перезапуск приложения.
-    saveAssistantState(userDataPath, chatId, {
-      constitution: state?.constitution ?? [],
-      janitorArchive: mergeJanitorArchive(state?.janitorArchive, cleanup.archive),
-    })
+    if (trimmed.count === 0) {
+      // Гонка: история изменилась между планом и транзакцией.
+      log('[chat:compact:light] nothing persisted (race) chatId=%s trigger=%s', chatId, trigger)
+      return {
+        skipped: true,
+        skipReason: 'nothing-to-commit',
+        message: isAuto ? undefined : 'Очистка не применилась к истории — контекст не изменён.',
+        runId: operation.runId,
+      }
+    }
 
     // Кэш истории держит tool_steps старого вида — сбрасываем, иначе
     // следующий замер/запрос снова увидел бы полный вес.

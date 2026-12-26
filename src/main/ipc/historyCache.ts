@@ -26,6 +26,15 @@ interface CacheEntry {
 const _historyCache = new Map<string, CacheEntry>()
 const _liveHistoryCache = new Map<string, CacheEntry>()
 const _chatVersions = new Map<string, number>()
+/** Подписчики на изменение истории (кэши производных расчётов, например
+ *  предпросмотра очистки инструментов). */
+const _invalidationListeners = new Set<(chatId: string) => void>()
+
+/** Регистрирует слушателя инвалидации истории; возвращает отписку. */
+export function onHistoryInvalidated(listener: (chatId: string) => void): () => void {
+  _invalidationListeners.add(listener)
+  return () => { _invalidationListeners.delete(listener) }
+}
 const HISTORY_CACHE_CAP = 20
 // Бюджет по ОБЪЁМУ: одна запись — это распарсенная история чата, где
 // toolSteps содержат выводы инструментов (до сотен КБ на шаг). Кап «20 чатов»
@@ -83,6 +92,9 @@ export function invalidateHistoryCache(chatId: string): void {
   _chatVersions.set(chatId, v)
   _historyCache.delete(chatId)
   _liveHistoryCache.delete(chatId)
+  for (const listener of _invalidationListeners) {
+    try { listener(chatId) } catch { /* подписчик не должен ломать инвалидацию */ }
+  }
   // Cap _chatVersions: при превышении удаляем старейшие. Map сохраняет
   // insertion-order, keys().next() — самый старый. Без cap — медленная
   // утечка в долгоживущей сессии с множеством чатов.

@@ -50,6 +50,7 @@ import { attachBrowserWorkerBroker, disposeBrowserWorkerBroker } from '../../cor
 import { attachMcpWorkerBroker } from '../../core/mcp/mcpWorkerBroker'
 import { projectRequestHistory } from '../../core/context/historyCompressor'
 import { loadAssistantState } from '../../core/context/assistantState'
+import { repairArchiveFromDb } from './archiveRepair'
 import {
   applyRollingWindowAsync, getContextSettings, estimateTokens, estimateMessagesTokensAsync,
   getModelContextWindow,
@@ -360,7 +361,10 @@ async function runChatSendScoped(
       ? getLiveMessages(history)
       : filterContextHistory(params.chatId, getMessagesAfterLatestCompactCached(params.chatId, userMsg.id), userMsg.id)
     perfEvent('chat.history.load', perfMark() - historyStarted)
-    const rawHistory = buildContextHistory(liveMessages)
+    const rawHistory = buildContextHistory(liveMessages, {
+      toolTruncEnabled: ctxSettings.toolTruncEnabled,
+      toolMaxChars: ctxSettings.toolMaxChars,
+    })
     // §secrets — маскируем tool-результаты в истории: шаги в БД хранят output
     // тулов, и до фикса onStep-маскировки туда попадали сырые значения секретов
     // → история «возвращала» их модели на следующих ходах. Роль 'tool' —
@@ -1101,6 +1105,16 @@ async function runChatSendScoped(
     const briefingContinuity = !localModelAnswer && assistantsSettingsSnapshot.enabled && assistantsSettingsSnapshot.briefingEnabled
       ? await getBriefingContinuityWithin(chatWorkdir)
       : ''
+    // Архив оригиналов ограничен по числу записей: если лимит упёрся, часть
+    // записей вытеснена, а `[recall:id]` в истории остались. Возвращаем их из
+    // снимков отката БД до старта воркера (он читает архив с диска).
+    if (assistantsSettingsSnapshot.enabled && assistantsSettingsSnapshot.janitorEnabled && !isIncognitoRun) {
+      try {
+        repairArchiveFromDb(params.chatId)
+      } catch (e) {
+        log('[chat:send] archive repair failed: %s', (e as Error).message)
+      }
+    }
     const worker = new Worker(workerPath, {
       workerData: {
         storeData,

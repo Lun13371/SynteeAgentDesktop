@@ -21,6 +21,8 @@ export interface CompactReminderCardProps {
   limit: number
   percent: number
   thresholds: CompactThresholds
+  /** Предпросмотр лёгкой очистки (chat:compactPreview): есть ли что чистить. */
+  cleanupPreview?: import('../../../../../shared/compactPreview').CleanupPreview | null
   /** smartAutoCompact включён — карточка не предлагает «включить авто». */
   autoEnabled: boolean
   /** Фоновое smart-сжатие реально идёт (событие chat:compact-state, trigger=auto). */
@@ -34,6 +36,10 @@ export interface CompactReminderCardProps {
   /** Почему нельзя (ход идёт / очередь не пуста). */
   blockedReason: string | null
   onCompact: () => void
+  /** Явное полное сжатие с резюме (ручное, /compact smart). Нужно, когда
+   *  чистить инструменты нечего, а контекст всё равно большой: иначе кнопка
+   *  карточки предлагала бы работу, которой нет. */
+  onCompactSmart?: () => void
   onCancel: () => void
   onEnableAuto: () => void
   onSnooze: () => void
@@ -55,6 +61,7 @@ export default function CompactReminderCard({
   limit,
   percent,
   thresholds,
+  cleanupPreview,
   autoEnabled,
   smartActive,
   compacting,
@@ -62,6 +69,7 @@ export default function CompactReminderCard({
   canRun,
   blockedReason,
   onCompact,
+  onCompactSmart,
   onCancel,
   onEnableAuto,
   onSnooze,
@@ -73,7 +81,8 @@ export default function CompactReminderCard({
   // Кнопка не просто «сжать», а говорит, что именно произойдёт при текущем
   // объёме контекста. Режим всё равно выбирает main по своему замеру — подпись
   // считается по тем же порогам, поэтому разойтись с реальностью не может.
-  const suggestion = suggestCompact(tokens, thresholds)
+  // cleanupPreview сообщает, осталось ли что чистить после авто-очистки.
+  const suggestion = suggestCompact(tokens, thresholds, cleanupPreview)
   // Реальные этапы операции вместо выдуманного прогресс-бара: какие пройдены,
   // какой идёт сейчас. Порядок задан в shared/compactState — тот же, что
   // эмитит main, поэтому карточка не может «отстать» от реальности.
@@ -146,13 +155,15 @@ export default function CompactReminderCard({
             <button
               type="button"
               className="compact-reminder__btn compact-reminder__btn--primary"
-              onClick={onCompact}
+              onClick={suggestion.idle && onCompactSmart ? onCompactSmart : onCompact}
               disabled={!canRun}
               title={canRun
-                ? `${suggestion.hint} — черновик сохранится`
+                ? suggestion.idle && onCompactSmart
+                  ? 'Чистить инструменты нечего — старая история уйдёт в резюме (платный вызов AI), свежий хвост останется дословно'
+                  : `${suggestion.hint} — черновик сохранится`
                 : (blockedReason ?? 'Недоступно')}
             >
-              {suggestion.label}
+              {suggestion.idle && onCompactSmart ? 'Сжать с резюме' : suggestion.label}
             </button>
             {!autoEnabled && (
               <button

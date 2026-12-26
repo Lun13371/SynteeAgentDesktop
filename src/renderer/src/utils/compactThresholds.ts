@@ -10,6 +10,7 @@
  * чтобы рендер не падал, если в сохранённых настройках полей ещё нет.
  */
 import { getCompactThresholds as coreGetCompactThresholds } from '../../../core/context/contextManager'
+import type { CleanupPreview } from '../../../shared/compactPreview'
 
 export interface CompactPrefsSource {
   smartAutoCompact?: boolean
@@ -77,8 +78,9 @@ export function readCompactPrefs(raw: unknown): ResolvedCompactPrefs {
  * совместимости (используется только в подписях UI) — сами пороги считает
  * core, чтобы числа не расходились с main.
  *
- * Двухступенчатость: light = min(70% окна, 200k), полная компакция =
- * min(80% окна, 500k). Ниже — доля окна для ЛЁГКОЙ ступени.
+ * Двухступенчатость: light = min(70% окна, 200k), полная компакция = 75% окна
+ * (не ниже прежних min(80% окна, 500k) — на 1M это 750k). Ниже — доля окна
+ * для ЛЁГКОЙ ступени.
  */
 export function compactAutoFraction(windowTokens: number): number {
   if (windowTokens >= 1_000_000) return 0.2
@@ -114,9 +116,31 @@ export interface CompactSuggestion {
   label: string
   /** Тултип: цена и что останется в контексте. */
   hint: string
+  /** Работы для кнопки прямо сейчас нет (чистить нечего) — подпись это и говорит. */
+  idle?: boolean
 }
 
-export function suggestCompact(tokens: number, thresholds: CompactThresholds): CompactSuggestion {
+function formatSavedTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return ''
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M'
+  if (n >= 1000) return (n / 1000).toFixed(1) + 'k'
+  return String(Math.round(n))
+}
+
+/**
+ * Что сделает кнопка. Пороги — те же, что у main (`getCompactThresholds`), а
+ * `preview` (chat:compactPreview) говорит, есть ли вообще что чистить:
+ *   • ≥ autoAt                 → «Сжать с резюме» (сначала чистка, потом AI);
+ *   • есть кандидаты           → «Очистить инструменты · ≈Nk»;
+ *   • чистить нечего (≥ light) → «Инструменты очищены ✓» / «Очистка не требуется».
+ * Раньше кнопка судила только по числу токенов и предлагала очистку сразу
+ * после того, как автосжатие её уже выполнило.
+ */
+export function suggestCompact(
+  tokens: number,
+  thresholds: CompactThresholds,
+  preview?: CleanupPreview | null,
+): CompactSuggestion {
   if (thresholds.autoAt > 0 && tokens >= thresholds.autoAt) {
     return {
       mode: 'smart',
@@ -124,17 +148,31 @@ export function suggestCompact(tokens: number, thresholds: CompactThresholds): C
       hint: 'Сначала бесплатная очистка инструментов, затем старая история уйдёт в резюме — свежий хвост останется дословно',
     }
   }
-  if (thresholds.lightAt > 0 && tokens >= thresholds.lightAt) {
+  const overLight = thresholds.lightAt > 0 && tokens >= thresholds.lightAt
+  if (preview && preview.janitorEnabled) {
+    if (preview.available) {
+      const saved = formatSavedTokens(preview.estimatedSavings)
+      return {
+        mode: 'light',
+        label: saved ? `Очистить инструменты · ≈${saved}` : 'Очистить инструменты',
+        hint: `Свернуть повторные и устаревшие результаты инструментов (${preview.actions} шт${saved ? `, ≈${saved} tok` : ''}) — без вызова AI, переписка не сжимается`,
+      }
+    }
+    // Кандидатов нет: выше порога это статус, ниже — та же кнопка без работы.
+    const last = preview.lastCleanup
     return {
       mode: 'light',
-      label: 'Очистить инструменты',
-      hint: 'Свернуть повторные и устаревшие результаты инструментов — без вызова AI, переписка не сжимается',
+      idle: true,
+      label: overLight ? (last ? 'Инструменты очищены ✓' : 'Очистка не требуется') : 'Очистить инструменты',
+      hint: last
+        ? `Повторных и устаревших результатов инструментов нет — последняя очистка дала −${formatSavedTokens(last.saved) || '0'} tok. Переписка не сжимается.`
+        : 'Повторных и устаревших результатов инструментов нет — чистить нечего. Переписка не сжимается.',
     }
   }
   return {
     mode: 'light',
-    label: 'Сжать по-умному',
-    hint: 'Сначала очистка инструментов; резюме — только если чистки не хватит',
+    label: 'Очистить инструменты',
+    hint: 'Свернуть повторные и устаревшие результаты инструментов — без вызова AI, переписка не сжимается',
   }
 }
 
@@ -152,7 +190,18 @@ export interface CompactSnoozeState {
   at: number
   /** Токенов в контексте сразу после сжатия — база для отсчёта прироста. */
   tokens?: number
+  /** Версия формата записи (см. SNOOZE_VERSION). */
+  v?: number
 }
+
+/**
+ * Версия записи snooze. `compacted` без версии писались старой логикой,
+ * которая перевзводила напоминание на КАЖДОЙ лёгкой авто-очистке (база =
+ * контекст сразу после неё) — порог карточки уезжал на +10% окна при каждом
+ * проходе, и напоминание не показывалось никогда. Такие записи игнорируем:
+ * иначе у пользователя с уже накопленным snooze карточка так и не вернётся.
+ */
+const SNOOZE_VERSION = 2
 
 const SNOOZE_PREFIX = 'syntee.compactSnooze.'
 
@@ -167,10 +216,13 @@ export function loadCompactSnooze(chatId: string | null | undefined): CompactSno
     if (!raw) return null
     const parsed = JSON.parse(raw) as Partial<CompactSnoozeState>
     if (parsed?.mode !== 'repeat' && parsed?.mode !== 'closed' && parsed?.mode !== 'compacted') return null
+    // Устаревший перевзвод после лёгкой очистки — не доверяем базе прироста.
+    if (parsed.mode === 'compacted' && parsed.v !== SNOOZE_VERSION) return null
     return {
       mode: parsed.mode,
       at: typeof parsed.at === 'number' ? parsed.at : 0,
       ...(typeof parsed.tokens === 'number' && Number.isFinite(parsed.tokens) ? { tokens: parsed.tokens } : {}),
+      ...(typeof parsed.v === 'number' ? { v: parsed.v } : {}),
     }
   } catch {
     return null
@@ -188,6 +240,7 @@ export function saveCompactSnooze(
     const state: CompactSnoozeState = {
       mode,
       at: Date.now(),
+      v: SNOOZE_VERSION,
       ...(typeof tokens === 'number' && Number.isFinite(tokens) ? { tokens } : {}),
     }
     window.localStorage.setItem(snoozeKey(chatId), JSON.stringify(state))

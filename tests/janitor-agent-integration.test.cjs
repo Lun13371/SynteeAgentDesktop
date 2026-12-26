@@ -263,6 +263,9 @@ test('the first ordinary request collapses exact saved tool repetitions at low c
 test('history conversion carries failure, diff and visual protection through Agent.run', async () => {
   const { messageToContextMessages } = load('src/main/ipc/chatContextHelpers.ts', {
     '../../shared/attachmentMarkdown': { stripAttachTokens: text => text }, '../../shared/steer': { STEER_MARKER: '[steer]' },
+    // Политика усечения AI-копии (P1-16): в этом стенде истории короткие,
+    // поэтому усечения нет — проверяем сохранность флагов защиты.
+    '../../core/context/toolResultPolicy': { truncateToolResultForAi: content => ({ text: content, truncated: false }) },
   })
   for (const extra of [{ success: false }, { success: true, diff: '+ source' }, { success: true, imagePaths: ['image.png'] }, { success: true, visualAnalysis: { status: 'responded' } }]) {
     const row = {

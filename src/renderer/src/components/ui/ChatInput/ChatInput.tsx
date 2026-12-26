@@ -88,6 +88,8 @@ interface ChatInputProps {
   workdir?: string
   /** Статистика сжатий сессии для ContextRing (кол-во + сэкономлено токенов). */
   compactSessionStats?: { count: number; totalTokensSaved: number }
+  /** Предпросмотр лёгкой очистки инструментов для кольца контекста. */
+  cleanupPreview?: import('../../../../../shared/compactPreview').CleanupPreview | null
   /** Слот над инпут-блоком (напоминание о сжатии контекста). Рендерится
    *  внутри .chat-input-wrap — контейнер абсолютный, снаружи карточка
    *  не встала бы над полем. */
@@ -173,6 +175,7 @@ function ChatInput({
   replyTo, onCancelReply,
   isGenerating, onStop,
   contextInfo, showContextRing = true,
+  cleanupPreview,
   aboveInput, onCompact,
   onCompactCancel, compactActive, compactPhase, compactTrigger,
   value, onChangeValue,
@@ -1428,6 +1431,7 @@ function ChatInput({
             <ContextRing
               info={contextInfo ?? null}
               compactSessionStats={compactSessionStats}
+              cleanupPreview={cleanupPreview}
               chatId={chatId}
               goal={goal}
               onGoalChange={onGoalChange}

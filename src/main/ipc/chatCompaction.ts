@@ -146,9 +146,16 @@ export function createLightCleanupDivider(chatId: string, opts: {
   /** Кто инициировал: ручной режим виден всегда, авто — по showCompactResult. */
   trigger?: 'auto' | 'manual'
   createdAt?: number
+  /** Сколько сообщений просмотрел анализ (P2-21). */
+  scannedMessages?: number
+  /** Разбивка по видам очистки (P2-22). */
+  byKind?: { dedup: number; reread: number; stale: number }
 }): Message {
   const tokensSaved = Math.max(0, opts.tokensBefore - opts.tokensAfter)
-  const content = `Результаты инструментов очищены • свёрнуто ${opts.collapsedCount} • ${fmtTokensK(opts.tokensBefore)}→${fmtTokensK(opts.tokensAfter)} токенов • сэкономлено ~${fmtTokensK(tokensSaved)}`
+  const processed = opts.scannedMessages && opts.scannedMessages > 0
+    ? ` • обработано ${opts.scannedMessages} сообщ.`
+    : ''
+  const content = `Результаты инструментов очищены • свёрнуто ${opts.collapsedCount}${processed} • ${fmtTokensK(opts.tokensBefore)}→${fmtTokensK(opts.tokensAfter)} токенов • сэкономлено ~${fmtTokensK(tokensSaved)}`
   return {
     id: uuid(),
     chatId,
@@ -165,6 +172,8 @@ export function createLightCleanupDivider(chatId: string, opts: {
       tokensBefore: opts.tokensBefore,
       tokensAfter: opts.tokensAfter,
       tokensSaved,
+      ...(opts.scannedMessages !== undefined ? { scannedMessages: opts.scannedMessages } : {}),
+      ...(opts.byKind ? { byKind: opts.byKind } : {}),
     },
   }
 }
@@ -267,24 +276,135 @@ export function compactDividerCreatedAt(tail: ChatMessage[], liveMessages: Messa
 }
 
 /**
+ * Синтетические id, которыми messageToContextMessages разворачивает шаги без
+ * callId (старые сообщения). Повторяем ту же нумерацию, чтобы правка сжатия
+ * нашла реальный шаг tool_result, а не молча ничего не сделала.
+ */
+export function toolResultKeys(steps: Array<{ type: string; callId?: string }>): string[] {
+  const keys: string[] = []
+  let iterIndex = 0
+  let callsInIter = 0
+  let resultsInIter = 0
+  let pending: string | null = null
+  for (const step of steps) {
+    if (step.type === 'tool_call') {
+      if (resultsInIter > 0) { iterIndex++; callsInIter = 0; resultsInIter = 0 }
+      pending = step.callId || `call_${iterIndex + 1}_${callsInIter}`
+      callsInIter++
+    } else if (step.type === 'tool_result') {
+      keys.push(step.callId || pending || `call_${iterIndex + 1}_${resultsInIter}`)
+      pending = null
+      resultsInIter++
+    }
+  }
+  return keys
+}
+
+/**
  * Применяет ужатые содержимые к шагам tool_result одного Message
  * (маппинг callId → content). Мутирует переданный массив; возвращает true,
  * если что-то изменилось. Чистая функция — вынесена для теста.
+ *
+ * `keys` — синтетические id по порядку tool_result (см. toolResultKeys):
+ * нужны для шагов без callId.
  */
 export function applyToolTrimToSteps(
   steps: Array<{ type: string; callId?: string; content?: string }>,
   trimByCallId: Map<string, string>,
+  resultKeys: string[] = [],
 ): boolean {
   let changed = false
+  let ordinal = 0
   for (const step of steps) {
     if (step.type !== 'tool_result') continue
-    const next = trimByCallId.get(step.callId ?? '')
+    const key = step.callId || resultKeys[ordinal] || ''
+    ordinal++
+    const next = trimByCallId.get(key)
     if (next !== undefined && step.content !== next) {
       step.content = next
       changed = true
     }
   }
   return changed
+}
+
+/**
+ * P2-23: то же для `iterations` — UI при наличии итераций показывает ИХ, а не
+ * tool_steps. Без синхронизации лента продолжала показывать полный результат,
+ * хотя модель уже получала свёрнутый.
+ */
+export function applyToolTrimToIterations(
+  iterations: NonNullable<Message['iterations']>,
+  trimByCallId: Map<string, string>,
+  resultKeys: string[] = [],
+): boolean {
+  let changed = false
+  let ordinal = 0
+  for (const iteration of iterations) {
+    for (const step of iteration.steps ?? []) {
+      if ((step as { type?: string }).type !== 'tool_result') continue
+      const callId = (step as { callId?: string }).callId || resultKeys[ordinal] || ''
+      ordinal++
+      const next = trimByCallId.get(callId)
+      const current = (step as { content?: string }).content
+      if (next !== undefined && current !== next) {
+        ;(step as { content?: string }).content = next
+        changed = true
+      }
+    }
+  }
+  return changed
+}
+
+/** План правки: какие Message и какие callId получат новый контент. */
+interface PlannedToolTrim {
+  msgId: string
+  row: Message
+  trimByCallId: Map<string, string>
+}
+
+function planToolTrims(tailMessages: ChatMessage[], liveMessages: Message[]): PlannedToolTrim[] {
+  // Ужатые содержимые, сгруппированные по родительскому Message:
+  // messageId → (callId → ужатый content)
+  const edits = new Map<string, Map<string, string>>()
+  for (const cm of tailMessages) {
+    if (cm.role !== 'tool' || !cm.messageId || !cm.tool_call_id) continue
+    if (typeof cm.content !== 'string') continue
+    if (cm.synthesizedContent) continue
+    // Усечение ТОЛЬКО AI-копии (per-tool потолок) не является сжатием:
+    // оригинал в БД полный и должен таким остаться. Свёрнутый джanitor'ом
+    // (janitorCollapsed) результат, наоборот, персистится.
+    if (cm.viewTruncated && !cm.janitorCollapsed) continue
+    let byCall = edits.get(cm.messageId)
+    if (!byCall) {
+      byCall = new Map()
+      edits.set(cm.messageId, byCall)
+    }
+    byCall.set(cm.tool_call_id, cm.content)
+  }
+  if (edits.size === 0) return []
+  const rowsById = new Map(liveMessages.map(m => [m.id, m]))
+  const planned: PlannedToolTrim[] = []
+  for (const [msgId, trimByCallId] of edits) {
+    const row = rowsById.get(msgId)
+    if (!row?.toolSteps?.length) continue
+    planned.push({ msgId, row, trimByCallId })
+  }
+  return planned
+}
+
+/**
+ * Сколько Message реально изменится, если применить очистку. Нужно, чтобы не
+ * отчитаться об очистке (и не поставить плашку), когда правки не оседают в БД.
+ */
+export function countPersistedTrims(tailMessages: ChatMessage[], liveMessages: Message[]): number {
+  let count = 0
+  for (const planned of planToolTrims(tailMessages, liveMessages)) {
+    const cloned = JSON.parse(JSON.stringify(planned.row.toolSteps)) as NonNullable<Message['toolSteps']>
+    const keys = toolResultKeys(cloned)
+    if (applyToolTrimToSteps(cloned, planned.trimByCallId, keys)) count++
+  }
+  return count
 }
 
 /**
@@ -324,39 +444,28 @@ export function persistTailToolTrim(tailMessages: ChatMessage[], liveMessages: M
  * повторном сжатии.
  */
 export function persistTailToolTrimWithSnapshot(tailMessages: ChatMessage[], liveMessages: Message[]): PersistedTailTrim {
-  // Ужатые содержимые, сгруппированные по родительскому Message:
-  // messageId → (callId → ужатый content)
-  const edits = new Map<string, Map<string, string>>()
-  for (const cm of tailMessages) {
-    if (cm.role !== 'tool' || !cm.messageId || !cm.tool_call_id) continue
-    if (typeof cm.content !== 'string') continue
-    if (cm.synthesizedContent) continue
-    let byCall = edits.get(cm.messageId)
-    if (!byCall) {
-      byCall = new Map()
-      edits.set(cm.messageId, byCall)
-    }
-    byCall.set(cm.tool_call_id, cm.content)
-  }
-  if (edits.size === 0) return { count: 0, snapshots: [] }
-
-  const rowsById = new Map(liveMessages.map(m => [m.id, m]))
   const snapshots: TrimmedMessageSnapshot[] = []
-  for (const [msgId, trimByCallId] of edits) {
-    const row = rowsById.get(msgId)
-    if (!row?.toolSteps?.length) continue
+  for (const planned of planToolTrims(tailMessages, liveMessages)) {
+    const { msgId, row, trimByCallId } = planned
     // Клонируем: rows — объекты из кэша getMessagesCached, мутация затронула
     // бы других потребителей кэша.
     const cloned = JSON.parse(JSON.stringify(row.toolSteps)) as NonNullable<Message['toolSteps']>
-    if (applyToolTrimToSteps(cloned, trimByCallId)) {
-      // Снимок делаем ДО записи: это единственная копия оригиналов.
-      snapshots.push({
-        id: msgId,
-        toolSteps: JSON.parse(JSON.stringify(row.toolSteps)),
-        iterations: row.iterations ? JSON.parse(JSON.stringify(row.iterations)) : null,
-      })
-      updateMessageToolSteps(msgId, cloned, row.iterations)
-    }
+    const keys = toolResultKeys(cloned)
+    const changedSteps = applyToolTrimToSteps(cloned, trimByCallId, keys)
+    const clonedIterations = row.iterations
+      ? JSON.parse(JSON.stringify(row.iterations)) as NonNullable<Message['iterations']>
+      : null
+    const changedIters = clonedIterations
+      ? applyToolTrimToIterations(clonedIterations, trimByCallId, keys)
+      : false
+    if (!changedSteps && !changedIters) continue
+    // Снимок делаем ДО записи: это единственная копия оригиналов.
+    snapshots.push({
+      id: msgId,
+      toolSteps: JSON.parse(JSON.stringify(row.toolSteps)),
+      iterations: row.iterations ? JSON.parse(JSON.stringify(row.iterations)) : null,
+    })
+    updateMessageToolSteps(msgId, cloned, (clonedIterations ?? row.iterations) as Message['iterations'])
   }
   return { count: snapshots.length, snapshots }
 }

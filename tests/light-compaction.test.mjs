@@ -246,7 +246,9 @@ test('main: /compact light делегируется до захвата слот
   const slotIdx = run.indexOf('const slot = acquireCompactSlot(chatId, trigger)')
   assert.ok(delegateIdx > 0 && slotIdx > delegateIdx, 'light обрабатывается до захвата слота')
   assert.match(run, /const \{ lightAt, autoAt \} = getCompactThresholds/)
-  assert.match(run, /const light = await runLightCompact\(\{ store, chatId, win, trigger: 'auto', measured \}\)/)
+  assert.match(run, /const light = await runLightCompact\(\{\s*store, chatId, win, trigger: 'auto', measured,/)
+  // Фоновая очистка стартует только при заметной экономии относительно объёма.
+  assert.match(run, /minSavingsTokens: adaptiveMinSavingsTokens\(tokens\)/)
   assert.match(run, /if \(afterLight < autoAt\) \{/)
   assert.match(run, /measured: light\.stats \? undefined : measured/)
   // Кулдаун различает ступени: отказ лёгкой очистки не откладывает полную
@@ -269,6 +271,8 @@ test('renderer: лёгкая очистка показывает плашку (�
 test('settings: подсказка про две ступени (light → auto), а не старые 70%/250k', () => {
   const tab = read('src/renderer/src/components/settings/ContextSettingsTab/ContextSettingsTab.tsx')
   assert.match(tab, /лёгкая очистка/i)
-  assert.match(tab, /500k/)
+  // Полная ступень — 75% окна (на 1M это 750k), без абсолютного потолка.
+  assert.match(tab, /750k/)
+  assert.match(tab, /75%/)
   assert.doesNotMatch(tab, /не позже 250k/)
 })

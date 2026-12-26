@@ -119,6 +119,9 @@ export function restoreCompact(chatId: string, dividerMessageId?: string): Compa
             saveAssistantState(userDataPath, chatId, {
               constitution: state.constitution ?? [],
               janitorArchive: kept,
+              // Индекс прошлых резюме не относится к откатываемой очистке —
+              // без явной передачи он бы стёрся (P0-3).
+              compactSummaries: state.compactSummaries ?? [],
             })
             log('[chat:compact:restore] archive entries dropped chatId=%s count=%d',
               chatId, state.janitorArchive.length - kept.length)

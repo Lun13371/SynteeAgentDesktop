@@ -49,8 +49,8 @@ function loadModule(rel, stubs) {
   return mod.exports
 }
 
-// 1.1M-окно, пороги 220k / 280k / 200k / 500k (как в core после B).
-const THRESHOLDS = { recommendAt: 220_000, repeatAt: 280_000, lightAt: 200_000, autoAt: 500_000 }
+// 1.1M-окно: 220k / 280k / 200k / 825k (75% окна — полная ступень).
+const THRESHOLDS = { recommendAt: 220_000, repeatAt: 280_000, lightAt: 200_000, autoAt: 825_000 }
 const thresholds = loadModule('src/renderer/src/utils/compactThresholds.ts', {
   '../../../core/context/contextManager': { getCompactThresholds: () => THRESHOLDS },
 })
@@ -110,6 +110,18 @@ test('после сжатия карточка молчит до заметно�
   assert.equal(visibleAt(261_600), true, 'прирост добрал до базы + 10% окна')
 })
 
+test('устаревший перевзвод «compacted» без версии игнорируется', () => {
+  // Старая логика перевзводила напоминание на каждой лёгкой авто-очистке:
+  // в localStorage остался compacted с базой ≈ текущего контекста, из-за чего
+  // карточка не показывалась никогда. Такую запись не читаем — карточка
+  // возвращается на обычном пороге рекомендации.
+  store.set('syntee.compactSnooze.chat-old', JSON.stringify({ mode: 'compacted', at: 1, tokens: 400_000 }))
+  assert.equal(thresholds.loadCompactSnooze('chat-old'), null)
+  thresholds.clearCompactSnooze('chat-1')
+  thresholds.saveCompactSnooze('chat-1', 'compacted', 151_600)
+  assert.notEqual(thresholds.loadCompactSnooze('chat-1'), null, 'новая запись читается')
+})
+
 test('«✕» и «Позже» работают как раньше', () => {
   thresholds.saveCompactSnooze('chat-1', 'closed')
   assert.equal(visibleAt(600_000), false, 'закрытая карточка молчит до следующего сжатия')
@@ -122,12 +134,13 @@ test('«✕» и «Позже» работают как раньше', () => {
   assert.equal(visibleAt(600_000), true, 'сброс возвращает обычный порог')
 })
 
-test('перевзвод wired в ChatPage: сжатие пишет compacted, откат — снимает', () => {
+test('перевзвод wired в ChatPage: полное сжатие пишет compacted, откат — снимает', () => {
   const page = read('src/renderer/src/pages/Chat/ChatPage.tsx')
-  // после успешного /compact
-  assert.match(page, /saveCompactSnooze\(compactChatId, 'compacted', result\.stats\?\.tokensAfter\)/)
+  // после успешного /compact (только полное — лёгкая очистка порог не двигает)
+  assert.match(page, /if \(result\.stats\?\.mode !== 'light'\) \{\s*saveCompactSnooze\(compactChatId, 'compacted', result\.stats\?\.tokensAfter\)/)
   // chat:compacted (любой чат, до проверки «текущий ли он»)
   assert.match(page, /if \(d\.trigger === 'restore'\) clearCompactSnooze\(d\.chatId\)/)
+  assert.match(page, /else if \(d\.kind === 'light'\) \{/)
   assert.match(page, /else saveCompactSnooze\(d\.chatId, 'compacted', d\.tokensAfter\)/)
   // в обработчике chat:compact-state snooze больше НЕ стирается
   const stateHandler = page.slice(page.indexOf('api.onCompactState('), page.indexOf('return () => { if (typeof off === \'function\') off() }'))
@@ -135,4 +148,16 @@ test('перевзвод wired в ChatPage: сжатие пишет compacted, �
   // хук перечитывает snooze после сжатия
   assert.match(page, /compactReminderRefreshRef\.current\?\.\(\)/)
   assert.match(read('src/renderer/src/hooks/useCompactReminder.ts'), /snooze\?\.mode === 'compacted'/)
+})
+
+test('лёгкая очистка инструментов НЕ перевзводит напоминание (иначе оно не появляется никогда)', () => {
+  const page = read('src/renderer/src/pages/Chat/ChatPage.tsx')
+  const handler = page.slice(page.indexOf("window.syntee.on('chat:compacted'"), page.indexOf("window.syntee.on('chat:compact-stream'"))
+  assert.ok(handler.length > 0)
+  // Ветка light не должна писать 'compacted' с базой tokensAfter: каждый
+  // авто-проход сдвигал порог карточки на +10% окна, и она не показывалась.
+  const lightBranch = handler.slice(handler.indexOf("else if (d.kind === 'light')"), handler.indexOf("} else saveCompactSnooze("))
+  assert.ok(lightBranch.length > 0, 'ветка light присутствует')
+  assert.doesNotMatch(lightBranch, /saveCompactSnooze/)
+  assert.match(lightBranch, /if \(loadCompactSnooze\(d\.chatId\)\?\.mode === 'closed'\) clearCompactSnooze\(d\.chatId\)/)
 })

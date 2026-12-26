@@ -85,6 +85,7 @@ import { getSystemPrompt } from './chatSystemPrompt'
 import { processAttachmentsAndStream } from './chatAttachments'
 import { runChatSend, chatSendHandler } from './chatSendEngine'
 import { runChatCompact, runSuggestedCompact, cancelChatCompact } from './chatCompactRun'
+import { getCompactCleanupPreview } from './chatCompactPreview'
 import { restoreCompact } from './chatCompactRestore'
 import { emitChatCompacted } from './chatCompaction'
 import { canRestoreCompact } from '../../core/db/compactHistory'
@@ -848,6 +849,18 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
    */
   ipcMain.handle('chat:compactSuggested', async (_event, chatId: string) => {
     return runSuggestedCompact({ store, chatId, win: mainWindow.getWindow() })
+  })
+
+  /**
+   * chat:compactPreview — что даст лёгкая очистка инструментов прямо сейчас.
+   *
+   * Кнопка сжатия в кольце контекста больше не судит только по числу токенов:
+   * она показывает ожидаемую экономию, а если чистить нечего — честное
+   * «Инструменты очищены ✓». Анализ кэшируется и сбрасывается вместе с
+   * кэшем истории чата.
+   */
+  ipcMain.handle('chat:compactPreview', async (_event, chatId: string) => {
+    return getCompactCleanupPreview(store, chatId)
   })
 
   // ── chat:compact:cancel — отмена идущей компакции (Stop, карточка, индикатор) ──
