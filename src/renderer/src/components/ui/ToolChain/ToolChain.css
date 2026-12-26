@@ -267,7 +267,7 @@
 .tc2-iter-header--open > .app-icon:last-child,
 .tc2-iter--group .tc2-iter-header > .app-icon:last-child,
 .tc2-iter--think .tc2-iter-header > .app-icon:last-child,
-.tc2-iter--fail .tc2-iter-header > .app-icon:last-child {
+.tc2-iter--fail > .tc2-iter-body > .tc2-iter-header > .app-icon:last-child {
   opacity: 1;
 }
 .tc2-iter-header:hover,
@@ -314,7 +314,10 @@
 .tc2-iter--run .tc2-iter-verb {
   color: var(--text-primary);
 }
-.tc2-iter--fail .tc2-iter-verb {
+/* Ошибка красит ТОЛЬКО свою строку: прежний селектор потомков задевал и
+   вложенные строки раскрытой группы — падал один вызов, а красными
+   становились все. */
+.tc2-iter--fail > .tc2-iter-body > .tc2-iter-header .tc2-iter-verb {
   color: #fca5a5;
 }
 
@@ -534,16 +537,6 @@
   border-left: 1px solid var(--overlay-3);
 }
 .tc2-group-iters .tc2-rail { width: 14px; }
-
-/* Пока серия ещё идёт (группа раскрыта автоматически), её строки — ровно те же
-   строки ленты, что были мгновение назад: без отступа вложенности и линии.
-   Иначе в момент схлопывания в группу строки прыгали бы вправо на 12px. */
-.tc2-group-iters--live {
-  margin-left: 0;
-  padding-left: 0;
-  border-left: none;
-}
-.tc2-group-iters--live .tc2-rail { width: 16px; }
 
 /* ── Анимации появления ─────────────────────────────────────────────── */
 /* Новая строка = новый DOM-узел, поэтому анимация проигрывается один раз
