@@ -21,6 +21,7 @@ import { compactStoredProjectScan } from '../../core/projectMap/projectScan'
 import { readProjectContextFiles } from '../../core/prompts/projectInstructions'
 import { resolveActive } from '../services/protectedVarsStore'
 import { getSkillManager } from '../../core/skills/skillManager'
+import { collectExtensionCatalog } from './extensionTools'
 
 import { getPluginManager } from '../../core/plugins/pluginManager'
 import { perfPhase, perfPhaseAsync } from '../../core/performanceDiagnostics'
@@ -199,6 +200,14 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
     }
 
     const promptWorkingMemory = compactWorkingMemoryForPrompt(workingMemory)
+
+    // §extensions-catalog: снимок каталога для динамических рекомендаций.
+    // Инкогнито — пусто (приватность); каталог не ломает промпт при ошибках.
+    let extensionCatalog: import('../../core/extensions/catalog').CatalogEntry[] = []
+    if (!isIncognito) {
+      extensionCatalog = withRetrySync('extensionCatalog', () =>
+        collectExtensionCatalog({ projectWorkdir: workdir, projectId: promptProjectId }, chatId), [])
+    }
     // Резюме больше не склеивается с рабочей памятью: оно уходит в промпт
     // отдельной секцией (compactionSummary) и живёт независимо от тумблера
     // памяти. Иначе при выключенной памяти sources.memory обнулял и его.
@@ -303,7 +312,7 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
         }
       : undefined
 
-    let systemPrompt = perfPhase('chat.system_prompt.build', () => buildSystemPrompt({ userName, memoryContext: sources.memory ? memoryContext : '', projectMap: projectMapInfo, workingMemory: sources.memory ? mergedWorkingMemory : '', compactionSummary: summary, customSystemPrompt: sources.instructions ? customSystemPrompt : undefined, workdir, projectContext: sources.projectFiles ? projectContext : undefined, projectInstructions: includedFiles, activeSkills, activePlugins, oneShotSkill, globalSkillsDir, globalPluginsDir, browserMode: promptBrowserMode, imageMode: promptImageMode, maxParallelSubAgents: (store.get('agentSettings', DEFAULT_AGENT_SETTINGS) as AgentSettings)?.maxParallelSubAgents, pluginContext: sources.projectFiles ? pluginContext : [], pluginSections: sources.instructions ? pluginSections : [], protectedVars, unavailableTools, memoryEnabled: getMemorySettings().enabled, globalMemoryEnabled: getGlobalMemoryEnabled(), goal: goalInfo, query }))
+    let systemPrompt = perfPhase('chat.system_prompt.build', () => buildSystemPrompt({ userName, memoryContext: sources.memory ? memoryContext : '', projectMap: projectMapInfo, workingMemory: sources.memory ? mergedWorkingMemory : '', compactionSummary: summary, customSystemPrompt: sources.instructions ? customSystemPrompt : undefined, workdir, projectContext: sources.projectFiles ? projectContext : undefined, projectInstructions: includedFiles, activeSkills, activePlugins, oneShotSkill, globalSkillsDir, globalPluginsDir, browserMode: promptBrowserMode, imageMode: promptImageMode, maxParallelSubAgents: (store.get('agentSettings', DEFAULT_AGENT_SETTINGS) as AgentSettings)?.maxParallelSubAgents, pluginContext: sources.projectFiles ? pluginContext : [], pluginSections: sources.instructions ? pluginSections : [], protectedVars, unavailableTools, memoryEnabled: getMemorySettings().enabled, globalMemoryEnabled: getGlobalMemoryEnabled(), goal: goalInfo, query, extensionCatalog }))
 
     // Хук prompt:before-build — последняя точка вмешательства плагинов
     // в system prompt (modify → новый текст).

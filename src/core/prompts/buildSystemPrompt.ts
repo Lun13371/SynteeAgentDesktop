@@ -34,6 +34,7 @@ import {
   buildSkillsBlock,
   buildOneShotSkillBlock,
   buildPluginsBlock,
+  buildRelevantExtensionsBlock,
   buildEnvironmentBlock,
   buildToolsBlock,
   buildWebBlock,
@@ -46,6 +47,7 @@ import {
   buildSecretsRulesBlock,
   PROJECT_MAP_GUIDANCE,
 } from './sections'
+import type { CatalogEntry } from '../extensions/catalog'
 import type { ProtectedVarPromptInfo, PromptSection, ProjectMapPromptInfo } from './sections'
 
 export type { PluginPromptInfo, ProtectedVarPromptInfo, PromptSection }
@@ -158,6 +160,13 @@ export interface SystemPromptParams {
   goal?: GoalPromptInfo
   /** Текст текущего запроса — для релевантности скиллов и памяти. */
   query?: string
+  /**
+   * Снимок каталога расширений для текущего чата (skills + MCP + плагины).
+   * buildRelevantExtensionsBlock берёт из него 1–5 релевантных записей под
+   * бюджет. Undefined — каталог не собирался (субагенты, превью) — секция
+   * не добавляется.
+   */
+  extensionCatalog?: CatalogEntry[]
 }
 
 export interface SystemPromptParts {
@@ -265,6 +274,7 @@ Session context arrives as a separate session_context message before each user t
   if (params.customSystemPrompt) push('custom', `## Custom instruction\n${params.customSystemPrompt}`)
   push('plugins', buildPluginsBlock(params.activePlugins, undefined, params.pluginSections))
   push('skills', buildSkillsBlock(params.activeSkills, params.query), ['get_skill'])
+  push('relevant-extensions', buildRelevantExtensionsBlock(params.extensionCatalog, params.query), ['get_skill', 'list_extensions'])
   push('one-shot-skill', buildOneShotSkillBlock(params.oneShotSkill))
   push('security', SECURITY_SECTION)
   push('work', WORK_SECTION)

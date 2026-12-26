@@ -95,11 +95,12 @@ export const BROWSER_RESEARCH_TOOL_NAMES = new Set([
 export const REQUEST_ACCESS_SCHEMA = {
   type: 'function' as const,
   function: {
-    name: 'request_access',
-    description: 'Ask the user to enable a disabled capability for this chat: browser_control (built-in browser tools) or image_generation (generate_image). If approved it becomes available in this run; if declined, continue without it.',
+      name: 'request_access',
+      description: 'Ask the user to enable a disabled capability for this chat: browser_control (built-in browser tools), image_generation (generate_image), skill or mcp (an extension marked "ask" in list_extensions). If approved it becomes available in this run; if declined, continue without it.',
     parameters: { type: 'object', properties: {
-      capability: enumeration(['browser_control', 'image_generation'], 'Capability to enable.'),
+      capability: enumeration(['browser_control', 'image_generation', 'skill', 'mcp'], 'Capability to enable.'),
       reason: string('Short reason shown to the user.'),
+      id: string('Skill id/name or MCP server id from list_extensions. Required for capability skill and mcp.'),
     }, required: ['capability'], additionalProperties: false },
   },
 }

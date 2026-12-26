@@ -49,6 +49,7 @@ const builder = load('src/core/prompts/buildSystemPrompt.ts', {
     ...codeMode,
     PROJECT_MAP_GUIDANCE: mapGuidance.PROJECT_MAP_GUIDANCE,
     buildSkillsBlock: empty,
+    buildRelevantExtensionsBlock: empty,
     buildOneShotSkillBlock: empty,
     buildPluginsBlock: empty,
     buildProjectMapBlock,

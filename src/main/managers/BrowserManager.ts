@@ -22,7 +22,7 @@
 // в window.__syntee_refs (Map) в контексте страницы — умирают при навигации,
 // модель обязана ре-снапшотиться после перехода.
 
-import { ipcMain, webContents, session, app, dialog, BrowserWindow } from 'electron'
+import { webContents, session, app, dialog, BrowserWindow } from 'electron'
 import { join } from 'path'
 import { rm } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
@@ -33,6 +33,8 @@ import { getChatBrowserMode, setChatBrowserMode, getChatModes, setChatImageMode 
 import { domAction, inspect, condition, isChildFrame, locate, refInfo, snapshot, clampTimeout, resolveFrame, limitSnapshotResult } from '../browser/pageAutomation'
 import { createHash } from 'node:crypto'
 import { BrowserExtras as defaultBrowserExtras } from '../browser/BrowserExtras'
+import { confirmWithUser } from '../services/agentConfirm'
+import { handleExtensionAccessRequest } from '../services/extensionAccess'
 
 /** Таб браузера в реестре менеджера. */
 export interface BrowserTabEntry {
@@ -59,7 +61,9 @@ export interface BrowserOpResult {
   /** request_access: подтверждено ли включение. */
   enabled?: boolean
   /** request_access: capability that was enabled. */
-  capability?: 'browser_control' | 'image_generation'
+  capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp'
+  /** request_access для mcp: тулы сервера, которые воркер добавляет в ран. */
+  tools?: Array<Record<string, unknown>>
   /** screenshot: base64 PNG (без data:-префикса) для vision-модели. */
   imageBase64?: string
 }
@@ -83,7 +87,9 @@ export interface BrowserOpPayload {
   amount?: number
   tabId?: string
   reason?: string
-  capability?: 'browser_control' | 'image_generation'
+  capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp'
+  /** request_access для skill/mcp: id расширения из list_extensions. */
+  extensionId?: string
   ms?: number
   snapshotId?: string
   selector?: string
@@ -779,7 +785,26 @@ class BrowserManagerImpl {
     // request_access доступен всегда — это и есть путь включения отключённых
     // capability. Несмотря на историческое имя BrowserManager, этот round-trip
     // теперь обслуживает и image_generation: отдельный backend для диалога не нужен.
-    if (p.action === 'request_access') return this.handleRequestAccess(chatId, p.capability, p.reason, signal)
+    if (p.action === 'request_access') {
+      const requested = p.capability ?? 'browser_control'
+      // §extensions-access: skill/mcp обслуживает extensionAccess, браузер и
+      // картинки — прежний путь (тумблеры чата). Оба спрашивают пользователя
+      // через один AgentConfirmDialog.
+      if (requested === 'skill' || requested === 'mcp') {
+        const access = await handleExtensionAccessRequest({
+          win: this.getWin(),
+          chatId,
+          kind: requested,
+          id: typeof p.extensionId === 'string'
+            ? p.extensionId
+            : typeof p.args?.id === 'string' ? p.args.id : '',
+          reason: p.reason,
+          signal,
+        })
+        return access as BrowserOpResult
+      }
+      return this.handleRequestAccess(chatId, p.capability, p.reason, signal)
+    }
 
     const enabled = chatId ? getChatBrowserMode(chatId) : false
     if (!enabled) {
@@ -1129,34 +1154,7 @@ class BrowserManagerImpl {
     title: string,
     signal?: AbortSignal,
   ): Promise<boolean> {
-    return new Promise(resolve => {
-      const win = this.getWin()
-      if (!win || win.isDestroyed()) return resolve(false)
-      const reqId = `browser-confirm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-      let settled = false
-      const finish = (approved: boolean) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        ipcMain.removeListener('agent:confirm:response:' + reqId, listener)
-        signal?.removeEventListener('abort', abort)
-        resolve(approved)
-      }
-      const timer = setTimeout(() => finish(false), 90_000)
-      if (typeof timer.unref === 'function') timer.unref()
-      const listener = (_e: Electron.IpcMainEvent, approved: boolean) => finish(!!approved)
-      const abort = () => finish(false)
-      ipcMain.once('agent:confirm:response:' + reqId, listener)
-      signal?.addEventListener('abort', abort, { once: true })
-      if (signal?.aborted) { finish(false); return }
-      win.webContents.send('agent:confirm', {
-        reqId,
-        toolName,
-        args: { ...args, _title: title, chatId },
-        dangerLevel: 'warn',
-      })
-      void chatId
-    })
+    return confirmWithUser(this.getWin(), { toolName, args, title, chatId, dangerLevel: 'warn', signal })
   }
 
   private async opType(chatId: string, p: BrowserOpPayload, wc: Electron.WebContents | null, signal: AbortSignal): Promise<BrowserOpResult> {

@@ -142,6 +142,11 @@ function extensionDeps(getChatWorkdirContext) {
     } }) },
     '../../core/skills/skillSearch': loadSource('src/core/skills/skillSearch.ts', {}),
     '../../core/skills/skillInstructions': loadSource('src/core/skills/skillInstructions.ts', { path }),
+    '../../core/extensions/catalog': loadSource('src/core/extensions/catalog.ts', {
+      './policy': loadSource('src/core/extensions/policy.ts', {}),
+    }),
+    '../../core/extensions/policy': loadSource('src/core/extensions/policy.ts', {}),
+    '../../core/extensions/grants': loadSource('src/core/extensions/grants.ts', {}),
   })
   return { '../ipc/extensionTools': { extensionToolReply }, '../../core/logger': { log() {} } }
 }

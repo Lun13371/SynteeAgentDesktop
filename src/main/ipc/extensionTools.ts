@@ -1,6 +1,13 @@
 import * as path from 'path'
 import { app } from 'electron'
 import { getAllProjects, getChatWorkdirContext } from '../../core/db'
+import {
+  formatCatalogSearch,
+  summarizeCatalog,
+  type CatalogEntry,
+} from '../../core/extensions/catalog'
+import { isExtensionGranted } from '../../core/extensions/grants'
+import { canLoad, needsApproval, resolvePolicy, type ExtensionPolicy } from '../../core/extensions/policy'
 import { log } from '../../core/logger'
 import { getMcpManager } from '../../core/mcp/McpManager'
 import { getPluginManager } from '../../core/plugins/pluginManager'
@@ -8,9 +15,17 @@ import { getSkillInstructions } from '../../core/skills/skillInstructions'
 import { getSkillManager } from '../../core/skills/skillManager'
 import { formatSkillSearch } from '../../core/skills/skillSearch'
 import { buildInstallPathsReference } from '../../core/prompts/sections/mcpSection'
+import type { Skill, SkillState } from '../../shared/types'
 
-type ExtensionListOptions = { scope?: string; query?: string; offset?: number }
+type ExtensionListOptions = {
+  scope?: string
+  query?: string
+  offset?: number
+  limit?: number
+}
+type ExtensionContext = { projectWorkdir?: string; projectId?: string }
 type WorkerMessage = Record<string, unknown>
+type SkillWithState = Skill & { state: SkillState }
 
 /** Resolve against the owning chat, never the synthetic ID from a subagent worker. */
 export function extensionToolReply(chatId: string, message: WorkerMessage): WorkerMessage {
@@ -21,8 +36,8 @@ export function extensionToolReply(chatId: string, message: WorkerMessage): Work
       return { ...reply, report: buildExtensionsReport(chatId, message.options as ExtensionListOptions | undefined) }
     }
     if (type === 'get_skill' && typeof message.skillName === 'string') {
-      const skills = getSkillManager().getAllWithState(resolveExtensionContext(chatId))
-      return { ...reply, instructions: getSkillInstructions(skills, message.skillName) }
+      const section = typeof message.section === 'string' && message.section.trim() ? message.section.trim() : undefined
+      return { ...reply, instructions: readSkill(chatId, message.skillName, section) }
     }
     return { ...reply, error: 'Invalid extension tool request' }
   } catch (error) {
@@ -30,116 +45,153 @@ export function extensionToolReply(chatId: string, message: WorkerMessage): Work
   }
 }
 
-function resolveExtensionContext(chatId: string) {
+function resolveExtensionContext(chatId: string): ExtensionContext {
   const { workdir } = getChatWorkdirContext(chatId)
   const projectId = workdir ? getAllProjects().find(p => path.resolve(p.workdir) === path.resolve(workdir))?.id : undefined
   return { projectWorkdir: workdir, projectId }
 }
 
+/** §extensions-policy: включённое — auto/always, выключенное — ask (по запросу). */
+function skillPolicy(skill: SkillWithState): ExtensionPolicy {
+  return resolvePolicy({ enabled: !!skill.state?.enabled, always: skill.source === 'builtin' })
+}
+
 /**
- * Строит текстовый отчёт об установленных расширениях для агента
- * (тул list_extensions). Включает MCP-серверы (статус, тулы) и skills.
+ * §extensions-catalog: единый снимок всех расширений чата с политикой доступа.
+ * Инструкции скиллов, схемы тулов и env сюда НЕ попадают — только то, по чему
+ * можно искать и что не жалко показать модели.
+ */
+export function collectExtensionCatalog(context: ExtensionContext, chatId?: string): CatalogEntry[] {
+  const entries: CatalogEntry[] = []
+  // Подтверждённое в этом чате расширение снова доступно напрямую.
+  const effective = (kind: 'skill' | 'mcp' | 'plugin', id: string, policy: ExtensionPolicy): ExtensionPolicy =>
+    needsApproval(policy) && isExtensionGranted(chatId, kind, id) ? 'auto' : policy
+
+  try {
+    for (const skill of getSkillManager().getAllWithState(context)) {
+      entries.push({
+        kind: 'skill',
+        id: skill.id,
+        name: skill.name,
+        summary: (skill.description ?? '').replace(/\s+/g, ' ').trim(),
+        policy: effective('skill', skill.id, skillPolicy(skill)),
+        source: skill.source,
+      })
+    }
+  } catch (e) {
+    log('[extensions] skills:', (e as Error).message)
+  }
+
+  try {
+    const manager = getMcpManager()
+    for (const server of manager.getAllServers(context)) {
+      if (!manager.isScopeApplicable(server.scope, context.projectId)) continue
+      entries.push({
+        kind: 'mcp',
+        id: server.id,
+        name: server.name,
+        summary: server.error
+          ? `error: ${server.error.replace(/\s+/g, ' ').trim()}`
+          : `${server.transport} server from ${server.source}`,
+        policy: effective('mcp', server.id, resolvePolicy({
+          enabled: server.enabled,
+          always: server.source === 'global',
+        })),
+        source: server.source,
+        status: server.status,
+        tools: server.tools.map(tool => tool.shortName),
+        keywords: [server.transport, 'mcp'],
+      })
+    }
+  } catch (e) {
+    log('[extensions] mcp:', (e as Error).message)
+  }
+
+  try {
+    for (const plugin of getPluginManager().getAllWithState(context)) {
+      const manifest = plugin.manifest
+      entries.push({
+        kind: 'plugin',
+        id: plugin.id,
+        name: manifest.name,
+        summary: (manifest.promptDescription ?? manifest.description ?? '').replace(/\s+/g, ' ').trim(),
+        policy: effective('plugin', plugin.id, resolvePolicy({
+          enabled: !!plugin.state?.enabled,
+          always: plugin.source === 'global',
+        })),
+        source: plugin.source,
+        status: plugin.error ? 'error' : plugin.status,
+        tools: plugin.tools.map(tool => tool.shortName),
+        keywords: ['plugin', ...(manifest.permissions ?? [])],
+      })
+    }
+  } catch (e) {
+    log('[extensions] plugins:', (e as Error).message)
+  }
+
+  return entries
+}
+
+/**
+ * list_extensions — поиск по каталогу, а не дамп. `scope="installation"` отдаёт
+ * справку по установке, `skills` — прежний построчный поиск по скиллам,
+ * всё остальное — каталог с фильтром по виду и страницей.
  */
 function buildExtensionsReport(chatId: string, options?: ExtensionListOptions): string {
-    if (options?.scope === 'installation') {
-      let skillsDir = ''
-      let pluginsDir = ''
-      try { skillsDir = path.join(app.getPath('userData'), 'skills') } catch { /* app may be unavailable */ }
-      try { pluginsDir = path.join(app.getPath('userData'), 'plugins') } catch { /* app may be unavailable */ }
-      return buildInstallPathsReference(getChatWorkdirContext(chatId)?.workdir, skillsDir, pluginsDir)
-    }
-    if (options?.scope === 'skills') {
-      const skills = getSkillManager().getAllWithState(resolveExtensionContext(chatId))
-      return formatSkillSearch(skills, options.query, options.offset)
-    }
-    const lines: string[] = []
+  const context = resolveExtensionContext(chatId)
+  if (options?.scope === 'installation') {
+    let skillsDir = ''
+    let pluginsDir = ''
+    try { skillsDir = path.join(app.getPath('userData'), 'skills') } catch { /* app may be unavailable */ }
+    try { pluginsDir = path.join(app.getPath('userData'), 'plugins') } catch { /* app may be unavailable */ }
+    return buildInstallPathsReference(context.projectWorkdir, skillsDir, pluginsDir)
+  }
+  if (options?.scope === 'skills') return buildSkillsReport(context, options)
 
-    // MCP-серверы
-    try {
-      const mgr = getMcpManager()
-      const context = resolveExtensionContext(chatId)
-      const servers = mgr.getAllServers(context)
-        .filter(s => s.enabled && mgr.isScopeApplicable(s.scope, context.projectId))
-      lines.push('## MCP-серверы')
-      if (servers.length === 0) {
-        lines.push('MCP-серверы не установлены.')
-      } else {
-        for (const srv of servers) {
-          const statusIcon = srv.status === 'connected' ? '✓' : srv.status === 'connecting' ? '⏳' : srv.status === 'error' ? '✗' : '○'
-          lines.push(`- ${statusIcon} **${srv.name}** (${srv.status})${srv.enabled ? '' : ' [отключён]'}${srv.source === 'global' ? '' : ' [проект]'}`)
-          if (srv.error) lines.push(`  Ошибка: ${srv.error.slice(0, 200)}`)
-          if (srv.tools.length > 0) {
-            lines.push(`  Тулы: ${srv.tools.map(t => t.shortName).join(', ')}`)
-          } else if (srv.status === 'connected') {
-            lines.push('  Тулы: (нет)')
-          }
-        }
-      }
-    } catch (e) {
-      const msg = (e as Error).message
-      log('[list_extensions] MCP error:', msg)
-      lines.push('## MCP-серверы')
-      lines.push(`MCP недоступен: ${msg}`)
-    }
+  const entries = collectExtensionCatalog(context, chatId)
+  const query = (options?.query ?? '').slice(0, 200)
+  const kind = options?.scope === 'mcp' ? 'mcp'
+    : options?.scope === 'plugins' || options?.scope === 'plugin' ? 'plugin'
+    : undefined
+  if (!query && !kind) return summarizeCatalog(entries)
+  return formatCatalogSearch(entries, query, {
+    kind,
+    offset: options?.offset,
+    limit: options?.limit,
+  })
+}
 
-    // Skills
-    lines.push('')
-    lines.push('## Skills')
-    lines.push('Skills — инструкции для подходящих задач. Сначала вызови get_skill(name или точный id), затем следуй инструкциям. Папки содержат вложенные скиллы и связанные материалы; get_skill возвращает базовую папку для относительных ссылок.')
-    try {
-      // Показываем ВСЕ skills с состоянием — не только активные.
-      const allSkills = getSkillManager().getAllWithState(resolveExtensionContext(chatId))
-      if (allSkills.length === 0) {
-        lines.push('Скиллы не установлены. Создайте .md-файл в .syntee/skills/ проекта или userData/skills/.')
-      } else {
-        const active = allSkills.filter(s => s.state.enabled)
-        const inactive = allSkills.filter(s => !s.state.enabled)
-        if (active.length > 0) {
-          lines.push(`Активные (${active.length}):`)
-          for (const s of active) {
-            lines.push(`- **${s.name}** [${s.source}] (id: ${s.id}; путь: ${s.relativePath ?? s.filePath}): ${s.description || '(без описания)'}`)
-          }
-        }
-        if (inactive.length > 0) {
-          lines.push(`Неактивные (${inactive.length}, можно включить в Настройки → Расширения):`)
-          for (const s of inactive) {
-            lines.push(`- ${s.name} [${s.source}] (id: ${s.id}; путь: ${s.relativePath ?? s.filePath}): ${s.description || '(без описания)'}`)
-          }
-        }
-      }
-    } catch (e) {
-      const msg = (e as Error).message
-      log('[list_extensions] Skills error:', msg)
-      lines.push(`Ошибка загрузки скиллов: ${msg}`)
-    }
+/** Построчный поиск по скиллам (пагинация по offset) — совместимый путь. */
+function buildSkillsReport(context: ExtensionContext, options: ExtensionListOptions): string {
+  const skills = getSkillManager().getAllWithState(context)
+  const searchable = skills.map(skill => ({
+    id: skill.id,
+    name: skill.name,
+    description: skill.description,
+    state: { enabled: !needsApproval(skillPolicy(skill)) },
+  }))
+  const report = formatSkillSearch(searchable, (options.query ?? '').slice(0, 200), options.offset ?? 0)
+  const askCount = searchable.filter(skill => !skill.state.enabled).length
+  if (!askCount) return report
+  return `${report}\n${askCount} ${askCount === 1 ? 'skill is' : 'skills are'} switched off in settings and marked inactive; they stay loadable through request_access (capability "skill", id from the list).`
+}
 
-    // Plugins
-    lines.push('')
-    lines.push('## Плагины')
-    lines.push('Плагины — локальные расширения с кодом (utilityProcess). Их тулы имеют формат plugin__{pluginId}__{toolName} и вызываются как обычные тулы.')
-    try {
-      const allPlugins = getPluginManager().getAllWithState(resolveExtensionContext(chatId))
-      if (allPlugins.length === 0) {
-        lines.push('Плагины не установлены. Папка плагина: plugin.json + entry (см. секцию Where to install extensions).')
-      } else {
-        for (const p of allPlugins) {
-          const statusIcon = p.status === 'running' ? '✓' : p.status === 'error' ? '✗' : '○'
-          lines.push(`- ${statusIcon} **${p.manifest.name}** (id: ${p.id}, v${p.manifest.version}, ${p.status})${p.state.enabled ? '' : ' [отключён]'}${p.source === 'global' ? '' : ' [проект]'}`)
-          if (p.error) lines.push(`  Ошибка: ${p.error.slice(0, 200)}`)
-          if (p.manifest.description) lines.push(`  ${p.manifest.description}`)
-          if (p.tools.length > 0) {
-            lines.push(`  Тулы: ${p.tools.map(t => t.shortName).join(', ')}`)
-          }
-          if (p.manifest.permissions?.length) {
-            lines.push(`  Права: ${p.manifest.permissions.join(', ')}`)
-          }
-        }
-      }
-    } catch (e) {
-      const msg = (e as Error).message
-      log('[list_extensions] Plugins error:', msg)
-      lines.push(`Ошибка загрузки плагинов: ${msg}`)
-    }
-
-    return lines.join('\n')
+/**
+ * get_skill: выключенный скилл не отдаётся молча — агент получает адресный
+ * ответ «нужен request_access», а подтверждённый в чате скилл читается.
+ */
+function readSkill(chatId: string, nameOrId: string, section?: string): string {
+  const context = resolveExtensionContext(chatId)
+  const all = getSkillManager().getAllWithState(context)
+  const byId = all.find(skill => skill.id === nameOrId)
+  const matches = byId ? [byId] : all.filter(skill => skill.name === nameOrId)
+  if (!matches.length) {
+    return `Скилл "${nameOrId}" не найден. Найди подходящий через list_extensions({ query: "…" }).`
+  }
+  const allowed = matches.filter(skill => canLoad(skillPolicy(skill), isExtensionGranted(chatId, 'skill', skill.id)))
+  if (!allowed.length) {
+    const target = matches[0]
+    return `Скилл «${target.name}» выключен в настройках и требует подтверждения пользователя. Если он нужен для задачи, вызови request_access с capability="skill" и id="${target.id}", коротко объясни причину в reason — и после согласия повтори get_skill.`
+  }
+  return getSkillInstructions(allowed, nameOrId, section)
 }

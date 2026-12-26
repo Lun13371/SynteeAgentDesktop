@@ -150,12 +150,12 @@ export interface AgentCallbacks {
    * Round-trip в main-процесс, где есть доступ к McpManager и SkillManager.
    * Возвращает текстовый отчёт для агента.
    */
-  onListExtensions?: (options?: { scope?: string; query?: string; offset?: number }, signal?: AbortSignal) => Promise<string>
+  onListExtensions?: (options?: { scope?: string; query?: string; offset?: number; limit?: number; includeDisabled?: boolean }, signal?: AbortSignal) => Promise<string>
   /**
    * Получить инструкции скила по имени. Round-trip в main-процесс.
    * Возвращает текст инструкций.
    */
-  onGetSkill?: (name: string, signal?: AbortSignal) => Promise<string>
+  onGetSkill?: (name: string, options?: { section?: string }, signal?: AbortSignal) => Promise<string>
   /**
    * ask_user-тул: задать уточняющие вопросы пользователю через UI-панель.
    * Round-trip через main-процесс → renderer (QuestionPanel). Блокирует
@@ -305,9 +305,12 @@ export interface AgentCallbacks {
     amount?: number
     tabId?: string
     reason?: string
-    capability?: 'browser_control' | 'image_generation'
+    /** request_access: браузер/картинки — тумблеры чата; skill/mcp — доступ к расширению. */
+    capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp'
+    /** request_access для skill/mcp: id из list_extensions. */
+    extensionId?: string
     ms?: number
-  }) => Promise<{ success: boolean; output?: string; error?: string; enabled?: boolean; capability?: 'browser_control' | 'image_generation'; imageBase64?: string }>
+  }) => Promise<{ success: boolean; output?: string; error?: string; enabled?: boolean; capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp'; imageBase64?: string; tools?: Array<Record<string, unknown>> }>
 }
 
 export interface AgentSummaryDetails {

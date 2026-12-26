@@ -90,6 +90,7 @@ import { cleanupOrphanDraftFiles } from './mentions.ipc'
 import { emitTaskSummary } from './taskSummary.ipc'
 import { getSystemPrompt } from './chatSystemPrompt'
 import { extensionToolReply } from './extensionTools'
+import { isExtensionGranted } from '../../core/extensions/grants'
 import { processAttachmentsAndStream } from './chatAttachments'
 import { createCompactDivider, emitChatCompacted, getLiveMessages, persistTailToolTrim } from './chatCompaction'
 import { autoNameChat, isChatTitleDefault } from './chatAutoTitle'
@@ -1030,18 +1031,33 @@ async function runChatSendScoped(
         const found = getAllProjects().find(p => p.workdir === chatWorkdir)
         mcpProjectId = found?.id
       }
+      // §extensions-access: сервер с выключенным тумблером не попадает в
+      // mcpTools, поэтому в статическом снимке его тулов нет. Доступ к такому
+      // серверу открывается только подтверждением пользователя в этом чате.
       mcpTools = mgr.getActiveToolsForChat({
         projectWorkdir: chatWorkdir,
         projectId: mcpProjectId,
         isIncognito: isIncognitoRun,
       })
       // Approval map: для каждого активного тула — требует ли подтверждение.
-      if (mcpTools.length) {
-        const configs = new Map(mgr.getAllServers({ projectWorkdir: chatWorkdir, projectId: mcpProjectId }).map(c => [c.id, c]))
-        for (const tool of mcpTools) {
-          const config = configs.get(tool.serverId)
-          mcpApprovalMap[tool.name] = config ? mgr.requiresApproval(config, tool.name) : true
+      const configs = new Map(mgr.getAllServers({ projectWorkdir: chatWorkdir, projectId: mcpProjectId }).map(c => [c.id, c]))
+      // §extensions-access: сервер, доступ к которому пользователь подтвердил в
+      // этом чате, отдаёт тулы и при выключенном тумблере — иначе грант терялся
+      // бы на следующем сообщении и агент просил бы заново.
+      const grantedIds = [...configs.values()]
+        .filter(server => isExtensionGranted(params.chatId, 'mcp', server.id))
+        .map(server => server.id)
+      if (grantedIds.length) {
+        const known = new Set(mcpTools.map(tool => tool.name))
+        for (const tool of mgr.getToolsForGrantedServers(grantedIds, { projectWorkdir: chatWorkdir, projectId: mcpProjectId })) {
+          if (known.has(tool.name)) continue
+          known.add(tool.name)
+          mcpTools.push(tool)
         }
+      }
+      for (const tool of mcpTools) {
+        const config = configs.get(tool.serverId)
+        mcpApprovalMap[tool.name] = config ? mgr.requiresApproval(config, tool.name) : true
       }
     } catch (e) {
       // MCP недоступен — работаем без него, чат не должен падать из-за этого.
@@ -1179,10 +1195,25 @@ async function runChatSendScoped(
     })
     const mcpServersByTool = new Map(mcpTools.map(tool => [tool.name, tool.serverId]))
     attachMcpWorkerBroker(worker, async (toolName, args, signal) => {
-      const serverId = mcpServersByTool.get(toolName)
-      if (!serverId || run.doneSent) return { success: false, output: '', error: 'MCP-инструмент недоступен в этом запуске' }
-      return getMcpManager().callToolByName(toolName, args, {
-        serverId, projectWorkdir: chatWorkdir, projectId: mcpProjectId, signal,
+      if (run.doneSent) return { success: false, output: '', error: 'MCP-инструмент недоступен в этом запуске' }
+      const manager = getMcpManager()
+      let serverId = mcpServersByTool.get(toolName)
+      let allowDisabled = false
+      if (!serverId) {
+        // Тул мог быть добавлен посреди рана через request_access
+        // (capability="mcp"): такого тула нет в стартовом снимке.
+        const rawName = toolName.startsWith('mcp__') ? toolName.slice(5).split('__')[0] : ''
+        const sanitize = (name: string) => name.replace(/[^A-Za-z0-9_]/g, '_')
+        const server = rawName
+          ? manager.getAllServers({ projectWorkdir: chatWorkdir, projectId: mcpProjectId })
+            .find(item => sanitize(item.name) === rawName)
+          : undefined
+        if (!server) return { success: false, output: '', error: 'MCP-инструмент недоступен в этом запуске' }
+        serverId = server.id
+        allowDisabled = isExtensionGranted(params.chatId, 'mcp', serverId)
+      }
+      return manager.callToolByName(toolName, args, {
+        serverId, projectWorkdir: chatWorkdir, projectId: mcpProjectId, signal, allowDisabled,
       })
     })
     run.worker = worker

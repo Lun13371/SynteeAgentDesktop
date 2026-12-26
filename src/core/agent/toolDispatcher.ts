@@ -737,6 +737,8 @@ export class ToolDispatcher {
           scope: typeof resolvedArgs.scope === 'string' ? resolvedArgs.scope : undefined,
           query: typeof resolvedArgs.query === 'string' ? resolvedArgs.query.slice(0, 200) : undefined,
           offset: typeof resolvedArgs.offset === 'number' ? resolvedArgs.offset : undefined,
+          limit: typeof resolvedArgs.limit === 'number' ? resolvedArgs.limit : undefined,
+          includeDisabled: typeof resolvedArgs.include_disabled === 'boolean' ? resolvedArgs.include_disabled : undefined,
         }, signal)
         return { success: true, output: report }
       }
@@ -746,7 +748,10 @@ export class ToolDispatcher {
         }
         const skillName = resolvedArgs.name as string
         if (!skillName) return { success: false, output: '', error: 'name обязательный параметр' }
-        const instructions = await callbacks.onGetSkill(skillName, signal)
+        const section = typeof resolvedArgs.section === 'string' && resolvedArgs.section.trim()
+          ? resolvedArgs.section.trim().slice(0, 120)
+          : undefined
+        const instructions = await callbacks.onGetSkill(skillName, { section }, signal)
         return { success: true, output: instructions }
       }
       case 'manage_chats': {
@@ -861,7 +866,8 @@ export class ToolDispatcher {
             amount: resolvedArgs.amount as number | undefined,
             tabId: resolvedArgs.tab_id as string | undefined,
             reason: resolvedArgs.reason as string | undefined,
-            capability: resolvedArgs.capability as 'browser_control' | 'image_generation' | undefined,
+            capability: resolvedArgs.capability as 'browser_control' | 'image_generation' | 'skill' | 'mcp' | undefined,
+            extensionId: typeof resolvedArgs.id === 'string' ? resolvedArgs.id : undefined,
             ms: resolvedArgs.ms as number | undefined,
           })
           if (!result.success) {
