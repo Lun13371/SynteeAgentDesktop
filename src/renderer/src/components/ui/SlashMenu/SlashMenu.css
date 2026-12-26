@@ -266,6 +266,11 @@
   flex-direction: column;
   gap: 8px;
 }
+.slash-menu-detail--empty {
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
 .slash-detail-head {
   display: flex;
   align-items: center;

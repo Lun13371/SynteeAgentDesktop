@@ -23,8 +23,6 @@ interface SlashMenuProps {
   counts?: Partial<Record<SlashCommandCategory | 'all', number>>
   category?: SlashCommandCategory | 'all'
   onCategoryChange?: (category: SlashCommandCategory | 'all') => void
-  /** Показывать карточку подробностей выбранной команды. */
-  showDetail?: boolean
 }
 
 const CATEGORY_LABELS: Array<{ key: SlashCommandCategory | 'all'; label: string }> = [
@@ -177,19 +175,18 @@ export default function SlashMenu({
   counts,
   category = 'all',
   onCategoryChange,
-  showDetail = true,
 }: SlashMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null)
-  // Ширина окна: карточка подробностей развёрнута по умолчанию и прячется
-  // только тогда, когда места для неё реально нет (узкое окно).
+  // Ширина окна: карточка подробностей всегда развёрнута (пользователь её не
+  // сворачивает), прячется только когда места мало — чтобы отдать ширину
+  // списку команд.
   const [viewportWidth, setViewportWidth] = useState(() => (typeof window === 'undefined' ? 1280 : window.innerWidth))
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth)
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
   }, [])
-  const detailFits = viewportWidth >= MIN_DETAIL_VIEWPORT
-  const detailVisible = showDetail && detailFits
+  const detailVisible = viewportWidth >= MIN_DETAIL_VIEWPORT
 
   // Пересчитываем позицию после каждого рендера
   useEffect(() => {
@@ -242,13 +239,7 @@ export default function SlashMenu({
       <div className="slash-menu-head">
         <span className="slash-menu-head-title">Команды</span>
         <span className="slash-menu-head-count">{commands.length}</span>
-        <span className="slash-menu-head-keys">
-          {!detailFits
-            ? '↑↓ выбор · Enter вставить · Esc'
-            : detailVisible
-              ? '↑↓ выбор · Enter вставить · → скрыть · Esc'
-              : '↑↓ выбор · Enter вставить · → подробнее · Esc'}
-        </span>
+        <span className="slash-menu-head-keys">↑↓ выбор · Enter вставить · Esc</span>
       </div>
 
       {counts && (
@@ -319,7 +310,15 @@ export default function SlashMenu({
             )
           })}
         </div>
-        {detailVisible && selected && <DetailCard cmd={selected} />}
+        {detailVisible && (
+          selected
+            ? <DetailCard cmd={selected} />
+            : (
+              <aside className="slash-menu-detail slash-menu-detail--empty" aria-label="Подробности команды">
+                <span className="slash-detail-hint">Выберите команду, чтобы увидеть подробности.</span>
+              </aside>
+            )
+        )}
       </div>
     </div>,
     document.body

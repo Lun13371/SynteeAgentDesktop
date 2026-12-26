@@ -164,7 +164,6 @@ interface ChatInputProps {
 // окно — ограничиваем их. Всё это влияет только на всплывающие меню, текст и
 // черновик обрабатываются как раньше.
 const SLASH_MAX_CHARS = 512        // слэш-команда длиннее — уже не команда
-const SLASH_DETAIL_KEY = 'syntee.slashMenu.detail' // карточка подробностей: '0' — свёрнута вручную
 const ARG_PICKER_MAX_CHARS = 8192  // пикер аргументов живёт на коротком вводе
 const MENTION_SCAN_CHARS = 512     // окно поиска @токена перед кареткой
 const PLUGIN_AUTO_MAX_CHARS = 4096 // автокомплит плагинов не шлём мегабайты
@@ -224,20 +223,11 @@ function ChatInput({
   const [slashCmds, setSlashCmds] = useState<SlashCommand[]>([])
   const [slashIdx, setSlashIdx] = useState(0)
   // Слеш-меню 2.0: категория (вкладка), счётчики по категориям и карточка
-  // подробностей выбранной команды. Карточка развёрнута по умолчанию (если
-  // хватает места), → сворачивает/разворачивает, выбор запоминается.
+  // подробностей выбранной команды. Карточка не сворачивается пользователем —
+  // она всегда видна, а прячется сама, только когда окно узкое и нужно отдать
+  // место списку команд (см. SlashMenu).
   const [slashCategory, setSlashCategory] = useState<SlashCommandCategory | 'all'>('all')
   const [slashCounts, setSlashCounts] = useState<Partial<Record<SlashCommandCategory | 'all', number>> | undefined>(undefined)
-  const [slashShowDetail, setSlashShowDetail] = useState(() => {
-    try { return localStorage.getItem(SLASH_DETAIL_KEY) !== '0' } catch { return true }
-  })
-  const toggleSlashDetail = () => {
-    setSlashShowDetail(prev => {
-      const next = !prev
-      try { localStorage.setItem(SLASH_DETAIL_KEY, next ? '1' : '0') } catch { /* Storage unavailable. */ }
-      return next
-    })
-  }
   /**
    * Закрывает слеш-меню целиком: список, счётчики вкладок и выбранную
    * категорию. Без сброса категории меню оставалось висеть пустым
@@ -1110,11 +1100,6 @@ function ChatInput({
         setSlashIdx(i => (i + 1) % slashCmds.length)
         return
       }
-      if (e.key === 'ArrowRight') {
-        e.preventDefault()
-        toggleSlashDetail()
-        return
-      }
       if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
         e.preventDefault()
         selectCommand(slashCmds[slashIdx])
@@ -1273,7 +1258,6 @@ function ChatInput({
           slashQuery={liveText.startsWith('/') && !liveText.includes(' ') ? liveText.slice(1) : ''}
           slashCategory={slashCategory}
           slashCounts={slashCounts}
-          slashShowDetail={slashShowDetail}
           onSlashCategoryChange={next => {
             setSlashCategory(next)
             filterSlash(liveTextRef.current, next)

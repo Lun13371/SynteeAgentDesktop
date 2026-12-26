@@ -13,7 +13,6 @@ interface ChatInputMenusProps {
   slashQuery?: string
   slashCategory?: SlashCommandCategory | 'all'
   slashCounts?: Partial<Record<SlashCommandCategory | 'all', number>>
-  slashShowDetail?: boolean
   onSlashCategoryChange?: (category: SlashCommandCategory | 'all') => void
   mentionItems: MentionItem[]
   mentionIdx: number
@@ -48,7 +47,6 @@ export function ChatInputMenus({
   slashQuery,
   slashCategory,
   slashCounts,
-  slashShowDetail,
   onSlashCategoryChange,
   mentionItems,
   mentionIdx,
@@ -82,7 +80,6 @@ export function ChatInputMenus({
         category={slashCategory}
         counts={slashCounts}
         onCategoryChange={onSlashCategoryChange}
-        showDetail={slashShowDetail}
       />
 
       {/* @mention-меню */}
