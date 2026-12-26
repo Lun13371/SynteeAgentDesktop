@@ -278,7 +278,6 @@ function buildSectionItems(
 function buildChain(
   sectionIters: Iteration[][],
   sections: Array<{ thinking?: string; thinkingMs?: number; text?: string; steps?: ToolStep[] }>,
-  liveMode: boolean,
 ): ChainEntry[] {
   const flat: ChainEntry[] = []
 
@@ -310,7 +309,12 @@ function buildChain(
       if (item.kind === 'steer') flat.push({ kind: 'steer', key: `steer-${item.step.id}`, step: item.step, si })
       else if (item.kind === 'assistant') flat.push({ kind: 'assistant', key: `asst-${item.step.id}`, step: item.step, si })
       else {
-        const inner = liveMode ? null : unwrapCodeExec(item.iter)
+        // execute_code раскрываем в реальные действия и в живом прогоне тоже:
+        // иначе посреди работы висели строки «Выполнил скрипт 13 вызовов», а
+        // после завершения они превращались в 13 строк «Прочитал …». Пока
+        // трейс не завершён (есть running) — unwrapCodeExec вернёт null, и
+        // строка скрипта остаётся как есть.
+        const inner = unwrapCodeExec(item.iter)
         if (inner) {
           for (const it of inner) flat.push({ kind: 'single', key: it.id, iter: it, si })
         } else {
@@ -320,63 +324,69 @@ function buildChain(
     }
   })
 
+  // Группировка работает и в живом прогоне: повторяющиеся действия (серии
+  // чтений/поисков, пачки правок) схлопываются в те же блоки, что и в истории,
+  // а не идут подряд отдельными строками. Раньше при liveMode лента шла
+  // «плоско» и 5 подряд «Прочитал ChatPage.tsx» так и оставались пятью
+  // строками до самого конца прогона.
+  //
+  // Незавершённое действие (ещё нет результата) в группу не попадает —
+  // это единственная строка, по которой видно, что агент делает прямо сейчас.
   const out: ChainEntry[] = []
-  if (liveMode) {
-    out.push(...flat)
-  } else {
-    // Вид каждого действия считается один раз на всю ленту.
-    const kinds = flat.map(e => (e.kind === 'single'
-      ? describeActivity(e.iter.call.toolName, e.iter.call.toolArgs).kind
-      : null))
-    let i = 0
-    while (i < flat.length) {
-      const entry = flat[i]
-      if (entry.kind !== 'single' || !kinds[i]) { out.push(entry); i++; continue }
-      const kind = kinds[i] as ReturnType<typeof describeActivity>['kind']
-      const name = entry.iter.call.toolName
-      const explore = isExplorationKind(kind)
-      // Правки и создание группируются ПО СМЫСЛУ: «Изменил 3 файла +108 −7».
-      // Раньше требовалось точное совпадение имени тула, и edit_file рядом с
-      // write_file уже не собирались в одну строку.
-      const kindGroup = kind === 'edit' || kind === 'create'
-      const noGroup = !name || NO_GROUP_TOOLS.has(name)
-      let j = i + 1
-      if (!noGroup) {
-        // Текст модели и карточки реплик разрывают серию: их внутри группы
-        // не спрятать. Рассуждения серию больше не рвут — они вынесены.
-        while (j < flat.length && flat[j].kind === 'single') {
-          const nextKind = kinds[j]
-          if (!nextKind) break
-          if (explore) {
-            if (!isExplorationKind(nextKind)) break
-          } else if (kindGroup) {
-            if (nextKind !== kind) break
-          } else {
-            const nextIter = (flat[j] as { kind: 'single'; iter: Iteration }).iter
-            if (nextIter.call.toolName !== name) break
-          }
-          j++
+  // Вид каждого действия считается один раз на всю ленту.
+  const kinds = flat.map(e => (e.kind === 'single'
+    ? describeActivity(e.iter.call.toolName, e.iter.call.toolArgs).kind
+    : null))
+  let i = 0
+  while (i < flat.length) {
+    const entry = flat[i]
+    if (entry.kind !== 'single' || !kinds[i]) { out.push(entry); i++; continue }
+    const kind = kinds[i] as ReturnType<typeof describeActivity>['kind']
+    const runningNow = !entry.iter.result
+    const name = entry.iter.call.toolName
+    const explore = isExplorationKind(kind)
+    // Правки и создание группируются ПО СМЫСЛУ: «Изменил 3 файла +108 −7».
+    // Раньше требовалось точное совпадение имени тула, и edit_file рядом с
+    // write_file уже не собирались в одну строку.
+    const kindGroup = kind === 'edit' || kind === 'create'
+    const noGroup = !name || NO_GROUP_TOOLS.has(name) || runningNow
+    let j = i + 1
+    if (!noGroup) {
+      // Текст модели и карточки реплик разрывают серию: их внутри группы
+      // не спрятать. Рассуждения серию больше не рвут — они вынесены.
+      while (j < flat.length && flat[j].kind === 'single') {
+        const nextKind = kinds[j]
+        if (!nextKind) break
+        const nextIter = (flat[j] as { kind: 'single'; iter: Iteration }).iter
+        if (!nextIter.result) break
+        if (explore) {
+          if (!isExplorationKind(nextKind)) break
+        } else if (kindGroup) {
+          if (nextKind !== kind) break
+        } else {
+          if (nextIter.call.toolName !== name) break
         }
+        j++
       }
-      const runLength = j - i
-      const minGroup = explore || kindGroup ? 3 : 4
-      if (!noGroup && runLength >= minGroup) {
-        const slice = flat.slice(i, j) as Array<{ kind: 'single'; iter: Iteration; si: number }>
-        out.push({
-          kind: 'group',
-          key: `group-${entry.iter.id}`,
-          group: summarizeGroup(slice.map(s => ({
-            toolName: s.iter.call.toolName,
-            failed: s.iter.result?.success === false,
-          }))),
-          iters: slice.map(s => s.iter),
-          si: entry.si,
-        })
-      } else {
-        for (let k = i; k < j; k++) out.push(flat[k])
-      }
-      i = j
     }
+    const runLength = j - i
+    const minGroup = explore || kindGroup ? 3 : 4
+    if (!noGroup && runLength >= minGroup) {
+      const slice = flat.slice(i, j) as Array<{ kind: 'single'; iter: Iteration; si: number }>
+      out.push({
+        kind: 'group',
+        key: `group-${entry.iter.id}`,
+        group: summarizeGroup(slice.map(s => ({
+          toolName: s.iter.call.toolName,
+          failed: s.iter.result?.success === false,
+        }))),
+        iters: slice.map(s => s.iter),
+        si: entry.si,
+      })
+    } else {
+      for (let k = i; k < j; k++) out.push(flat[k])
+    }
+    i = j
   }
 
   // Ритм: новый смысловой этап (другой вид действия / группа / текст) получает
@@ -1571,8 +1581,8 @@ const ThinkingSummary = memo(function ThinkingSummary({ items, ms, stage }: {
 
 // ── Группа связанных действий ───────────────────────────────────────
 // Схлопывает серию исследовательских действий («6 файлов · 2 поиска») или
-// длинную серию одинаковых вызовов в одну раскрывающуюся строку. Во время
-// прогона группировка не применяется (см. buildChain) — дезориентировала бы.
+// длинную серию одинаковых вызовов в одну раскрывающуюся строку. Работает
+// и в живом прогоне: незавершённый шаг в группу не попадает (см. buildChain).
 const GroupBlock = memo(function GroupBlock({
   group, mode, workdir, stage,
 }: {
@@ -1841,14 +1851,13 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   const runStartTime = allSteps[0]?.timestamp
 
   // ── Единая лента сообщения: Think → текст → тулы → Think → … ──
-  // Структура строится по liveMode (isRunning || busy), а НЕ по isRunning:
-  // isRunning на время прогона мигает (между «тул завершился» и «следующий
-  // начался» он false). Из-за этого группировка серий то появлялась, то
-  // исчезала → ключи записей менялись → ВСЕ шаги ремонтировались и у всех
-  // разом перезапускалась entrance-анимация. liveMode стабилен весь прогон.
+  // Структура больше не зависит от liveMode: группировка серий работает и
+  // во время прогона, и в истории. Зависимость только от данных — ключи
+  // записей не «мигают» вместе с isRunning (он между «тул завершился» и
+  // «следующий начался» успевает стать false).
   const chain = useMemo(
-    () => buildChain(sectionIters, allSections, liveMode),
-    [sectionIters, allSections, liveMode],
+    () => buildChain(sectionIters, allSections),
+    [sectionIters, allSections],
   )
   // Сводка шапки: сколько действий реально показано строками ленты (с учётом
   // раскрытых execute_code) — цифра должна совпадать с тем, что видно глазу.

@@ -542,17 +542,28 @@
    Кривая и длительность как в референсе: не рывок за 0.2с, а спокойное
    протекание за 0.42с с easeOutExpo — глаз не режется. */
 /* Строка разворачивается слева направо (clip-path) с лёгким подъёмом:
-   так появление читается как «строка печатается», а не выскакивает блоком. */
+   так появление читается как «строка печатается», а не выскакивает блоком.
+   Кривая — easeOutQuad, а не экспонента: easeOutExpo отдавал 80% пути за
+   первые 100мс, и глаз ловил только конец анимации. Теперь движение
+   распределено по всей длине (0.9с), его видно от начала до конца. */
 @keyframes tc2-row-in {
-  from { opacity: 0; translate: 0 5px; clip-path: inset(0 100% 0 0); }
-  to   { opacity: 1; translate: 0 0;    clip-path: inset(0 0 0 0); }
+  from { translate: 0 5px; clip-path: inset(0 100% 0 0); }
+  to   { translate: 0 0;    clip-path: inset(0 0 0 0); }
+}
+/* Проявление текста отдельно и быстрее: буквы читаются сразу, пока строка
+   ещё «протягивается» слева направо. */
+@keyframes tc2-row-fade {
+  from { opacity: 0; }
+  to   { opacity: 1; }
 }
 .tc2--running .tc2-iter,
 .tc2--running .tc2-note,
 .tc2--running .tc2-iter-extra,
 .tc2--running .tc2-live-action,
 .tc2--running .tc2-think-row {
-  animation: tc2-row-in 0.42s cubic-bezier(0.16, 1, 0.3, 1);
+  animation:
+    tc2-row-in 0.9s cubic-bezier(0.25, 0.46, 0.45, 0.94),
+    tc2-row-fade 0.28s ease-out;
 }
 /* Свернувшаяся лента после прогона: строки сразу в конечном состоянии. */
 .tc2--collapsed .tc2-iters { transition: none; }
@@ -576,7 +587,7 @@
   .tc2--running .tc2-iter-diffstat,
   .tc2--running .tc2-iter-files-more,
   .tc2--running .tc2-iter-state:not(.tc2-iter-state--run) {
-    animation: tc2-verb-in 0.34s cubic-bezier(0.16, 1, 0.3, 1);
+    animation: tc2-verb-in 0.5s cubic-bezier(0.25, 0.46, 0.45, 0.94);
   }
   /* Перелив активного глагола — тот же, что у живого заголовка, но медленнее. */
   .tc2--running .tc2-iter--run:not(.tc2-iter--fail) .tc2-iter-verb > .tc2-verb-cur {
@@ -594,7 +605,7 @@
   }
   /* Строка вложенного вызова execute_code тоже въезжает. */
   .tc2--running .tc2-trace-row {
-    animation: tc2-verb-in 0.34s cubic-bezier(0.16, 1, 0.3, 1);
+    animation: tc2-verb-in 0.5s cubic-bezier(0.25, 0.46, 0.45, 0.94);
   }
 }
 
