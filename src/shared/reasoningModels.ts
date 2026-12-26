@@ -147,6 +147,30 @@ function isReasoningOff(value: string): boolean {
   return !value || value === 'off' || value === 'none'
 }
 
+/**
+ * Человекочитаемая подпись значения режима мышления для UI.
+ * Принимает API-значение ('' | 'off' | 'low' | '1024' | ...), не лейбл опции.
+ * Единая для бейджа ReasoningSelector, строк его панели и тултипа модели.
+ */
+export function reasoningOptionLabel(value: string): string {
+  if (!value || value === 'off' || value === 'none') return 'Выкл'
+  switch (value) {
+    case 'on': return 'Вкл'
+    case 'minimal': return 'Minimal'
+    case 'low': return 'Low'
+    case 'medium': return 'Medium'
+    case 'high': return 'High'
+    case 'xhigh': return 'XHigh'
+    case 'max': return 'Max'
+    case 'ultra': return 'Ultra'
+  }
+  if (/^\d+$/.test(value)) {
+    const n = Number(value)
+    return n >= 1000 ? `${Math.round(n / 1000)}k` : String(n)
+  }
+  return value
+}
+
 // Порядок не зависит от порядка уровней, присланного провайдером.
 const EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 

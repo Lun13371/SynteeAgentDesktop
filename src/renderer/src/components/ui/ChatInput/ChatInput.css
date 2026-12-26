@@ -1104,6 +1104,10 @@
   align-items: center;
   gap: 6px;
   margin-bottom: 4px;
+  /* Контейнер для @container: правая пилюля сжимается вместе с зоной ввода
+     (в узком разделённом чате текст уровня мышления прячется). */
+  container-type: inline-size;
+  container-name: chat-status-row;
 }
 
 /* ── Скролл бейджей статус-строки ──────────────────────────────────────────
@@ -1178,20 +1182,61 @@
   background: color-mix(in srgb, #f59e0b 20%, transparent);
 }
 
-/* Правая группа status-row: селектор мышления + селектор модели.
+/* Правая группа status-row: единая пилюля «мышление │ модель».
    Прижата к правому краю; мышление всегда слева от модели. Когда
    у модели нет мышления — ReasoningSelector не рендерится и модель
-   остаётся прижатой справа (margin-left:auto живёт на группе). */
+   остаётся в пилюле одна. */
 .chat-input-status-right {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 0;
   margin-left: auto;
   flex-shrink: 0;
+  border: 1px solid color-mix(in srgb, var(--text-secondary) 25%, transparent);
+  border-radius: 20px;
+  background: color-mix(in srgb, var(--text-secondary) 14%, transparent);
+  overflow: hidden;
+  transition: border-color 0.15s, background 0.15s;
 }
-/* Внутри правой группы авто-отступ модели не нужен — группа уже прижата */
+/* Внутренние кнопки теряют собственные рамку и фон — они части одной пилюли;
+   подсветка остаётся только на наведённой/открытой половине. */
+.chat-input-status-right .rs-btn,
+.chat-input-status-right .rs-badge,
+.chat-input-status-right .model-selector-badge {
+  border: 0;
+  background: transparent;
+  border-radius: 0;
+  height: 22px;
+  padding-top: 0;
+  padding-bottom: 0;
+  transition: background 0.15s, color 0.15s;
+}
+.chat-input-status-right .rs-btn:hover,
+.chat-input-status-right .model-selector-badge:hover {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: transparent;
+  color: var(--accent);
+}
+.chat-input-status-right .rs-btn--active {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: transparent;
+}
+/* Внутри правой группы авто-отступ модели не нужен — группа уже прижата.
+   Левый бортик — тонкий разделитель между половинами пилюли. */
 .chat-input-status-right .model-selector {
   margin-left: 0;
+  border-left: 1px solid color-mix(in srgb, var(--text-secondary) 20%, transparent);
+}
+/* Модель без мышления — единственная половина пилюли, разделитель не нужен */
+.chat-input-status-right .model-selector:first-child {
+  border-left: 0;
+}
+
+/* Узкая колонка (разделённый чат): у мышления остаётся только индикатор
+   глубины, текст уровня скрывается. */
+@container chat-status-row (max-width: 560px) {
+  .chat-input-status-right .rs-btn-val { display: none; }
+  .chat-input-status-right .rs-btn { padding-left: 7px; padding-right: 7px; }
 }
 
 /* Workdir-бейдж — индикатор рабочей директории чата (как cwd-indicator

@@ -367,6 +367,12 @@
   color: var(--accent);
   background: var(--accent-subtle);
 }
+/* Подсветка пункта, выбранного стрелками с клавиатуры */
+.model-selector-item--kb {
+  background: var(--accent-subtle);
+  color: var(--text-primary);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
 
 /* Gateway-модели: column layout с uptime-баром снизу */
 .model-selector-item--gateway {
@@ -435,6 +441,16 @@
   flex-shrink: 0;
   color: var(--text-muted);
 }
+/* Компактный размер контекста (128K / 1M) справа в строке модели */
+.model-selector-item-ctx {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+  opacity: 0.85;
+  margin-right: 2px;
+  flex-shrink: 0;
+}
 .model-selector-cap-icon {
   opacity: 0.55;
   transition: opacity 0.14s, color 0.14s;
@@ -471,6 +487,13 @@
 }
 .mpt-label { color: var(--text-muted); }
 .mpt-val { color: var(--text-secondary); font-weight: 500; }
+/* Длинные значения (список уровней мышления) переносятся по словам */
+.mpt-val--wrap {
+  text-align: right;
+  white-space: normal;
+  max-width: 130px;
+  line-height: 1.4;
+}
 .mpt-caps { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 8px; }
 .mpt-desc {
   font-size: 11px;

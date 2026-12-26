@@ -1,15 +1,31 @@
+/* ── Индикатор глубины мышления ────────────────────────────────────────────
+   4 полоски: заполнено ровно столько, сколько «глубины» у режима.
+   Цвет растёт по шкале: off → серый, low → голубой, medium → сиреневый,
+   high → розовый. Единый для бейджа, строк панели и всегда-включённых моделей. */
+.rs-bars { display: block; }
+.rs-bar {
+  fill: currentColor;
+  opacity: 0.22;
+  transition: fill 0.18s ease, opacity 0.18s ease;
+}
+.rs-bar--on { opacity: 1; }
+.rs-bars--off    { color: var(--text-muted); }
+.rs-bars--low    { color: #38bdf8; }
+.rs-bars--medium { color: #a78bfa; }
+.rs-bars--high   { color: #e879f9; }
+
 /* ── Основная кнопка — нейтральный чип, ВЫСОТА КАК У model-selector-badge
-   (padding 3px + контент 14px + border = ~22px). Цвет уровня живёт в
-   иконке-чипе (rs-btn-ico), сам чип остаётся нейтральным. */
+   (padding 3px + контент 14px + border = ~22px). Цвет уровня живёт
+   в индикаторе-полосках, сам чип остаётся нейтральным. */
 .rs-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 8px 3px 3px;
+  padding: 3px 8px 3px 7px;
   border-radius: 20px;
   border: 1px solid color-mix(in srgb, var(--text-secondary) 25%, transparent);
   /* Без backdrop-filter: чип лежит на инпут-баре с собственным glass-фоном,
-     свой блюл только грузил композитор при каждом кадре анимированного фона. */
+     свой блюр только грузил композитор при каждом кадре анимированного фона. */
   background: color-mix(in srgb, var(--text-secondary) 14%, transparent);
   color: var(--text-secondary);
   font-size: 11px;
@@ -17,46 +33,28 @@
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.rs-btn:hover {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
 }
 .rs-btn--active {
   background: color-mix(in srgb, var(--accent) 12%, transparent);
   border-color: color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
-/* ── Иконка-чип: цветовой код уровня мышления ─────────────────────
-   off → нейтральный, low → голубой, medium → янтарный,
-   high → фиолетово-розовый градиент с мягким свечением. */
-.rs-btn-ico {
+.rs-btn-bars {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
   flex-shrink: 0;
-  background: color-mix(in srgb, var(--text-secondary) 16%, transparent);
-  color: var(--text-muted);
-  transition: background 0.15s, color 0.15s, box-shadow 0.25s;
-}
-.rs-btn-ico--low {
-  background: rgba(56,189,248,0.16);
-  color: #38bdf8;
-}
-.rs-btn-ico--medium {
-  background: rgba(251,191,36,0.16);
-  color: #fbbf24;
-}
-.rs-btn-ico--high {
-  background: linear-gradient(135deg, rgba(167,139,250,0.28), rgba(244,114,182,0.28));
-  color: #c4b5fd;
-  box-shadow: 0 0 9px rgba(167,139,250,0.35);
 }
 
 .rs-btn-val {
-  font-family: var(--font-mono);
   font-size: 11px;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
+  font-weight: 500;
+  letter-spacing: 0.01em;
 }
 .rs-btn-chevron {
   width: 7px; height: 5px;
@@ -64,12 +62,12 @@
   flex-shrink: 0;
 }
 
-/* ── Бейдж always_on — иконка с мягкой пульсацией, высота как у rs-btn ── */
+/* ── Бейдж always_on — высота как у rs-btn, без пульсации ── */
 .rs-badge {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 8px 3px 3px;
+  padding: 3px 8px 3px 7px;
   border-radius: 20px;
   border: 1px solid color-mix(in srgb, var(--text-secondary) 25%, transparent);
   background: color-mix(in srgb, var(--text-secondary) 14%, transparent);
@@ -81,21 +79,10 @@
   white-space: nowrap;
   flex-shrink: 0;
 }
-.rs-badge-ico {
+.rs-badge-bars {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
   flex-shrink: 0;
-  background: linear-gradient(135deg, rgba(167,139,250,0.24), rgba(244,114,182,0.24));
-  color: #c4b5fd;
-  animation: rs-pulse 2.6s ease-in-out infinite;
-}
-@keyframes rs-pulse {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(167,139,250,0.30); }
-  50%      { box-shadow: 0 0 9px 2px rgba(167,139,250,0.14); }
 }
 
 /* ── Панель-дропдаун — в стиле .model-selector-dropdown ────────── */
@@ -123,9 +110,6 @@
   margin-bottom: 3px;
 }
 .rs-panel-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
   font-size: 10px;
   font-weight: 600;
   text-transform: uppercase;
@@ -134,9 +118,9 @@
   white-space: nowrap;
 }
 
-/* ── Вертикальный список режимов — в стиле ModelSelector items ──
-   Ряд: цветная иконка-квадратик + лейбл + описание в строку.
-   Hover-эффекты убраны по просьбе юзера — подсвечен только активный. */
+/* ── Вертикальный список режимов ──────────────────────────────────
+   Ряд: индикатор глубины + название, под ним приглушённое пояснение.
+   Hover-подсветки нет (по просьбе юзера) — выделен только активный. */
 .rs-list {
   display: flex;
   flex-direction: column;
@@ -145,9 +129,9 @@
 .rs-row {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 10px;
   width: 100%;
-  padding: 5px 8px;
+  padding: 6px 10px;
   border-radius: 9px;
   border: none;
   background: transparent;
@@ -157,65 +141,47 @@
 }
 .rs-row--active {
   background: rgba(167,139,250,0.10);
-  box-shadow: inset 0 0 0 1px rgba(167,139,250,0.30);
   color: var(--text-primary);
 }
 
-/* Иконка-квадратик с цветом уровня */
-.rs-row-ico {
+.rs-row-bars {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
+  width: 16px;
   flex-shrink: 0;
-  background: color-mix(in srgb, var(--text-secondary) 12%, transparent);
-  color: var(--text-muted);
-  transition: background 0.13s, color 0.13s, box-shadow 0.2s;
-}
-.rs-row--low .rs-row-ico {
-  background: rgba(56,189,248,0.14);
-  color: #38bdf8;
-}
-.rs-row--medium .rs-row-ico {
-  background: rgba(251,191,36,0.14);
-  color: #fbbf24;
-}
-.rs-row--high .rs-row-ico {
-  background: linear-gradient(135deg, rgba(167,139,250,0.22), rgba(244,114,182,0.22));
-  color: #c4b5fd;
-}
-.rs-row--active.rs-row--high .rs-row-ico {
-  box-shadow: 0 0 10px rgba(167,139,250,0.3);
 }
 
+/* Название + пояснение в две строки */
+.rs-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
 .rs-row-label {
   font-size: 12.5px;
-  font-weight: 500;
-  font-family: var(--font-mono);
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
-  flex-shrink: 0;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
 }
-.rs-row--active.rs-row--low .rs-row-label { color: #7dd3fc; }
-.rs-row--active.rs-row--medium .rs-row-label { color: #fcd34d; }
-.rs-row--active.rs-row--high .rs-row-label { color: #d8b4fe; }
+.rs-row--active .rs-row-label { color: var(--text-primary); }
+.rs-row--active.rs-row--low .rs-row-label    { color: #7dd3fc; }
+.rs-row--active.rs-row--medium .rs-row-label { color: #c4b5fd; }
+.rs-row--active.rs-row--high .rs-row-label   { color: #f0abfc; }
 
 .rs-row-desc {
-  flex: 1;
-  min-width: 0;
   font-size: 10.5px;
   color: var(--text-muted);
-  text-align: right;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .rs-row--active .rs-row-desc {
-  color: var(--accent);
-  opacity: 0.7;
+  color: var(--text-secondary);
 }
+
 .rs-row-check {
   color: var(--accent);
   flex-shrink: 0;
