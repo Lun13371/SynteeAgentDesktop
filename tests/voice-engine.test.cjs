@@ -320,6 +320,29 @@ test('VoiceStreamSession: ошибка распознавания отдаётс
 })
 
 // ── Настройки ───────────────────────────────────────────────────────────────
+// ── Прогресс → индикаторы (регрессия «висящего бейджа») ───────────────────
+test('describeVoiceProgress: 100 % любой стадии выключает индикатор загрузки', () => {
+  const { describeVoiceProgress } = voiceShared
+
+  // Именно этот случай давал вечный бейдж «GigaAM готова»: живая сессия
+  // распознаёт молча, события done не будет — гаснуть должно по 100 %.
+  assert.deepEqual(describeVoiceProgress({ stage: 'load', progress: 100 }), { modelLoading: false, clearAfterMs: 600 })
+  assert.deepEqual(describeVoiceProgress({ stage: 'download', progress: 100 }), { modelLoading: false, clearAfterMs: 600 })
+  assert.deepEqual(describeVoiceProgress({ stage: 'verify', progress: 100 }), { modelLoading: false, clearAfterMs: 600 })
+
+  // А в процессе загрузки индикатор включён.
+  assert.deepEqual(describeVoiceProgress({ stage: 'load', progress: 10 }), { modelLoading: true, clearAfterMs: null })
+  assert.equal(describeVoiceProgress({ stage: 'download', progress: 42 }).modelLoading, true)
+
+  // Финальные стадии всегда выключают индикатор.
+  assert.equal(describeVoiceProgress({ stage: 'transcribe' }).modelLoading, false)
+  assert.equal(describeVoiceProgress({ stage: 'done' }).modelLoading, false)
+  assert.equal(describeVoiceProgress({ stage: 'error' }).modelLoading, false)
+
+  // Неизвестная стадия не трогает индикатор (но сообщение всё равно погаснет).
+  assert.equal(describeVoiceProgress({ stage: 'weird' }).modelLoading, null)
+})
+
 test('resolveVoiceSettings: дефолты и миграция легаси-ключей', () => {
   const { resolveVoiceSettings } = settingsMod
 

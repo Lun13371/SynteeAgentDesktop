@@ -56,6 +56,10 @@ export function VoiceInputButton({
       void voice.stop()
     } else if (voice.state === 'idle' || voice.state === 'error') {
       void voice.start()
+    } else {
+      // requesting/transcribing — прерываем (кнопка не блокируется, иначе
+      // зависший старт нельзя было бы отменить).
+      voice.cancel()
     }
   }, [disabled, recording, voice])
 
@@ -83,7 +87,11 @@ export function VoiceInputButton({
       : recording
         ? 'Нажмите, чтобы остановить. Esc / правый клик — отменить'
         : busy
-          ? voice.progress?.message || (voice.state === 'requesting' ? 'Микрофон…' : 'Распознавание…')
+          ? voice.progress?.message
+            ? `${voice.progress.message} · нажмите, чтобы отменить`
+            : voice.state === 'requesting'
+              ? 'Подключение к микрофону… нажмите, чтобы отменить'
+              : 'Распознавание… нажмите, чтобы отменить'
           : title || 'Голосовой ввод'
 
   const classes = [
@@ -104,7 +112,7 @@ export function VoiceInputButton({
       className={classes}
       onClick={handleClick}
       onContextMenu={handleContextMenu}
-      disabled={disabled || busy}
+      disabled={disabled}
       title={hint}
       aria-label={label || 'Голосовой ввод'}
       aria-pressed={recording}
@@ -120,7 +128,7 @@ export function VoiceInputButton({
       {variant === 'wide' && (
         <span className="voice-input-btn__text">
           <span className="voice-input-btn__label">
-            {recording ? 'Идёт запись' : voice.state === 'error' ? 'Повторить' : (label || 'Голосовой ввод')}
+            {recording ? 'Идёт запись' : voice.state === 'error' ? 'Повторить' : busy ? 'Отменить' : (label || 'Голосовой ввод')}
           </span>
           {recording && timerVisible && (
             <span className="voice-input-btn__meta">

@@ -114,3 +114,41 @@ export const VAD_FRAME_SAMPLES = 512
 /** Контекст Silero v5/v6 — 64 сэмпла перед кадром (итого 576 на входе). */
 export const VAD_CONTEXT_SAMPLES = 64
 export const VOICE_SAMPLE_RATE = 16000
+
+/**
+ * Разбор события прогресса для индикаторов в интерфейсе.
+ *
+ * Вынесено из хука в чистую функцию, потому что здесь уже был баг: событие
+ * `load` со 100 % («модель готова») включало индикатор загрузки, а живая
+ * сессия распознаёт молча (без `done`) — бейдж «GigaAM готова» висел вечно.
+ * Правило: 100 % любой стадии всегда выключает индикатор загрузки, а
+ * сообщение прогресса гаснет само через clearAfterMs.
+ */
+export interface VoiceProgressEffect {
+  /** true/false — переключить индикатор загрузки модели; null — не трогать. */
+  modelLoading: boolean | null
+  /** Через сколько мс скрыть сообщение прогресса; null — общий страховочный таймаут. */
+  clearAfterMs: number | null
+}
+
+export function describeVoiceProgress(p: { stage: string; progress?: number }): VoiceProgressEffect {
+  const percent = typeof p.progress === 'number' ? p.progress : null
+  const complete = percent === 100
+  switch (p.stage) {
+    case 'download':
+    case 'verify':
+      return { modelLoading: !complete, clearAfterMs: 600 }
+    case 'load':
+      return { modelLoading: !complete, clearAfterMs: complete ? 600 : null }
+    case 'transcribe':
+      return { modelLoading: false, clearAfterMs: null }
+    case 'done':
+      return { modelLoading: false, clearAfterMs: 600 }
+    case 'error':
+      return { modelLoading: false, clearAfterMs: 2500 }
+    case 'remove':
+      return { modelLoading: false, clearAfterMs: 1500 }
+    default:
+      return { modelLoading: null, clearAfterMs: null }
+  }
+}

@@ -152,7 +152,7 @@ export function ChatInputActionButton({
       whileTap={blockedSend ? undefined : { scale: 0.88 }}
       whileHover={blockedSend ? undefined : { scale: 1.08 }}
       transition={{ type: 'spring', stiffness: 400, damping: 25 }}
-      title={blockedSend ? (blockedTitle || 'Отправка недоступна') : btnMode === 'stop' ? 'Остановить генерацию' : btnMode === 'send' ? (sendToQueue ? (holdingView ? 'Держите ещё немного — уйдёт в контекст агента' : 'Клик — в очередь · удержать 0,5с — внедрить в контекст агента') : 'Отправить (Enter)') : voice.state === 'recording' ? `Запись... ${voice.recordingSec}с — нажмите чтобы остановить` : voice.state === 'transcribing' ? 'Распознавание речи...' : micBusy ? (voice.progress?.message || 'Загрузка модели Whisper...') : 'Голосовой ввод'}
+      title={blockedSend ? (blockedTitle || 'Отправка недоступна') : btnMode === 'stop' ? 'Остановить генерацию' : btnMode === 'send' ? (sendToQueue ? (holdingView ? 'Держите ещё немного — уйдёт в контекст агента' : 'Клик — в очередь · удержать 0,5с — внедрить в контекст агента') : 'Отправить (Enter)') : voice.state === 'recording' ? `Запись... ${voice.recordingSec}с — нажмите чтобы остановить` : voice.state === 'transcribing' ? 'Распознавание речи… нажмите, чтобы отменить' : voice.state === 'requesting' ? 'Подключение к микрофону… нажмите, чтобы отменить' : micBusy ? (voice.progress?.message || 'Загрузка модели распознавания...') : 'Голосовой ввод'}
     >
       {/* §steer — индикатор удержания: дуга наливается по кругу кнопки.
           Работает и для мыши, и для удержания Enter (holdActive из ChatInput). */}

@@ -2144,16 +2144,17 @@ const VoiceSection = memo(function VoiceSection({ settings, onSet }: { settings:
 
   const localModels = models.filter(m => m.kind !== 'vad')
   const vadModel = models.find(m => m.kind === 'vad')
+  // Подписи в селекте — короткие: полное описание модели видно в списке ниже.
   const modelOptions = localModels.length > 0
     ? localModels.map(m => ({
         value: m.id,
-        label: `${m.label}${m.installed ? ' · установлена' : ''}`,
-        hint: `${m.sizeLabel}${m.description ? ` · ${m.description}` : ''}`,
+        label: m.label,
+        hint: `${m.sizeLabel}${m.installed ? ' · установлена' : ''}`,
       }))
     : [
-        { value: 'gigaam-v4-ctc-int8', label: 'GigaAM v4 CTC E2E (INT8)', hint: '~242 МБ · русский и английский' },
-        { value: 'whisper-tiny', label: 'Whisper Tiny', hint: '~150 МБ · мультиязычный' },
-        { value: 'whisper-base', label: 'Whisper Base', hint: '~290 МБ · мультиязычный' },
+        { value: 'gigaam-v4-ctc-int8', label: 'GigaAM v4 CTC E2E (INT8)', hint: '~242 МБ' },
+        { value: 'whisper-tiny', label: 'Whisper Tiny', hint: '~150 МБ' },
+        { value: 'whisper-base', label: 'Whisper Base', hint: '~290 МБ' },
       ]
 
   const renderModelRow = (m: VoiceModelInfo) => {
@@ -2216,9 +2217,9 @@ const VoiceSection = memo(function VoiceSection({ settings, onSet }: { settings:
             value={provider}
             onChange={v => onSet('sttProvider', v)}
             options={[
-              { value: 'local', label: 'Локально (на устройстве)', hint: 'GigaAM v4 / Whisper, офлайн' },
-              { value: 'groq', label: 'Groq Whisper API', hint: 'free-лимит, нужен ключ' },
-              { value: 'api', label: 'Свой STT-сервер (OpenAI API)', hint: 'baseUrl + ключ + модель' },
+              { value: 'local', label: 'Локально', hint: 'офлайн, GigaAM / Whisper' },
+              { value: 'groq', label: 'Groq API', hint: 'whisper-large-v3' },
+              { value: 'api', label: 'Свой сервер', hint: 'OpenAI-совместимый' },
             ]}
           />
         </Field>
@@ -2229,7 +2230,7 @@ const VoiceSection = memo(function VoiceSection({ settings, onSet }: { settings:
             options={[
               { value: 'ru', label: 'Русский' },
               { value: 'en', label: 'English' },
-              { value: 'auto', label: 'Определять автоматически', hint: 'только Whisper / API' },
+              { value: 'auto', label: 'Авто', hint: 'Whisper / API' },
             ]}
           />
         </Field>
@@ -2238,7 +2239,7 @@ const VoiceSection = memo(function VoiceSection({ settings, onSet }: { settings:
             value={textMode}
             onChange={v => onSet('sttTextMode', v)}
             options={[
-              { value: 'clean', label: 'Чистый', hint: 'пунктуация, пробелы, анти-повторы' },
+              { value: 'clean', label: 'Чистый', hint: 'пунктуация, анти-повторы' },
               { value: 'verbatim', label: 'Дословный', hint: 'как распознано' },
             ]}
           />

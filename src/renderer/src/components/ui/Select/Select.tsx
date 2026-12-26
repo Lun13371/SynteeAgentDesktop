@@ -39,26 +39,49 @@ export default function Select({
   width, minWidth = 180, className, ...rest
 }: SelectProps) {
   const [open, setOpen] = useState(false)
-  const [pos, setPos] = useState<{ top: number; left: number; width: number; up: boolean } | null>(null)
+  const [pos, setPos] = useState<{ top: number; left: number; minWidth: number; maxWidth: number; up: boolean } | null>(null)
   const [activeIdx, setActiveIdx] = useState(0)
   const btnRef = useRef<HTMLButtonElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const selected = options.find(o => o.value === value)
 
-  // Позиция меню: под триггером (или над ним, если внизу экрана)
+  // Позиция меню: под триггером (или над ним, если внизу экрана).
+  // Ширина — по содержимому (CSS width: max-content), но не уже триггера и
+  // не шире maxWidth: длинные подсказки раньше сжимали label до «Gro…».
   const compute = () => {
     const btn = btnRef.current
     if (!btn) return
     const r = btn.getBoundingClientRect()
     const listH = Math.min(300, options.length * 34 + 14)
     const up = r.bottom + 6 + listH > window.innerHeight && r.top - 6 - listH > 0
-    setPos({ top: up ? r.top - 6 : r.bottom + 6, left: r.left, width: Math.max(r.width, minWidth), up })
+    const maxWidth = Math.max(220, Math.min(Math.round(window.innerWidth * 0.92), 460))
+    setPos({
+      top: up ? r.top - 6 : r.bottom + 6,
+      left: r.left,
+      minWidth: Math.max(r.width, minWidth),
+      maxWidth,
+      up,
+    })
   }
 
   useLayoutEffect(() => {
     if (open) compute()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
+
+  // Меню не должно вылезать за правый край окна: после рендера (ширина уже
+  // известна — max-content) подтягиваем его влево на величину переполнения.
+  useLayoutEffect(() => {
+    if (!open || !pos) return
+    const list = listRef.current
+    if (!list) return
+    const rect = list.getBoundingClientRect()
+    const overflowRight = rect.right - (window.innerWidth - 8)
+    if (overflowRight > 0.5) {
+      const nextLeft = Math.max(8, pos.left - overflowRight)
+      if (Math.abs(nextLeft - pos.left) > 0.5) setPos(p => (p ? { ...p, left: nextLeft } : p))
+    }
+  }, [open, pos])
 
   // Меню «приклеено» к триггеру при скролле/ресайзе
   useEffect(() => {
@@ -162,7 +185,8 @@ export default function Select({
                 className="ui-select__dropdown"
                 role="listbox"
                 style={{
-                  top: pos.top, left: pos.left, width: pos.width,
+                  top: pos.top, left: pos.left,
+                  minWidth: pos.minWidth, maxWidth: pos.maxWidth,
                   transformOrigin: pos.up ? 'bottom left' : 'top left',
                 }}
                 initial={{ opacity: 0, scale: 0.96, y: pos.up ? 6 : -6 }}

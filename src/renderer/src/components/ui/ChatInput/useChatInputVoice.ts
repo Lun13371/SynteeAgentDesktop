@@ -61,16 +61,21 @@ export function useChatInputVoice({ value, onChangeValue, textareaRef }: UseChat
     if (voice.state === 'error') onChangeValue(baseRef.current)
   }, [voice.state, onChangeValue])
 
-  /** Клик по микрофону: старт записи / стоп с вставкой текста. */
+  /** Клик по микрофону: старт записи / стоп с вставкой текста / отмена. */
   const handleMicClick = useCallback(() => {
     if (voice.state === 'idle' || voice.state === 'error') {
       baseRef.current = valueRef.current
       void voice.start()
     } else if (voice.state === 'recording') {
       void voice.stop()
+    } else {
+      // requesting / transcribing — прерываем и возвращаем исходный черновик.
+      // Без этого зависший микрофон или долгое распознавание «залипали»:
+      // кнопка мигала спиннером и ни на что не реагировала.
+      voice.cancel()
+      if (valueRef.current !== baseRef.current) onChangeValue(baseRef.current)
     }
-    // requesting/transcribing — ждём, повторный клик игнорируем.
-  }, [voice])
+  }, [voice, onChangeValue])
 
   return { voice, handleMicClick }
 }

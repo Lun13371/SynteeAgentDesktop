@@ -98,6 +98,9 @@ export default function VoicePage() {
     } else if (pageState === 'speaking') {
       audioRef.current?.pause()
       setPageState(null)
+    } else {
+      // requesting/transcribing — прерываем, чтобы окно не залипало в «Думаю…».
+      voice.cancel()
     }
   }, [voice, pageState])
 
