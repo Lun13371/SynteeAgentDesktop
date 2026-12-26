@@ -754,6 +754,51 @@ export class ToolDispatcher {
         const instructions = await callbacks.onGetSkill(skillName, { section }, signal)
         return { success: true, output: instructions }
       }
+      // ── read_chat: чтение чата, прикреплённого к ТЕКУЩЕМУ запросу ──
+      // Схема этого тула приходит в ран только при наличии вложения
+      // kind='chat' (main фильтрует тулсет). Здесь — только нормализация
+      // аргументов; allowlist chat_id проверяет main (аргументам модели не
+      // доверяем) и отвечает ошибкой на чужой id.
+      case 'read_chat': {
+        if (!callbacks?.onReadChat) {
+          return {
+            success: false,
+            output: '',
+            error: 'read_chat доступен только когда пользователь прикрепил чат к текущему запросу',
+          }
+        }
+        const mode = typeof resolvedArgs.mode === 'string' && resolvedArgs.mode ? resolvedArgs.mode : 'overview'
+        const num = (value: unknown): number | undefined =>
+          typeof value === 'number' && Number.isFinite(value) ? value : undefined
+        const str = (value: unknown): string | undefined =>
+          typeof value === 'string' && value.trim() ? value : undefined
+        try {
+          const result = await callbacks.onReadChat({
+            params: {
+              chat_id: str(resolvedArgs.chat_id),
+              // Список режимов и валидацию держит main (READ_CHAT_MODES в
+              // shared/readChat): здесь не дублируем и не тянем импорт в
+              // воркер — неизвестный режим вернётся ошибкой из main.
+              mode: mode as import('../../shared/readChat').ReadChatMode,
+              query: str(resolvedArgs.query),
+              message_id: str(resolvedArgs.message_id),
+              from: num(resolvedArgs.from),
+              to: num(resolvedArgs.to),
+              tool: str(resolvedArgs.tool),
+              limit: num(resolvedArgs.limit),
+              offset: num(resolvedArgs.offset),
+              max_chars: num(resolvedArgs.max_chars),
+            },
+          })
+          if (!result.success) return { success: false, output: '', error: result.error ?? 'read_chat failed' }
+          return {
+            success: true,
+            output: result.next_offset ? `${result.output}\n\n[Следующая страница: offset=${result.next_offset}]` : result.output,
+          }
+        } catch (e) {
+          return { success: false, output: '', error: (e as Error).message }
+        }
+      }
       case 'manage_chats': {
         if (!callbacks?.onManageChats) return { success: false, output: '', error: 'manage_chats unavailable in this context' }
         if (dryRun && ['create', 'send', 'stop'].includes(String(resolvedArgs.action))) {

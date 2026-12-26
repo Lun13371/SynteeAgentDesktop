@@ -1046,6 +1046,25 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
                 allowedTools: runTools.map(t => t.function.name) })
             })
           },
+          // read_chat: чтение чата, прикреплённого к ТЕКУЩЕМУ запросу.
+          // Списка разрешённых id здесь нет намеренно: main берёт его из
+          // вложений запроса, а не из аргументов модели. Схема тула
+          // присутствует только в таком ране (см. chatSendEngine).
+          onReadChat: (request) => {
+            return new Promise((resolve) => {
+              const replyId = `read-chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+              const timer = setTimeout(() => {
+                replyHandlers.delete(replyId)
+                resolve({ success: false, output: '', error: 'read_chat: main не ответил вовремя' })
+              }, 20000)
+              replyHandlers.set(replyId, (reply) => {
+                clearTimeout(timer)
+                resolve((reply.result as import('../../shared/readChat').ReadChatResult)
+                  ?? { success: false, output: '', error: 'read_chat: нет ответа от main' })
+              })
+              send({ type: 'read_chat', chatId, msgId, replyId, payload: request.params })
+            })
+          },
           onManageDots: (payload) => {
             // Round-trip в main-процесс, где живёт DotManager (worker не может
             // импортировать менеджер — это создало бы второй экземпляр с

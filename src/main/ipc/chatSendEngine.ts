@@ -34,6 +34,8 @@ import { getAccessToken } from '../services/tokenStore'
 import { getGatewayAuthToken, forceRefreshGatewayToken } from '../services/gatewayClient'
 import { getCodexAccessToken, getCodexAccountId, forceRefreshCodexToken } from '../services/codexAuth'
 import { getToolSchemas, GET_MAIN_CHAT_MESSAGES_SCHEMA, savePlanToFileSync } from '../../core/tools'
+import { READ_CHAT_SCHEMA } from '../../shared/toolSchemas/chats'
+import { executeReadChat } from './readChat'
 import { projectMapQuery } from '../../core/tools/projectMap'
 import { extractFinalPlan } from '../../shared/planParser'
 import { stripFinalMarkers } from '../../shared/finalAnswer'
@@ -117,6 +119,21 @@ import {
 // и отбрасываются — чтобы файлы-сироты не «спасались» вечно.
 const PENDING_ATTACH_TTL_MS = 30 * 60_000
 const pendingAttachmentPaths = new Map<string, Map<string, number>>()
+
+/**
+ * id чатов, прикреплённых пользователем к запросу (вложение kind='chat').
+ * Ссылка на себя отбрасывается. Возвращает пустой массив в обычных
+ * запросах — read_chat тогда не появится в тулсете вообще.
+ */
+function collectAttachedChatIds(attachments: Attachment[] | undefined, currentChatId: string): string[] {
+  const ids = new Set<string>()
+  for (const att of attachments ?? []) {
+    if (att?.kind !== 'chat' || !att.chatId) continue
+    if (att.chatId === currentChatId) continue
+    ids.add(att.chatId)
+  }
+  return [...ids]
+}
 
   /**
    * Реальный запуск воркера для chat:send. Вынесено из ipcMain.handle чтобы
@@ -1980,6 +1997,31 @@ async function runChatSendScoped(
           })
           break
         }
+        // ── read_chat: чтение чата, прикреплённого к ЭТОМУ запросу ──
+        // allowlist берём из вложений запроса (attachedChatIds), НЕ из msg:
+        // аргументы модели не доверенные. Ран уже завершён/сменён — reply
+        // не отправляем (модели отвечать некуда).
+        case 'read_chat': {
+          void (async () => {
+            const reply = (result: import('../../shared/readChat').ReadChatResult): void => {
+              if (!run.doneSent) worker.postMessage({ type: 'read_chat_reply', replyId: msg.replyId, result })
+            }
+            if (!readChatEnabled || activeRuns.get(params.chatId) !== run) {
+              reply({ success: false, output: '', error: 'read_chat недоступен: к этому запросу не прикреплён ни один чат.' })
+              return
+            }
+            try {
+              const result = await executeReadChat(
+                (msg.payload ?? {}) as import('../../shared/readChat').ReadChatParams,
+                { allowedChatIds: attachedChatIds, currentChatId: params.chatId },
+              )
+              reply(result)
+            } catch (e) {
+              reply({ success: false, output: '', error: e instanceof Error ? e.message : String(e) })
+            }
+          })()
+          break
+        }
         // ── Dots: manage_dots-тул агента (round-trip worker → DotManager) ──
         // Форматирование отчёта здесь же, в main — воркер получает готовый text.
         case 'manage_dots': {
@@ -2765,6 +2807,20 @@ ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}
       mcpTools: params.incognito ? undefined : mcpTools,
       pluginTools: params.incognito ? undefined : pluginTools,
     })
+    // ── read_chat — только для чатов, прикреплённых пользователем ИМЕННО к
+    //    этому запросу (вложение kind='chat'). Список разрешённых id
+    //    фиксируется здесь и живёт один ран: следующим сообщением без
+    //    вложения инструмента в тулсете уже нет, исторические вложения
+    //    доступа не восстанавливают. Инкогнито — без исключений.
+    const attachedChatIds = collectAttachedChatIds(params.attachments, params.chatId)
+    const readChatEnabled = attachedChatIds.length > 0
+      && !params.incognito
+      && !isToolDisabled('read_chat', getToolSettings(store))
+    if (readChatEnabled) {
+      // Push ДО фильтров ниже: одна и та же политика (side-чат / allowed-tools)
+      // действует и для read_chat, без отдельной ветки.
+      sideToolSchemas.push(READ_CHAT_SCHEMA as (typeof sideToolSchemas)[number])
+    }
     if (params.sideChatParentId) {
       // Side-чат (доп-чат) — read-only набор: только чтение файлов/поиск +
       // get_main_chat_messages. Никаких run_command/edit_file/write_file и т.д.
@@ -2777,6 +2833,7 @@ ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}
         'find_files',
         'search_code',
         'update_todo',
+        'read_chat',
       ])
       sideToolSchemas = sideToolSchemas.filter(
         (s) => SIDE_CHAT_READONLY_TOOLS.has((s as { function: { name: string } }).function.name),

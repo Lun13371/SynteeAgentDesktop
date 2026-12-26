@@ -265,6 +265,13 @@ export interface AgentCallbacks {
    * готовый текстовый отчёт для модели (форматирование в main).
    */
   onManageChats?: (params: import('../../shared/delegatedChats').ManageChatsParams) => Promise<import('../../shared/delegatedChats').ManageChatsResult>
+  /**
+   * read_chat-тул: чтение чата, прикреплённого пользователем к ТЕКУЩЕМУ
+   * запросу. Round-trip в main (в воркере нет БД). Список разрешённых chat_id
+   * формирует main из вложений запроса — модель их не передаёт, поэтому
+   * колбэк не принимает allowlist: доверять аргументам модели нельзя.
+   */
+  onReadChat?: (request: import('../../shared/readChat').ReadChatRequest) => Promise<import('../../shared/readChat').ReadChatResult>
   onManageDots?: (params: {
     action: 'create' | 'list' | 'get' | 'update' | 'delete' | 'wake'
     dotId?: string

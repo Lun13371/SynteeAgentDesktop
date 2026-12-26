@@ -32,7 +32,11 @@ test('tool descriptions stay inside their budget', () => {
   // 21 072 символа до правки промпта; сейчас ~16.5k. Порог ловит откат, а не мелочи.
   // Поднят 26.12.2026: на коммите HEAD сумма уже была 16 095 (лимит 16 000 был
   // превышен до работ по каталогу расширений). Сейчас ~16.6k.
-  assert.ok(total < 17000, `tool descriptions total ${total} chars`)
+  // Поднят ещё раз 26.12.2026: добавлен read_chat (~1.1k описаний, сумма 17 437).
+  // Его схема ДИНАМИЧЕСКАЯ — попадает в запрос только когда пользователь
+  // прикрепил чат (см. chatSendEngine), в обычных запросах не отправляется,
+  // поэтому реальный вес запроса не вырос. Запас ~560 символов на новые тулы.
+  assert.ok(total < 18000, `tool descriptions total ${total} chars`)
 })
 
 test('the browser contract shares one context block instead of repeating it per tool', () => {

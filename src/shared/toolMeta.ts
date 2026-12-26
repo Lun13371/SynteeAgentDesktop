@@ -52,6 +52,7 @@ export const TOOL_META: Record<string, ToolMeta> = {
   spawn_agent:    { label: 'Суб-агент',          icon: 'gitBranch',   color: '#4ade80' },
   get_agent_status:{ label: 'Статус агента',     icon: 'gitBranch',   color: '#4ade80' },
   manage_chats:   { label: 'Делегирование в чат', icon: 'messageSquare', color: '#22d3ee' },
+  read_chat:      { label: 'Чтение прикреплённого чата', icon: 'messageSquare', color: '#38bdf8' },
 
   // ── Память и знания ──
   update_todo:    { label: 'План',              icon: 'listChecks',   color: '#60a5fa' },

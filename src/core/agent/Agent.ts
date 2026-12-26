@@ -2338,6 +2338,7 @@ export class Agent {
             || fn.name === 'read_file' || fn.name === 'read_files'
             || fn.name === 'spawn_agent'
             || fn.name === 'manage_chats' // Own bounded output + offset pagination; preserve valid JSON.
+            || fn.name === 'read_chat' // Own max_chars budget + offset pagination; keep message ranges intact.
             || fn.name === 'recall_context' || fn.name === READ_MCP_RESULT // Keep paginated payloads and offsets intact.
             // get_diagnostics сам ограничивает вывод бюджетом max_chars и отдаёт
             // report_id для пагинации: повторная обрезка здесь резала записи,
