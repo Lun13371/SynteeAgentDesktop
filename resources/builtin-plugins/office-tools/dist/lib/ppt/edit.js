@@ -437,9 +437,9 @@ function resolveShape(shapes, slideNo, ref, opName, ctx) {
     // предыдущем вызове) — фигура на том же месте слайда всё ещё та самая,
     // поэтому работаем по позиции, но предупреждаем: id стоит перечитать.
     if (sh) {
-      if (ctx && typeof ctx.warn === 'function') {
-        ctx.warn('id ' + s + ' устарел по тексту фигуры — применено к фигуре №' + ord + ' на слайде ' + slideNo + ' (обнови id через ppt_read)')
-      }
+      const text = 'id ' + s + ' устарел по тексту фигуры — применено к фигуре №' + ord + ' на слайде ' + slideNo + ' (обнови id через ppt_read)'
+      if (ctx && typeof ctx.warn === 'function') ctx.warn(text)
+      else if (ctx && Array.isArray(ctx.warnings)) ctx.warnings.push(text)
       return sh
     }
     throw new Error(opName + ': фигура ' + s + ' не найдена на слайде ' + slideNo + ' (фигур: ' + shapes.length + '). Доступно: ' + shapes.map((x) => R.shapeId(slideNo, x)).join(', '))

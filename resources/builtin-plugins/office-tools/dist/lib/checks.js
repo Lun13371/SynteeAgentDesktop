@@ -265,10 +265,26 @@ async function applyFixes(path, kind, findings, opts) {
     const W = size.widthIn || 13.33
     const H = size.heightIn || 7.5
     const ops = []
-    for (const item of outOfBounds.items) {
-      const x = Math.min(Math.max(0, item.x), Math.max(0, W - item.w))
-      const y = Math.min(Math.max(0, item.y), Math.max(0, H - item.h))
-      if (Math.abs(x - item.x) > 0.01 || Math.abs(y - item.y) > 0.01) ops.push({ op: 'set_shape_position', shape: item.id, x: +x.toFixed(2), y: +y.toFixed(2) })
+    // Берём ВСЕ объекты слайдов, а не только показанные в находке (список
+    // обрезан) — иначе часть вылезающих объектов осталась бы неисправленной.
+    for (const s of res.slides || []) {
+      for (const o of s.objects || []) {
+        if (!o || !Number.isFinite(o.x) || !Number.isFinite(o.w)) continue
+        const out = o.x < -0.05 || o.y < -0.05 || o.x + o.w > W + 0.05 || o.y + o.h > H + 0.05
+        if (!out) continue
+        // объект больше слайда — уменьшаем его, а не только сдвигаем
+        const w = Math.min(o.w, W)
+        const h = Math.min(o.h, H)
+        const x = Math.min(Math.max(0, o.x), Math.max(0, W - w))
+        const y = Math.min(Math.max(0, o.y), Math.max(0, H - h))
+        const moved = Math.abs(x - o.x) > 0.01 || Math.abs(y - o.y) > 0.01
+        const resized = Math.abs(w - o.w) > 0.01 || Math.abs(h - o.h) > 0.01
+        if (!moved && !resized) continue
+        const op = { op: 'set_shape_position', shape: o.id }
+        if (moved) { op.x = +x.toFixed(2); op.y = +y.toFixed(2) }
+        if (resized) { op.w = +w.toFixed(2); op.h = +h.toFixed(2) }
+        ops.push(op)
+      }
     }
     if (ops.length) {
       const { applyOps } = require('./ppt/edit')
@@ -276,6 +292,7 @@ async function applyFixes(path, kind, findings, opts) {
       done.push(...r.applied)
       return { applied: done, version: r.version }
     }
+    return { applied: done, note: 'автоисправление не потребовалось (объекты уже в границах)' }
   }
   return { applied: done, note: 'для этого типа документа автоисправлений нет — находки носят рекомендательный характер' }
 }
