@@ -30,6 +30,9 @@ export interface GatewayModel {
   supports_streaming?: boolean
   supports_tools?: boolean
   supports_vision?: boolean
+  /** Модальности модели/группы из админки Gateway (null = не задано). */
+  input_modalities?: string[] | null
+  output_modalities?: string[] | null
   max_tokens?: number
   /** Режимы мышления из конфига группы (уровни reasoning_effort). */
   reasoning?: { supported: boolean; levels: string[] }
@@ -86,7 +89,12 @@ export interface ProviderStatusRow {
 /** Преобразует GatewayModel в ModelMeta для UI/ModelPicker. */
 function toModelMeta(m: GatewayModel): ModelMeta {
   const caps: ModelMeta['capabilities'] = []
-  if (m.supports_vision) caps.push('vision')
+  // input_modalities приходят из админки Gateway; null → «неизвестно» (не «ничего»).
+  const inputs = m.input_modalities ?? undefined
+  const outputs = m.output_modalities ?? undefined
+  if (m.supports_vision || inputs?.includes('image')) caps.push('vision')
+  if (inputs?.includes('video')) caps.push('video')
+  if (inputs?.includes('audio')) { caps.push('audio_input'); caps.push('stt') }
   if (m.supports_tools) caps.push('tools')
   if (m.supports_streaming) caps.push('code')
   // Группа с настроенным reasoning-конфигом → capability для фильтров UI
@@ -124,6 +132,8 @@ function toModelMeta(m: GatewayModel): ModelMeta {
     outputPrice,
     speed,
     capabilities: caps,
+    inputModalities: inputs,
+    outputModalities: outputs,
     description: m.description ?? (m.routing_mode ? `Маршрут: ${m.routing_mode}` : undefined),
     reasoning: m.reasoning,
   }

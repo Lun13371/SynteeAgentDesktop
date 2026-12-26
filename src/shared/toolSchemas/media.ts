@@ -4,7 +4,7 @@ export const MEDIA_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'analyze_video',
-      description: 'Analyse a local video and return text (not native video context). Official Google Gemini only (native media transport or the auxiliary video assignment). MP4/MOV/WebM/MPEG, max 14 MiB. No hosting, conversion or time-range extraction; unsupported proxies fail closed.',
+      description: 'Analyse a local video and return text (not native video context). Uses the current chat model when its transport supports video (official Google Gemini, or an OpenAI-compatible /chat/completions endpoint such as Syntee-Gateway whose model declares video input), otherwise the assigned video model. MP4/MOV/WebM/MPEG; inline size limit is 14 MiB via Gemini and 100 MiB via an OpenAI-compatible endpoint. No hosting, conversion or time-range extraction.',
       parameters: {
         type: 'object',
         properties: {
@@ -19,7 +19,7 @@ export const MEDIA_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'analyze_audio',
-      description: 'Analyse or transcribe local audio and return text. Official Gemini accepts WAV/MP3/FLAC/OGG/AAC/AIFF, official OpenAI audio-chat models accept WAV/MP3. Max 14 MiB; no hosting or conversion. Unsupported proxies fail closed.',
+      description: 'Analyse or transcribe local audio and return text. Official Gemini accepts WAV/MP3/FLAC/OGG/AAC/AIFF, OpenAI audio-chat models and OpenAI-compatible endpoints (e.g. Syntee-Gateway) accept WAV/MP3. Inline size limit is 14 MiB via Gemini/OpenAI and 25 MiB via an OpenAI-compatible endpoint; no hosting or conversion.',
       parameters: {
         type: 'object',
         properties: {

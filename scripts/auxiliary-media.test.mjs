@@ -33,22 +33,40 @@ const googleResult = { candidates: [{ content: { parts: [{ text: 'private reason
 
 function harness(fetch = neverFetch) {
   const media = support(fetch)
+  const values = {
+    modelAssignments: [{ role: 'audio', modelId: 'gemini-2.5-flash', providerId: 'google' }, { role: 'video', modelId: 'gemini-2.5-flash', providerId: 'google' }],
+    providers: [{ ...google, id: 'google', enabled: true, apiKey: 'test-key' }],
+    gatewayModels: [],
+  }
+  // AIClient.observeClient оборачивает SDK-ресурсы; медиа-запросы идут мимо SDK.
+  const unused = () => { throw new Error('SDK must not be used by media requests') }
+  class OpenAI {
+    constructor() {
+      this.chat = { completions: { create: unused } }
+      this.responses = { create: unused }
+      this.embeddings = { create: unused }
+    }
+  }
   const { AIClient } = load('src/core/ai/AIClient.ts', {
-    openai: class OpenAI {},
+    openai: OpenAI,
+    // Тесты идут в main-потоке: gateway-токен резолвится через gatewayClient (замокан).
+    worker_threads: { isMainThread: true, workerData: {} },
     './mediaSupport': media,
     '../../shared/constants': { getIdentityHeaders: () => ({}) },
     '../../shared/roundRobin': {
       getNextApiKey: (providers, id) => ({ key: providers.find(p => p.id === id)?.apiKey, updatedProviders: providers }),
     },
+    '../tokens/gatewayModelsCache': {
+      GATEWAY_PROVIDER_ID: 'syntee-gateway',
+      getGatewayModelsCache: () => values.gatewayModels,
+    },
+    '../tokens/modelCatalog': { getCatalogModel: () => null },
+    '../../main/services/gatewayClient': { getGatewayAuthToken: async () => 'gateway-jwt' },
   }, {}, true)
   const tools = load('src/core/tools/media.ts', {
     '../ai/AIClient': { AIClient },
     './_shared': { resolveToolPath: (path, cwd) => resolve(cwd ?? '.', path) },
   })
-  const values = {
-    modelAssignments: [{ role: 'audio', modelId: 'gemini-2.5-flash', providerId: 'google' }, { role: 'video', modelId: 'gemini-2.5-flash', providerId: 'google' }],
-    providers: [{ ...google, id: 'google', enabled: true, apiKey: 'test-key' }],
-  }
   const store = { get: (key, fallback) => values[key] ?? fallback, set: (key, value) => { values[key] = value } }
   return { ...tools, AIClient, store, values }
 }
@@ -243,6 +261,69 @@ test('Dispatcher forwards mediaSignal to both handlers and dry runs never call t
     await dispatcher.executeTool(name, { path: 'fixture' }, undefined, true)
     assert.equal(calls.length, count)
   }
+})
+
+test('Gateway video/audio use /v1/chat/completions with video_url/input_audio and bearer auth', async () => {
+  const provider = { id: 'syntee-gateway', type: 'syntee-gateway', baseUrl: 'https://syntee.fun/v1' }
+  const api = support()
+  const transport = api.resolveMediaTransport(provider, 'kimi-k3.2-flash', 'video', { inputs: ['text', 'image', 'video'] })
+  assert.deepEqual(transport, { type: 'openai-compat', endpoint: 'https://syntee.fun/v1/chat/completions', maxBytes: 100 * 1024 * 1024 })
+  let request
+  const call = support(async (url, options) => { request = { url, options }; return ok({ choices: [{ message: { content: 'scene' } }] }) })
+  const result = await call.requestMediaAnalysis(transport, 'kimi-k3.2-flash', 'jwt', { kind: 'video', mime: 'video/mp4', base64: 'AAAA', question: 'What happens?' })
+  assert.equal(result, 'scene')
+  assert.equal(request.url, 'https://syntee.fun/v1/chat/completions')
+  assert.deepEqual(request.options.headers, { 'Content-Type': 'application/json', Authorization: 'Bearer jwt' })
+  const body = JSON.parse(request.options.body)
+  assert.equal(body.model, 'kimi-k3.2-flash')
+  assert.equal(body.stream, false)
+  assert.equal(body.modalities, undefined) // Google-native conversion rejects unknown params
+  assert.deepEqual(body.messages[0].content[1], { type: 'video_url', video_url: { url: 'data:video/mp4;base64,AAAA' } })
+  const audioTransport = api.resolveMediaTransport(provider, 'kimi-k3.2-flash', 'audio')
+  await call.requestMediaAnalysis(audioTransport, 'kimi-k3.2-flash', 'jwt', { ...input, mime: 'audio/mpeg' })
+  assert.deepEqual(JSON.parse(request.options.body).messages[0].content[1], { type: 'input_audio', input_audio: { data: input.base64, format: 'mp3' } })
+  await assert.rejects(call.requestMediaAnalysis(audioTransport, 'kimi-k3.2-flash', 'jwt', { ...input, mime: 'audio/flac' }), /WAV\/MP3/)
+})
+
+test('Gateway video requires explicit modality; audio follows gateway rule; other proxies need explicit metadata', () => {
+  const api = support()
+  const gateway = { id: 'syntee-gateway', type: 'syntee-gateway', baseUrl: 'https://syntee.fun/v1' }
+  assert.throws(() => api.resolveMediaTransport(gateway, 'kimi-k3.2-flash', 'video'), /no modality metadata/)
+  assert.throws(() => api.resolveMediaTransport(gateway, 'kimi-k3.2-flash', 'video', { inputs: ['text', 'image'] }), /does not accept video/)
+  assert.throws(() => api.resolveMediaTransport(gateway, 'kimi-k3.2-flash', 'video', { inputs: [] }), /does not accept video/)
+  assert.equal(api.resolveMediaTransport(gateway, 'kimi-k3.2-flash', 'audio').type, 'openai-compat')
+  assert.throws(() => api.resolveMediaTransport(gateway, 'kimi-k3.2-flash', 'audio', { inputs: ['text'] }), /does not accept audio/)
+  const proxy = { id: 'proxy', type: 'custom', baseUrl: 'https://proxy.example/v1' }
+  assert.throws(() => api.resolveMediaTransport(proxy, 'gemini-2.5-flash', 'video'), /Unsupported/)
+  assert.equal(api.resolveMediaTransport(proxy, 'gemini-2.5-flash', 'video', { inputs: ['video'] }).type, 'openai-compat')
+  const anthropic = { id: 'anthropic', type: 'anthropic', baseUrl: 'https://api.anthropic.com' }
+  assert.throws(() => api.resolveMediaTransport(anthropic, 'claude-sonnet-4', 'video', { inputs: ['video'] }), /Unsupported/)
+})
+
+test('Actual AIClient sends gateway video with the session JWT when the model declares video', async () => {
+  let request
+  const { AIClient, store, values } = harness(async (url, options) => { request = { url, options }; return ok({ choices: [{ message: { content: 'video ok' } }] }) })
+  values.gatewayModels = [{ id: 'kimi-k3.2-flash', providerId: 'syntee-gateway', inputModalities: ['text', 'image', 'video'], capabilities: ['video'] }]
+  values.providers.push({ id: 'syntee-gateway', type: 'syntee-gateway', baseUrl: 'https://syntee.fun/v1', apiKey: '', enabled: true })
+  values.modelAssignments = [{ role: 'main', modelId: 'kimi-k3.2-flash', providerId: 'syntee-gateway' }]
+  const output = await new AIClient(store).analyzeMedia({ kind: 'video', mime: 'video/mp4', base64: 'AAAA', question: 'What happens?' })
+  assert.equal(output, 'video ok')
+  assert.equal(request.url, 'https://syntee.fun/v1/chat/completions')
+  assert.equal(request.options.headers.Authorization, 'Bearer gateway-jwt')
+  assert.equal(JSON.parse(request.options.body).messages[0].content[1].type, 'video_url')
+})
+
+test('Gateway without video modality falls back to the assigned video model instead of uploading', async () => {
+  let request
+  const { AIClient, store, values } = harness(async (url, options) => { request = { url, options }; return ok(googleResult) })
+  values.gatewayModels = [{ id: 'kimi-k3.2-flash', providerId: 'syntee-gateway', inputModalities: ['text'], capabilities: [] }]
+  values.providers.push({ id: 'syntee-gateway', type: 'syntee-gateway', baseUrl: 'https://syntee.fun/v1', apiKey: '', enabled: true })
+  values.modelAssignments = [
+    { role: 'main', modelId: 'kimi-k3.2-flash', providerId: 'syntee-gateway' },
+    { role: 'video', modelId: 'gemini-2.5-flash', providerId: 'google' },
+  ]
+  assert.equal(await new AIClient(store).analyzeMedia({ ...input, kind: 'video', mime: 'video/mp4' }), 'audible speech')
+  assert.match(request.url, /generativelanguage\.googleapis\.com/)
 })
 
 test('Parent attachment MIME extensions remain explicitly unsupported by these auxiliary tools', async () => {
