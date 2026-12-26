@@ -14,6 +14,7 @@ import { getPluginManager } from '../../core/plugins/pluginManager'
 import { getSkillInstructions } from '../../core/skills/skillInstructions'
 import { getSkillManager } from '../../core/skills/skillManager'
 import { formatSkillSearch } from '../../core/skills/skillSearch'
+import { isModelInvocable } from '../../shared/skillInvocation'
 import { buildInstallPathsReference } from '../../core/prompts/sections/mcpSection'
 import type { Skill, SkillState } from '../../shared/types'
 
@@ -69,6 +70,9 @@ export function collectExtensionCatalog(context: ExtensionContext, chatId?: stri
 
   try {
     for (const skill of getSkillManager().getAllWithState(context)) {
+      // manual-only скиллы (disable-model-invocation) агент вызывать не должен:
+      // они доступны пользователю как /команды и в каталог модели не попадают.
+      if (!isModelInvocable(skill, skill.state)) continue
       entries.push({
         kind: 'skill',
         id: skill.id,
@@ -76,6 +80,7 @@ export function collectExtensionCatalog(context: ExtensionContext, chatId?: stri
         summary: (skill.description ?? '').replace(/\s+/g, ' ').trim(),
         policy: effective('skill', skill.id, skillPolicy(skill)),
         source: skill.source,
+        keywords: [skill.packageName ?? '', skill.format ?? '', 'skill'].filter(Boolean),
       })
     }
   } catch (e) {
@@ -164,6 +169,7 @@ function buildExtensionsReport(chatId: string, options?: ExtensionListOptions): 
 /** Построчный поиск по скиллам (пагинация по offset) — совместимый путь. */
 function buildSkillsReport(context: ExtensionContext, options: ExtensionListOptions): string {
   const skills = getSkillManager().getAllWithState(context)
+    .filter(skill => isModelInvocable(skill, skill.state))
   const searchable = skills.map(skill => ({
     id: skill.id,
     name: skill.name,
@@ -184,9 +190,13 @@ function readSkill(chatId: string, nameOrId: string, section?: string): string {
   const context = resolveExtensionContext(chatId)
   const all = getSkillManager().getAllWithState(context)
   const byId = all.find(skill => skill.id === nameOrId)
-  const matches = byId ? [byId] : all.filter(skill => skill.name === nameOrId)
-  if (!matches.length) {
+  const rawMatches = byId ? [byId] : all.filter(skill => skill.name === nameOrId)
+  if (!rawMatches.length) {
     return `Скилл "${nameOrId}" не найден. Найди подходящий через list_extensions({ query: "…" }).`
+  }
+  const matches = rawMatches.filter(skill => isModelInvocable(skill, skill.state))
+  if (!matches.length) {
+    return `Скилл «${rawMatches[0].name}» вызывается только вручную пользователем (disable-model-invocation) и недоступен агенту. Попроси пользователя вызвать его слеш-командой.`
   }
   const allowed = matches.filter(skill => canLoad(skillPolicy(skill), isExtensionGranted(chatId, 'skill', skill.id)))
   if (!allowed.length) {

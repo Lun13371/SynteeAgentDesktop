@@ -13,8 +13,11 @@ import type { OneShotSkill } from './_shared'
  */
 export function buildOneShotSkillBlock(skill?: OneShotSkill): string {
   if (!skill?.instructions) return ''
+  const baseDir = skill.baseDir
+    ? `\nSkill base directory: ${skill.baseDir}\nResolve relative links in these instructions from that directory (read related files by absolute path only when needed).\n`
+    : ''
   return `## Active mode: ${skill.name}
-
+${baseDir}
 Follow these instructions in the current task:
 
 ${skill.instructions}`
@@ -34,16 +37,30 @@ export function buildSkillsBlock(skills?: Skill[], query?: string): string {
   if (!skills?.length) return ''
   const words = (query ?? '').toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter(w => w.length > 2)
   const ranked = skills.map((skill, index) => {
-    const hay = `${skill.name} ${skill.description ?? ''}`.toLowerCase()
+    const hay = `${skill.name} ${skill.description ?? ''} ${skill.packageName ?? ''}`.toLowerCase()
     const hits = words.length ? words.filter(w => hay.includes(w)).length : 0
     return { skill, index, hits }
   }).sort((a, b) => b.hits - a.hits || a.index - b.index).map(entry => entry.skill)
 
-  const names = ranked.slice(0, 12).map(s => `- ${s.name.slice(0, 100)}${s.description ? `: ${s.description.replace(/\s+/g, ' ').slice(0, 120)}` : ''}`).join('\n')
-  const search = skills.length > 12 ? ' For other skills or duplicate names, search list_extensions with scope="skills".' : ''
+  // Одинаковые имена из разных пакетов показываем как «пакет/имя»: иначе
+  // модель не отличит скиллы и get_skill вернёт список id для уточнения.
+  const nameCounts = new Map<string, number>()
+  for (const skill of skills) nameCounts.set(skill.name, (nameCounts.get(skill.name) ?? 0) + 1)
+  const label = (skill: Skill) => {
+    const name = (nameCounts.get(skill.name) ?? 0) > 1 && skill.packageName
+      ? `${skill.packageName}/${skill.name}`
+      : skill.name
+    return name.slice(0, 100)
+  }
+
+  const names = ranked.slice(0, 12).map(s => `- ${label(s)}${s.description ? `: ${s.description.replace(/\s+/g, ' ').slice(0, 120)}` : ''}`).join('\n')
+  const more = skills.length > 12 ? ' For other skills or duplicate names, search list_extensions with scope="skills".' : ''
+  const duplicateNote = [...nameCounts.values()].some(count => count > 1)
+    ? ' Duplicate names from different packages: pass the exact id to get_skill.'
+    : ''
   return `## Active skills (${skills.length})
 
-Read applicable skills with get_skill before using them. Resolve links from the returned base directory.${search}
+Read applicable skills with get_skill before using them. Resolve links from the returned base directory.${more}${duplicateNote}
 
 ${names}`
 }

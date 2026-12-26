@@ -36,8 +36,14 @@ Entry exports activate(syntee) / deactivate(). syntee API: registerTool({name, d
   return `## Where to install extensions
 
 ## Skills
-Markdown (.md) with YAML frontmatter: name, description + instruction body.
+One package = one folder named after the package inside the skills directory. Copy the WHOLE package folder — never flatten it into loose .md files:
+  <skills>/<package>/SKILL.md                  (Agent Skill: Claude Code, Codex, Syntee)
+  <skills>/<package>/skills/<name>/SKILL.md    (collections, e.g. superpowers)
+  <skills>/<package>/commands/<cmd>.md         (Claude commands; also .toml for Gemini CLI, *.prompt.md for Copilot)
+  <skills>/<package>/references|scripts|assets/…  (supporting files, keep relative links)
 ${skillsLines.join('\n')}
+Supported formats: SKILL.md frontmatter (name, description, version, license, compatibility, allowed-tools, argument-hint, user-invocable, disable-model-invocation, metadata), Cursor .mdc rules, GitHub Copilot .instructions.md, legacy single .md.
+Every enabled user-invocable skill becomes a slash command /{name} (on conflict /{package}:{name}). disable-model-invocation skills are manual-only (/{name}) and stay out of the agent catalogue. Relative links inside a skill resolve from the skill's base directory.
 
 ## MCP servers
 JSON, Claude Code format:

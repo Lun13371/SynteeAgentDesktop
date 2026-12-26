@@ -147,6 +147,7 @@ function extensionDeps(getChatWorkdirContext) {
     }),
     '../../core/extensions/policy': loadSource('src/core/extensions/policy.ts', {}),
     '../../core/extensions/grants': loadSource('src/core/extensions/grants.ts', {}),
+    '../../shared/skillInvocation': loadSource('src/shared/skillInvocation.ts', {}),
   })
   return { '../ipc/extensionTools': { extensionToolReply }, '../../core/logger': { log() {} } }
 }

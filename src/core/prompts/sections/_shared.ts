@@ -14,6 +14,8 @@ export type PluginPromptInfo = import('../../../shared/types').PluginPromptInfo
 export interface OneShotSkill {
   name: string
   instructions: string
+  /** Папка скилла: относительные ссылки инструкций разрешаются от неё. */
+  baseDir?: string
 }
 
 /** Снимок состояния карты кода для динамического контекста сессии. */

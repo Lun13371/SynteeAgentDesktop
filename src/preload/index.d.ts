@@ -1081,6 +1081,24 @@ declare const synteeAPI: {
             scope: "global" | {
                 workdir: string;
             };
+            overwrite?: boolean;
+        }) => Promise<any>;
+        inspectInstall: (params: {
+            url: string;
+        }) => Promise<any>;
+        inspectInstallFromDisk: (params: {
+            mode: "folder" | "archive";
+        }) => Promise<any>;
+        installStaged: (params: {
+            stagingId: string;
+            packageName?: string;
+            scope: "global" | {
+                workdir: string;
+            };
+            overwrite?: boolean;
+        }) => Promise<any>;
+        cancelStaged: (params: {
+            stagingId: string;
         }) => Promise<any>;
     };
     commands: {

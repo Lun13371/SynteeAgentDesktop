@@ -78,6 +78,21 @@
 .skill-tree-path { color: var(--text-muted); font-size: 10px; overflow-wrap: anywhere; font-family: var(--font-mono, monospace); }
 .skill-tree-hint { font-size: 11px; color: var(--text-muted); line-height: 1.5; margin: 0 0 12px; }
 .skill-tree-details .skill-tree-hint { margin: 0; }
+.skill-tree-badges { display: flex; flex-wrap: wrap; gap: 5px; }
+.skill-tree-badge {
+  font-size: 10px; font-weight: 600; color: var(--text-muted);
+  background: color-mix(in srgb, var(--text-muted) 12%, transparent);
+  border-radius: 6px; padding: 2px 7px; white-space: nowrap;
+}
+.skill-tree-badge--command { color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, transparent); font-family: var(--font-mono, monospace); }
+.skill-invocation { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.skill-invocation-label { font-size: 11px; color: var(--text-muted); }
+.skill-tree-details .skill-invocation .ext-action-btn { align-self: auto; }
+.skill-invocation .skill-invocation--active {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
 .skill-tree-error { color: var(--ext-danger); background: var(--ext-danger-bg); border-radius: 8px; padding: 10px 12px; font-size: 12px; margin-bottom: 10px; overflow-wrap: anywhere; }
 @media (max-width: 760px) {
   .skill-tree-scope { display: none; }

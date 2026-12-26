@@ -1,7 +1,11 @@
 import { useMemo, useState } from 'react'
 import type { CSSProperties } from 'react'
 import type { ExtensionScope, Project, SkillState } from '@shared/types'
+import { SKILL_FORMAT_LABELS } from '@shared/types/skill'
+import type { SkillInvocation } from '@shared/types/skill'
 import { buildSkillTree, type SkillTreeFolder, type SkillWithState } from '@shared/skillsTree'
+import { INVOCATION_LABELS, isUserInvocable, skillInvocation } from '@shared/skillInvocation'
+import { skillCommandBaseName } from '@shared/skillCommands'
 import { useExtensionsStore } from '../../../store/extensions.store'
 import AppIcon from '../AppIcon/AppIcon'
 import ExtListToolbar from './ExtListToolbar'
@@ -103,11 +107,44 @@ export default function SkillsInstalledList({ projectId, projects, onBrowseCatal
         <div className="skill-tree-details">
           <ScopeSelector scope={skill.state.scope} projects={projects} currentProjectId={projectId}
             disabled={disabled} onChange={(scope: ExtensionScope) => { void run(() => setSkillState(skill.id, { ...skill.state, scope }, skill.source)) }} />
+          <div className="skill-tree-badges">
+            {skill.format && <span className="skill-tree-badge">{SKILL_FORMAT_LABELS[skill.format]}</span>}
+            {skill.packageName && <span className="skill-tree-badge">пакет: {skill.packageName}</span>}
+            {skill.version && <span className="skill-tree-badge">v{skill.version}</span>}
+            {isUserInvocable(skill, skill.state) && (
+              <span className="skill-tree-badge skill-tree-badge--command"
+                title="Команда появится в меню «/». При совпадении имён добавится префикс пакета">
+                /{skillCommandBaseName(skill)}
+              </span>
+            )}
+            {skill.applyHint && <span className="skill-tree-badge">применяется: {skill.applyHint}</span>}
+          </div>
+          <div className="skill-invocation" role="group" aria-label={`Режим вызова ${skill.name}`}>
+            <span className="skill-invocation-label">Вызов:</span>
+            {(['both', 'manual', 'model'] as SkillInvocation[]).map(mode => {
+              const current = skillInvocation(skill, skill.state)
+              return (
+                <button key={mode} className={`ext-action-btn ext-action-btn--xs${current === mode ? ' skill-invocation--active' : ''}`}
+                  disabled={disabled} title={INVOCATION_LABELS[mode]}
+                  onClick={() => { void run(() => setSkillState(skill.id, { ...skill.state, invocation: mode }, skill.source)) }}>
+                  {INVOCATION_LABELS[mode]}
+                </button>
+              )
+            })}
+          </div>
+          {skill.unknownKeys?.length ? (
+            <p className="skill-tree-hint">Неизвестные поля frontmatter не применены: {skill.unknownKeys.join(', ')}</p>
+          ) : null}
           <div className="skill-tree-path" title={skill.filePath}>{skill.relativePath ?? skill.filePath}</div>
           <div className="ext-instructions-box">{skill.instructions}</div>
           <button className="ext-action-btn" disabled={disabled} onClick={() => { void run(() => window.syntee.shell.showItemInFolder(skill.filePath)) }}>
             <AppIcon name="folder" size="xs" /> Показать файл
           </button>
+          {skill.packageDir && (
+            <button className="ext-action-btn" disabled={disabled} onClick={() => { void run(() => openFolder(skill.packageDir)) }}>
+              <AppIcon name="folder" size="xs" /> Открыть пакет
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -189,8 +226,8 @@ export default function SkillsInstalledList({ projectId, projects, onBrowseCatal
         ]} activeFilter={filter} onFilter={setFilter} />}
       {skills.length === 0 && <div className="ext-empty">
         <AppIcon name="puzzle" size="xl" tone="muted" />
-        <p>{loading ? 'Поиск скиллов…' : 'Скиллы не найдены. Добавьте .md-файл или целую папку с пакетом в skills и нажмите «Обновить».'}</p>
-        <p>Поддерживаются вложенные папки, SKILL.md и другие .md с name / description.</p>
+        <p>{loading ? 'Поиск скиллов…' : 'Скиллы не найдены. Добавьте пакет во вкладке «Из каталога» или скопируйте папку пакета в skills и нажмите «Обновить».'}</p>
+        <p>Каждый пакет — своя папка: SKILL.md, skills/, commands/, references/, scripts/. Поддерживаются Agent Skills, Cursor .mdc, Copilot .instructions.md и одиночные .md.</p>
       </div>}
       {skills.length > 0 && visibleIds.size === 0 && <div className="ext-empty">По этому запросу и фильтру ничего не найдено.</div>}
       <div className="skill-tree" aria-label="Папки и скиллы">{tree.map(root => renderFolder(root, 0))}</div>

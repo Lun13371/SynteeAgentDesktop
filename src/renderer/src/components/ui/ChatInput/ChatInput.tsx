@@ -4,8 +4,8 @@ import ApprovalModeSelector from '../ApprovalModeSelector/ApprovalModeSelector'
 import ContextRing from '../ContextRing/ContextRing'
 import AttachmentPreviewModal from '../AttachmentPreviewModal/AttachmentPreviewModal'
 import { ProtectedVarsModal } from '../ProtectedVarsModal/ProtectedVarsModal'
-import { filterCommands, resolveSlashContext, getCommandArguments } from '../../../../../shared/slashCommands'
-import type { SlashCommand } from '../../../../../shared/slashCommands'
+import { filterCommands, resolveSlashContext, getCommandArguments, commandCategory } from '../../../../../shared/slashCommands'
+import type { SlashCommand, SlashCommandCategory } from '../../../../../shared/slashCommands'
 import { findMentionTokenNearCaret, mentionToAttachment } from '../../../../../shared/mentions'
 import type { Attachment, MentionItem, ApprovalMode, AutoModeSettings, LastTurnChanges, ProjectPermissionOverride } from '../../../../../shared/types'
 import type { OrchestrationModel, OrchestrationSelection } from '../../../../../shared/orchestration'
@@ -222,6 +222,11 @@ function ChatInput({
   const [projOverride, setProjOverride] = useState<ProjectPermissionOverride | null>(null)
   const [slashCmds, setSlashCmds] = useState<SlashCommand[]>([])
   const [slashIdx, setSlashIdx] = useState(0)
+  // Слеш-меню 2.0: категория (вкладка), счётчики по категориям и карточка
+  // подробностей выбранной команды (→ переключает).
+  const [slashCategory, setSlashCategory] = useState<SlashCommandCategory | 'all'>('all')
+  const [slashCounts, setSlashCounts] = useState<Partial<Record<SlashCommandCategory | 'all', number>> | undefined>(undefined)
+  const [slashShowDetail, setSlashShowDetail] = useState(false)
   // Превью вложения из чипов инпут-бара (модалка-лайтбокс)
   const [previewAttachment, setPreviewAttachment] = useState<Attachment | null>(null)
   // ── Защищённые переменные (секреты) ──
@@ -487,6 +492,26 @@ function ChatInput({
     argDismissedRef.current = null
   }, [chatId])
 
+  // Фильтр слеш-меню по запросу + выбранной категории. Счётчики считаются
+  // по полному совпадению запроса (до фильтра категории) — вкладки показывают,
+  // сколько команд каждого типа нашлось.
+  const filterSlash = (text: string, category: SlashCommandCategory | 'all') => {
+    if (text.startsWith('/') && text.length <= SLASH_MAX_CHARS && !text.includes(' ')) {
+      const all = filterCommands(text, customCommands)
+      const counts: Partial<Record<SlashCommandCategory | 'all', number>> = { all: all.length, system: 0, skills: 0, commands: 0, plugins: 0 }
+      for (const cmd of all) {
+        const cat = commandCategory(cmd)
+        counts[cat] = (counts[cat] ?? 0) + 1
+      }
+      setSlashCounts(counts)
+      setSlashCmds(category === 'all' ? all : all.filter(cmd => commandCategory(cmd) === category))
+      setSlashIdx(0)
+    } else {
+      setSlashCmds([])
+      setSlashCounts(undefined)
+    }
+  }
+
   // Обновляем слеш-меню и @mention-меню при вводе
   const handleChange = (raw: string) => {
     // ── /orchestrate — одноразовая оркестрация ───────────────────────────
@@ -506,15 +531,7 @@ function ChatInput({
     // Показываем меню только если строка начинается с / и нет пробелов после
     // команды. Длину ограничиваем: после вставки мегабайтного текста фильтр
     // команд по всей строке не нужен (и команда такой длины не бывает).
-    if (text.startsWith('/') && text.length <= SLASH_MAX_CHARS && !text.includes(' ')) {
-      // Пробелов в строке нет → firstWord совпадает с text целиком
-      // (раньше ради этого значения делался split(' ') по всей строке).
-      const cmds = filterCommands(text, customCommands)
-      setSlashCmds(cmds)
-      setSlashIdx(0)
-    } else {
-      setSlashCmds([])
-    }
+    filterSlash(text, slashCategory)
 
     // ── Контекст команды: подсказки аргументов (пикер + free-text hint) ──
     // Выводится ИЗ ТЕКСТА (resolveSlashContext), а не только из выбора команды
@@ -1073,6 +1090,11 @@ function ChatInput({
         setSlashIdx(i => (i + 1) % slashCmds.length)
         return
       }
+      if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        setSlashShowDetail(v => !v)
+        return
+      }
       if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
         e.preventDefault()
         selectCommand(slashCmds[slashIdx])
@@ -1229,6 +1251,13 @@ function ChatInput({
           slashCmds={slashCmds}
           slashIdx={slashIdx}
           slashQuery={liveText.startsWith('/') && !liveText.includes(' ') ? liveText.slice(1) : ''}
+          slashCategory={slashCategory}
+          slashCounts={slashCounts}
+          slashShowDetail={slashShowDetail}
+          onSlashCategoryChange={next => {
+            setSlashCategory(next)
+            filterSlash(liveTextRef.current, next)
+          }}
           mentionItems={mentionItems}
           mentionIdx={mentionIdx}
           // Активное @mention-меню скрывает пикер аргументов (два меню на одном

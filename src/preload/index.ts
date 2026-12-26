@@ -1166,8 +1166,21 @@ const synteeAPI = {
       ipcRenderer.invoke('skills:setState', params),
     setFolderState: (params: SkillFolderUpdate) => ipcRenderer.invoke('skills:setFolderState', params),
     reload: () => ipcRenderer.invoke('skills:reload'),
-    installFromUrl: (params: { url: string; scope: 'global' | { workdir: string } }) =>
+    // Прямая установка пакета (git-репозиторий / .zip|.skill / сырой .md) —
+    // без агента. Пакет раскладывается в <skills>/<имя-пакета>/.
+    installFromUrl: (params: { url: string; scope: 'global' | { workdir: string }; overwrite?: boolean }) =>
       ipcRenderer.invoke('skills:installFromUrl', params),
+    // Предпросмотр перед установкой: сводка скиллов/команд и предложенное имя.
+    inspectInstall: (params: { url: string }) => ipcRenderer.invoke('skills:inspectInstall', params),
+    inspectInstallFromDisk: (params: { mode: 'folder' | 'archive' }) =>
+      ipcRenderer.invoke('skills:inspectInstallFromDisk', params),
+    installStaged: (params: {
+      stagingId: string
+      packageName?: string
+      scope: 'global' | { workdir: string }
+      overwrite?: boolean
+    }) => ipcRenderer.invoke('skills:installStaged', params),
+    cancelStaged: (params: { stagingId: string }) => ipcRenderer.invoke('skills:cancelStaged', params),
   },
 
   // Кастомные slash-команды — .md-файлы с расширенным frontmatter.

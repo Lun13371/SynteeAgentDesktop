@@ -2,54 +2,66 @@
 import { existsSync, statSync, readdirSync, readFileSync } from 'fs'
 import { join, relative, dirname, basename, resolve } from 'path'
 import type { Skill, SkillSource } from '../../shared/types'
+import {
+  detectSkillFormat,
+  isSkillEntrypoint,
+  normalizeSkillFrontmatter,
+  parseFrontmatter,
+  parseYamlSubset,
+  stripSkillExtension,
+  unquote,
+} from './skillFormat'
 
-interface ParsedFrontmatter {
-  name?: string
-  description?: string
-}
+/** Folders that hold package payload, never skill entrypoints. */
+const IGNORED_DIRS = new Set([
+  'node_modules', 'assets', 'agents', 'scripts', 'dist', 'out', '__pycache__',
+  'commands', '.git', '.svn', '.hg', '.claude-plugin', '.cursor',
+])
 
-/** Flat YAML, including folded/literal multiline descriptions used by skill packs. */
-function parseFlatYaml(text: string): ParsedFrontmatter {
-  const raw: Record<string, string> = {}
-  const lines = text.split(/\r?\n/)
-  for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(/^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$/)
-    if (!m) continue
-    let val = m[2].trim()
-    if (/^[>|][+-]?$/.test(val)) {
-      const parts: string[] = []
-      while (i + 1 < lines.length && (/^\s+/.test(lines[i + 1]) || !lines[i + 1].trim())) {
-        parts.push(lines[++i].trim())
-      }
-      val = parts.join(val.startsWith('>') ? ' ' : '\n').trim()
-    } else if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-      val = val.slice(1, -1)
-    }
-    raw[m[1]] = val
+/** Read optional Codex metadata (agents/openai.yaml): display_name / short_description. */
+function readCodexMetadata(dir: string): Record<string, string> | undefined {
+  const file = join(dir, 'agents', 'openai.yaml')
+  if (!existsSync(file)) return undefined
+  try {
+    const data = parseYamlSubset(readFileSync(file, 'utf-8').replace(/^\uFEFF/, ''))
+    const out: Record<string, string> = {}
+    const display = typeof data.display_name === 'string' ? unquote(data.display_name) : ''
+    const short = typeof data.short_description === 'string' ? unquote(data.short_description) : ''
+    if (display) out['codex.displayName'] = display
+    if (short) out['codex.shortDescription'] = short
+    return Object.keys(out).length ? out : undefined
+  } catch {
+    return undefined
   }
-  return { name: raw.name, description: raw.description }
 }
 
-function parseSkillFile(filePath: string, rootDir: string, source: SkillSource, inPackage: boolean): Skill | null {
+export function parseSkillFile(filePath: string, rootDir: string, source: SkillSource, inPackage: boolean): Skill | null {
   try {
     const content = readFileSync(filePath, 'utf-8').replace(/^\uFEFF/, '')
     const filename = basename(filePath)
-    const nameNoExt = filename.replace(/\.md$/i, '')
-    const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/)
-    const fm = fmMatch ? parseFlatYaml(fmMatch[1]) : {}
-    const entrypoint = /^skill\.md$/i.test(filename)
-    // REFERENCE.md (and other filenames) with skill metadata is an entrypoint too.
-    const namedSkill = !!fm.name?.trim() && !!fm.description?.trim()
-    // Preserve old plain .md collections, but never turn package reference docs into skills.
-    if (!entrypoint && !namedSkill && (inPackage || /^(readme|changelog|license|reference|technique)\.md$/i.test(filename))) return null
-    const instructions = (fmMatch ? fmMatch[2] : content).trim()
+    const format = detectSkillFormat(filename)
+    const parsed = parseFrontmatter(content)
+    const fm = normalizeSkillFrontmatter(parsed.data)
+    if (!isSkillEntrypoint(filename, fm, inPackage)) return null
+    const instructions = parsed.body.trim()
     if (!instructions) return null
     const relativePath = relative(rootDir, filePath).replace(/\\/g, '/')
-    const name = fm.name?.trim() || (entrypoint ? basename(dirname(filePath)) : nameNoExt)
-    const description = fm.description?.trim() || instructions.split(/\r?\n/).find(ln => ln.trim())?.trim() || name
+    const segments = relativePath.split('/')
+    const packageName = segments.length > 1 ? segments[0] : undefined
+    const nameNoExt = stripSkillExtension(filename)
+    const entrypoint = format === 'skill-md'
+    const name = fm.name?.trim()
+      || (entrypoint ? basename(dirname(filePath)) : nameNoExt)
+    const description = fm.description?.trim()
+      || fm.applyTo
+      || instructions.split(/\r?\n/).find(ln => ln.trim())?.trim()
+      || name
+    const applyHint = fm.globs ?? fm.applyTo
+    const codexMetadata = format === 'skill-md' ? readCodexMetadata(dirname(filePath)) : undefined
+    const metadata = { ...(fm.metadata ?? {}), ...(codexMetadata ?? {}) }
     return {
       // Keep old global root-file IDs; nested files are unique by relative path.
-      id: `${source}::${relativePath.replace(/\.md$/i, '')}`,
+      id: `${source}::${stripSkillExtension(relativePath)}`,
       name,
       description,
       instructions,
@@ -58,15 +70,26 @@ function parseSkillFile(filePath: string, rootDir: string, source: SkillSource, 
       rootDir,
       baseDir: dirname(filePath),
       relativePath,
-      legacyId: relativePath.includes('/') ? undefined : `${source}::${nameNoExt}`,
+      packageName,
+      packageDir: packageName ? join(rootDir, packageName) : undefined,
+      format,
+      version: fm.version,
+      license: fm.license,
+      compatibility: fm.compatibility,
+      argumentHint: fm.argumentHint,
+      allowedTools: fm.allowedTools,
+      userInvocable: fm.userInvocable,
+      disableModelInvocation: fm.disableModelInvocation,
+      metadata: Object.keys(metadata).length ? metadata : undefined,
+      applyHint,
+      unknownKeys: fm.unknownKeys.length ? fm.unknownKeys : undefined,
+      legacyId: relativePath.includes('/') || format !== 'plain-md' ? undefined : `${source}::${nameNoExt}`,
       mtimeMs: statSync(filePath).mtimeMs,
     }
   } catch {
     return null
   }
 }
-
-const IGNORED_DIRS = new Set(['node_modules', 'assets', 'agents', 'scripts', 'dist', 'out', '__pycache__'])
 
 /** Symlinks/junctions are not followed, avoiding cycles and escaping the skills root. */
 export function scanSkillDirectory(dir: string, source: SkillSource): Skill[] {
@@ -83,7 +106,8 @@ export function scanSkillDirectory(dir: string, source: SkillSource): Skill[] {
         if (entry.isDirectory()) {
           if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name.toLowerCase())) continue
           visit(full, inPackage)
-        } else if (entry.isFile() && /\.md$/i.test(entry.name)) {
+        } else if (entry.isFile() && /\.(md|mdc)$/i.test(entry.name)) {
+          if (/\.prompt\.md$/i.test(entry.name)) continue
           const skill = parseSkillFile(full, rootDir, source, inPackage)
           if (skill) skills.push(skill)
         }
@@ -108,6 +132,6 @@ export function tagProjectSkills(skills: Skill[], projectId: string): Skill[] {
   return skills.map(s => s.source === 'project' ? {
     ...s,
     projectId,
-    id: `project:${projectId}:${(s.relativePath ?? basename(s.filePath)).replace(/\.md$/i, '')}`,
+    id: `project:${projectId}:${stripSkillExtension(s.relativePath ?? basename(s.filePath))}`,
   } : s)
 }

@@ -1,178 +1,90 @@
 /**
- * Загрузчик кастомных slash-команд — markdown-файлов с расширенным YAML frontmatter.
+ * Загрузчик slash-команд — markdown-файлов с YAML frontmatter, Gemini
+ * TOML-команд и Copilot *.prompt.md, включая команды внутри пакетов скиллов.
  *
- * Источники (приоритет возрастает — проектные перекрывают пользовательские
- * перекрывают builtin-пакетные при совпадении name):
- *   1. builtin  — resources/commands/ (вшиты в дистрибутив, source='builtin')
- *   2. user     — {userData}/commands/ (source='user')
- *   3. project  — {workdir}/.syntee/commands/ (source='project', коммитится в репозиторий)
+ * Источники (приоритет возрастает — проектные перекрывают пользовательские,
+ * пользовательские — встроенные):
+ *   1. builtin  — resources/commands/ + resources/skills/ (вшиты в дистрибутив)
+ *   2. user     — {userData}/commands/ + {userData}/skills/<пакет>/commands/
+ *   3. project  — {workdir}/.syntee/commands/ + .syntee/skills/<пакет>/commands/
  *
- * Формат файла:
+ * Пакетные команды (commands/**.md, commands/**.toml, *.prompt.md) получают
+ * packageName; при конфликте имён с системными/классическими командами или
+ * между пакетами имя становится `<пакет>:<команда>`.
+ *
+ * Формат файла команды:
  *   ---
- *   name: review                       # имя команды (без /)
- *   description: Режим код-ревьюера     # короткое описание для меню
- *   icon: eye                          # имя иконки из AppIcon (опционально)
- *   argument-hint: файл или модуль     # подсказка аргумента (опционально)
- *   placeholder: что ревьюить...       # placeholder инпута (опционально)
- *   mode: ask                          # 'ask' | 'plan' | 'code' (опционально, default='code')
- *   skill: code-review                 # id скилла для one-shot активации (опционально)
- *   allowed-tools: read_file, search_code   # список тулов (опционально, comma-separated)
+ *   name: review
+ *   description: Режим код-ревьюера
+ *   argument-hint: файл или модуль
+ *   mode: ask                    # 'ask' | 'plan' | 'code'
+ *   skill: code-review           # id/имя скилла для one-shot активации
+ *   allowed-tools: read_file, search_code
  *   ---
- *   Тело файла — шаблон systemPrompt. $ARGS подставляется аргументом команды.
- *   Если $ARGS нет — аргумент просто дописывается в конец.
- *
- * Парсер frontmatter минимален (как в skillLoader): плоский key: value, без
- * вложенностей/массивов. allowed-tools — comma-separated строка, не YAML-массив.
+ *   Шаблон systemPrompt; $ARGUMENTS, $ARGS, $1..$9 подставляются аргументами.
  */
 
-import { existsSync, statSync, readdirSync, readFileSync } from 'fs'
+import { existsSync } from 'fs'
 import { join } from 'path'
 import { app } from 'electron'
-import type { SlashCommand, SlashCommandSource, SlashCommandMode, CommandArgument } from '../../shared/slashCommands'
+import type { SlashCommand, SlashCommandSource } from '../../shared/slashCommands'
+import { SLASH_COMMANDS } from '../../shared/slashCommands'
+import {
+  collectCommandFiles,
+  commandBaseName,
+  commandSlug,
+  parseCommandDocument,
+  parseTomlCommand,
+  readCommandText,
+} from './commandFormat'
+import { hasArgPlaceholders, renderCommandTemplate } from '../../shared/slashCommands'
 
-interface ParsedFrontmatter {
-  name?: string
-  description?: string
-  icon?: string
-  argumentHint?: string
-  placeholder?: string
-  mode?: SlashCommandMode
-  skill?: string
-  allowedTools?: string[]
-  arguments?: CommandArgument[]
-  raw: Record<string, string>
+interface ParseOptions {
+  packageName?: string
 }
 
-/** Минимальный YAML-парсер для плоских key: value. Поддерживает kebab-case. */
-function parseFlatYaml(text: string): ParsedFrontmatter {
-  const raw: Record<string, string> = {}
-  for (const line of text.split(/\r?\n/)) {
-    const m = line.match(/^([A-Za-z][A-Za-z0-9_-]*)\s*:\s*(.*)$/)
-    if (!m) continue
-    let val = m[2].trim()
-    // Снимаем кавычки
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-      val = val.slice(1, -1)
-    }
-    raw[m[1]] = val
-  }
-  // Нормализуем kebab-case → camelCase для известных полей
-  return {
-    name: raw.name,
-    description: raw.description,
-    icon: raw.icon,
-    argumentHint: raw['argument-hint'],
-    placeholder: raw.placeholder,
-    mode: (raw.mode as SlashCommandMode | undefined) ?? undefined,
-    skill: raw.skill,
-    allowedTools: raw['allowed-tools']
-      ? raw['allowed-tools'].split(',').map(s => s.trim()).filter(Boolean)
-      : undefined,
-    arguments: parseArgumentsBlock(text),
-    raw,
-  }
+/** Нормализует имя команды: lowercase, допустимы [a-z0-9_-:] (namespace через ':' ). */
+function normalizeCommandName(input: string): string {
+  return input
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '-')
+    .replace(/[^a-z0-9_:-]/g, '')
+    .replace(/^[:-]+|[:-]+$/g, '')
 }
 
 /**
- * Парсер блока `arguments:` из frontmatter. Поддерживает минимальный
- * YAML-массив объектов с отступами:
- *
- *   arguments:
- *     - name: mode
- *       description: Режим выполнения
- *       choices: ask, plan, code
- *       default: ask
- *       required: true
- *     - name: target
- *       choices: frontend, backend
- *
- * Под-поля (description/choices/default/required) привязываются к
- * текущему аргументу. choices — comma-separated строка (как allowed-tools).
- * Возвращает undefined если блока нет или он пуст.
+ * Разбирает файл команды (.md / .toml / .prompt.md) в SlashCommand.
  */
-function parseArgumentsBlock(fmText: string): CommandArgument[] | undefined {
-  const lines = fmText.split(/\r?\n/)
-  let i = 0
-  // Ищем строку `arguments:` на верхнем уровне (без отступа, без значения).
-  for (; i < lines.length; i++) {
-    if (/^arguments\s*:\s*$/.test(lines[i])) { i++; break }
-  }
-  if (i >= lines.length) return undefined
-  const args: CommandArgument[] = []
-  let cur: CommandArgument | null = null
-  for (; i < lines.length; i++) {
-    const line = lines[i]
-    // Конец блока — строка без отступа и непустая (новый топ-уровень ключ).
-    if (line.length > 0 && !/^\s/.test(line)) break
-    // Пропуск пустых строк внутри блока.
-    if (!line.trim()) continue
-    // Новый аргумент: `- name: value`
-    const itemMatch = line.match(/^\s+-\s+name\s*:\s*(.*)$/)
-    if (itemMatch) {
-      if (cur) args.push(cur)
-      cur = { name: unquote(itemMatch[1].trim()) }
-      continue
-    }
-    if (!cur) continue
-    // Под-поле текущего аргумента.
-    const fieldMatch = line.match(/^\s+(description|choices|default|required)\s*:\s*(.*)$/)
-    if (!fieldMatch) continue
-    const key = fieldMatch[1]
-    const val = fieldMatch[2].trim()
-    if (key === 'choices') {
-      cur.choices = val ? val.split(',').map(s => unquote(s.trim())).filter(Boolean) : []
-    } else if (key === 'required') {
-      cur.required = val === 'true' || val === 'yes' || val === '1'
-    } else if (key === 'default') {
-      cur.default = unquote(val) || undefined
-    } else if (key === 'description') {
-      cur.description = unquote(val) || undefined
-    }
-  }
-  if (cur) args.push(cur)
-  return args.length > 0 ? args : undefined
-}
+export function parseCommandFile(filePath: string, source: SlashCommandSource, options: ParseOptions = {}): SlashCommand | null {
+  const content = readCommandText(filePath)
+  if (content === null) return null
+  const fileName = filePath.split(/[\\/]/).pop() ?? filePath
+  const isToml = /\.toml$/i.test(fileName)
+  const baseName = commandBaseName(filePath)
 
-/** Снимает окружающие кавычки (одинарные/двойные). */
-function unquote(s: string): string {
-  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
-    return s.slice(1, -1)
-  }
-  return s
-}
-
-/**
- * Разбирает .md-файл команды: frontmatter + тело-шаблон systemPrompt.
- * Шаблон может содержать $ARGS — подставляется аргументом команды.
- * Если $ARGS нет — аргумент дописывается в конец через пробел.
- */
-function parseCommandFile(filePath: string, source: SlashCommandSource): SlashCommand | null {
-  let content: string
-  try {
-    content = readFileSync(filePath, 'utf-8')
-  } catch {
-    return null
-  }
-
-  const basename = filePath.split(/[\\/]/).pop() ?? filePath
-  const nameNoExt = basename.replace(/\.md$/i, '')
-
-  let name = nameNoExt
+  let rawName = baseName
   let description = ''
-  let icon = 'command'
+  let icon = isToml ? 'terminal' : 'command'
   let argumentHint: string | undefined
   let placeholder: string | undefined
-  let mode: SlashCommandMode | undefined
+  let mode: SlashCommand['mode']
   let skill: string | undefined
   let allowedTools: string[] | undefined
-  let cmdArguments: CommandArgument[] | undefined
-  let template = content
+  let cmdArguments: SlashCommand['arguments']
+  let version: string | undefined
+  let template = ''
+  const formatLabel = isToml ? 'Gemini TOML' : /\.prompt\.md$/i.test(fileName) ? 'Copilot prompt' : 'Markdown'
 
-  // frontmatter: файл начинается с --- на первой строке
-  const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/)
-  if (fmMatch) {
-    const fm = parseFlatYaml(fmMatch[1])
-    if (fm.name) name = fm.name
+  if (isToml) {
+    const parsed = parseTomlCommand(content)
+    if (!parsed) return null
+    template = parsed.prompt.trim()
+    description = parsed.description ?? ''
+  } else {
+    const doc = parseCommandDocument(content)
+    const fm = doc.frontmatter
+    if (fm.name) rawName = fm.name
     description = fm.description ?? ''
     if (fm.icon) icon = fm.icon
     argumentHint = fm.argumentHint
@@ -181,45 +93,26 @@ function parseCommandFile(filePath: string, source: SlashCommandSource): SlashCo
     skill = fm.skill
     allowedTools = fm.allowedTools
     cmdArguments = fm.arguments
-    template = fmMatch[2] ?? ''
-  } else {
-    // Без frontmatter: первая непустая строка = описание
-    const lines = content.split(/\r?\n/)
-    for (const ln of lines) {
-      const t = ln.trim()
-      if (t) { description = t; break }
-    }
+    version = fm.version
+    template = doc.template
   }
-
-  template = template.trim()
   if (!template) return null
 
-  // Валидация имени: только [a-z0-9_-], lowercase
-  const validName = name.toLowerCase().replace(/[^a-z0-9_-]/g, '')
-  if (!validName) return null
-
-  // Строим systemPrompt-генератор из шаблона.
-  // Если шаблон содержит $ARGS — подставляем. Иначе — дописываем args в конец.
-  const hasArgsPlaceholder = template.includes('$ARGS')
-  const systemPrompt = (args: string) => {
-    if (hasArgsPlaceholder) {
-      return template.replace(/\$ARGS/g, args || '')
-    }
-    return args ? `${template}\n\nArgument: ${args}` : template
-  }
+  const name = normalizeCommandName(rawName)
+  if (!name) return null
 
   return {
-    name: validName,
-    label: `/${validName}`,
-    description: description || validName,
+    name,
+    label: `/${name}`,
+    description: description || name,
     icon,
     argumentHint,
     placeholder,
-    systemPrompt,
+    systemPrompt: (args: string) => renderCommandTemplate(template, args),
     // Транспортные поля для IPC: renderer восстанавливает systemPrompt
     // через hydrateCommands() (функции не клонируются structured clone).
     promptTemplate: template,
-    hasArgsPlaceholder,
+    hasArgsPlaceholder: hasArgPlaceholders(template),
     source,
     filePath,
     allowedTools,
@@ -227,29 +120,44 @@ function parseCommandFile(filePath: string, source: SlashCommandSource): SlashCo
     skill,
     arguments: cmdArguments,
     custom: true,
+    origin: 'command',
+    packageName: options.packageName,
+    version,
+    formatLabel,
   }
 }
 
-/** Сканирует папку и возвращает команды из всех .md файлов (не рекурсивно). */
-function scanDir(dir: string, source: SlashCommandSource): SlashCommand[] {
+/**
+ * Сканирует папку команд.
+ *   classic — все .md/.toml рекурсивно (папка специально для команд);
+ *   skills  — только commands/**.{md,toml} и *.prompt.md внутри дерева скиллов.
+ */
+function scanDir(dir: string, source: SlashCommandSource, mode: 'classic' | 'skills'): SlashCommand[] {
   if (!existsSync(dir)) return []
-  let entries: string[]
-  try {
-    entries = readdirSync(dir)
-  } catch {
-    return []
-  }
   const cmds: SlashCommand[] = []
-  for (const entry of entries) {
-    if (!entry.toLowerCase().endsWith('.md')) continue
-    const full = join(dir, entry)
-    try {
-      if (!statSync(full).isFile()) continue
-    } catch { continue }
-    const cmd = parseCommandFile(full, source)
+  for (const rel of collectCommandFiles(dir, mode)) {
+    const segments = rel.split('/')
+    const packageName = mode === 'skills' && segments.length > 1 ? segments[0] : undefined
+    const cmd = parseCommandFile(join(dir, rel), source, { packageName })
     if (cmd) cmds.push(cmd)
   }
   return cmds
+}
+
+function userDataPath(...segments: string[]): string {
+  try {
+    return join(app.getPath('userData'), ...segments)
+  } catch {
+    return ''
+  }
+}
+
+function builtinResourcesPath(...segments: string[]): string {
+  try {
+    return process.resourcesPath ? join(process.resourcesPath, ...segments) : ''
+  } catch {
+    return ''
+  }
 }
 
 /**
@@ -260,42 +168,48 @@ function scanDir(dir: string, source: SlashCommandSource): SlashCommand[] {
  * @param builtinDir — переопределять только в тестах.
  */
 export function loadAllCommands(projectWorkdir?: string, builtinDir?: string): SlashCommand[] {
-  const out: SlashCommand[] = []
+  const classic: SlashCommand[] = []
 
   // 1. builtin — вшитые команды. В packed-приложении лежат в resources/commands.
-  let builtinPath = builtinDir
-  if (!builtinPath) {
-    try {
-      builtinPath = join(process.resourcesPath ?? '', 'commands')
-    } catch {
-      builtinPath = ''
-    }
-  }
-  if (builtinPath && existsSync(builtinPath)) {
-    out.push(...scanDir(builtinPath, 'builtin'))
-  }
+  const builtinPath = builtinDir ?? builtinResourcesPath('commands')
+  if (builtinPath && existsSync(builtinPath)) classic.push(...scanDir(builtinPath, 'builtin', 'classic'))
 
   // 2. user — глобальная папка пользователя.
-  let userDir = ''
-  try {
-    userDir = join(app.getPath('userData'), 'commands')
-  } catch { /* app может быть недоступен в тестах */ }
-  if (userDir) {
-    out.push(...scanDir(userDir, 'user'))
-  }
+  const userCommandsDir = userDataPath('commands')
+  if (userCommandsDir) classic.push(...scanDir(userCommandsDir, 'user', 'classic'))
 
   // 3. project — .syntee/commands/ в workdir.
-  if (projectWorkdir) {
-    const projectDir = join(projectWorkdir, '.syntee', 'commands')
-    out.push(...scanDir(projectDir, 'project'))
+  if (projectWorkdir) classic.push(...scanDir(join(projectWorkdir, '.syntee', 'commands'), 'project', 'classic'))
+
+  // Dedup классических команд по name: при совпадении остаётся более высокий
+  // приоритет (project > user > builtin) — массив уже в порядке возрастания.
+  const byName = new Map<string, SlashCommand>()
+  for (const cmd of classic) byName.set(cmd.name, cmd)
+
+  // Команды из пакетов скиллов: commands/**.md, Gemini .toml, Copilot *.prompt.md.
+  const result = new Map<string, SlashCommand>(byName)
+  const taken = new Set<string>([...SLASH_COMMANDS.map(c => c.name), ...byName.keys()])
+  const skillRoots: Array<{ dir: string; source: SlashCommandSource }> = []
+  const builtinSkills = builtinResourcesPath('skills')
+  if (builtinSkills && existsSync(builtinSkills)) skillRoots.push({ dir: builtinSkills, source: 'builtin' })
+  const userSkills = userDataPath('skills')
+  if (userSkills) skillRoots.push({ dir: userSkills, source: 'user' })
+  if (projectWorkdir) skillRoots.push({ dir: join(projectWorkdir, '.syntee', 'skills'), source: 'project' })
+
+  for (const { dir, source } of skillRoots) {
+    for (const cmd of scanDir(dir, source, 'skills')) {
+      let name = cmd.name
+      if (taken.has(name)) {
+        const prefix = commandSlug(cmd.packageName ?? source)
+        const qualified = prefix ? `${prefix}:${cmd.name}` : cmd.name
+        name = qualified
+        let suffix = 2
+        while (taken.has(name)) name = `${qualified}-${suffix++}`
+      }
+      taken.add(name)
+      result.set(name, { ...cmd, name, label: `/${name}` })
+    }
   }
 
-  // Dedup по name: при совпадении оставляем с более высоким приоритетом
-  // (project > user > builtin). Массив уже в порядке возрастания приоритета,
-  // поэтому идём с конца, перезаписывая.
-  const byName = new Map<string, SlashCommand>()
-  for (const cmd of out) {
-    byName.set(cmd.name, cmd)
-  }
-  return Array.from(byName.values())
+  return Array.from(result.values())
 }

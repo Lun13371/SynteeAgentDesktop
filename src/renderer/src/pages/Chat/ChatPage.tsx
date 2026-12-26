@@ -44,7 +44,7 @@ import { useNavStore } from '../../store/nav.store'
 import { useUIStore } from '../../store/ui.store'
 import { useRightPanelTabsStore } from '../../store/rightPanelTabs.store'
 import { useTabsStore, tabActions } from '../../store/tabs.store'
-import { parseSlashCommandWithCustom, hydrateCommands } from '../../../../shared/slashCommands'
+import { parseSlashCommandWithCustom, hydrateCommands, resolveCommandPrompt } from '../../../../shared/slashCommands'
 import type { SlashCommand } from '../../../../shared/slashCommands'
 import type { OrchestrationSelection } from '../../../../shared/orchestration'
 import type { OrchestrationResume } from '../../../../shared/orchestration'
@@ -2287,12 +2287,12 @@ const chatId = compactingCurrentChatIdRef.current
     // Поддерживаются и custom (.md) и builtin (skill).
     //   - skill: инструкции скилла инъектируются на этот прогон.
     //   - mode/allowedTools: только для custom .md-команд.
-    let oneShotSkill: { name: string; instructions: string } | undefined
+    let oneShotSkill: { name: string; instructions: string; baseDir?: string } | undefined
     let oneShotAllowedTools: string[] | undefined
     let oneShotMode: 'ask' | 'plan' | 'code' | undefined
 
     if (slash) {
-      const sysPrompt = slash.command.systemPrompt(slash.args)
+      const sysPrompt = resolveCommandPrompt(slash.command, slash.args)
       if (sysPrompt) aiContent = sysPrompt
 
       // Custom-команды: mode + allowedTools (builtin управляют режимом сами).
@@ -2303,19 +2303,23 @@ const chatId = compactingCurrentChatIdRef.current
         }
       }
 
-      // Skill — резолвится для custom .md-команд с `skill:` в frontmatter
-      // (ссылается на resources/skills/*.md или пользовательский скилл).
-      if (slash.command.skill) {
+      // Skill — точный id (команды скиллов и .md-команды с skill:),
+      // иначе уникальное имя (старое поведение для resource-команд).
+      const skillTarget = slash.command.skillId ?? slash.command.skill
+      if (skillTarget) {
         try {
           const skills = await window.syntee.skills.getAll({
             projectId: activeProjectId || undefined,
-          }) as Array<{ name: string; instructions: string; source: string; state?: { enabled: boolean } }>
-          // Ищем по имени — preferring builtin (они в дистрибутиве).
-          const found = skills.find(s => s.name === slash.command.skill)
+          }) as Array<{ id?: string; name: string; instructions: string; baseDir?: string; source: string; state?: { enabled: boolean } }>
+          const byId = skills.find(s => s.id === skillTarget)
+          const byName = byId ? [] : skills.filter(s => s.name === skillTarget)
+          const found = byId ?? (byName.length === 1 ? byName[0] : undefined)
           if (found) {
-            oneShotSkill = { name: found.name, instructions: found.instructions }
+            oneShotSkill = { name: found.name, instructions: found.instructions, baseDir: found.baseDir }
+          } else if (byName.length > 1) {
+            toast(`Найдено несколько скиллов «${skillTarget}» — выбери команду с названием пакета.`, 'info')
           } else {
-            toast(`Скилл "${slash.command.skill}" не найден. Команда выполнится без скилла.`, 'info')
+            toast(`Скилл "${skillTarget}" не найден. Команда выполнится без скилла.`, 'info')
           }
         } catch (e) {
           console.error('[ChatPage] skills.getAll failed for oneShotSkill', e)
@@ -2908,6 +2912,18 @@ const chatId = compactingCurrentChatIdRef.current
   // (запуск/остановка/reload регистрирует/снимает команды).
   useEffect(() => {
     const off = window.syntee.on('plugins:changed', () => {
+      window.syntee.commands.list({
+        projectWorkdir: currentWorkdir,
+        chatId: currentChatId ?? undefined,
+      }).then((cmds: unknown) => setCustomCommands(hydrateCommands(cmds as SlashCommand[]))).catch(() => {})
+    })
+    return () => { off?.() }
+  }, [currentWorkdir, currentChatId])
+
+  // Скиллы изменились (прямая установка пакета, reload) — команды скиллов в
+  // меню «/» собираются из актуального списка скиллов, поэтому перечитываем.
+  useEffect(() => {
+    const off = window.syntee.on('skills:updated', () => {
       window.syntee.commands.list({
         projectWorkdir: currentWorkdir,
         chatId: currentChatId ?? undefined,

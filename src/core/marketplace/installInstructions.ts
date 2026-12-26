@@ -108,30 +108,42 @@ export interface SkillInstallParams {
   scope: InstallScope
 }
 
-/** Генерирует текст инструкции для установки Skill (клонирование репо + копирование .md). */
+function skillPackageSlug(skill: SkillInstallParams['skill']): string {
+  const fromUrl = skill.htmlUrl.split('/').filter(Boolean).pop() ?? ''
+  const base = (fromUrl.replace(/\.git$/i, '') || skill.name || 'skill-package')
+  const slug = base.toLowerCase().replace(/[^a-z0-9_.-]+/g, '-').replace(/^[.\-]+|[.\-]+$/g, '')
+  return slug || 'skill-package'
+}
+
+/**
+ * Генерирует текст инструкции для установки Skill.
+ * Правило Skills 2.0: пакет кладётся ЦЕЛИКОМ в свою папку
+ * <skills>/<имя-пакета>/ со структурой (skills/, commands/, references/,
+ * scripts/); отдельные .md в корень skills не копируются.
+ */
 export function buildSkillInstallInstruction(params: SkillInstallParams): string {
   const { skill, scope } = params
   const targetDir = scope === 'global'
     ? '{АБСОЛЮТНЫЙ_ПУТЬ_К_ГЛОБАЛЬНЫМ_SKILLS}' // подставляется вызывающей стороной через IPC (main знает app.getPath('userData'))
     : '.syntee/skills'
-  const tmpDirName = `.tmp-skill-${skill.name.replace(/[^a-zA-Z0-9-]/g, '-')}`
+  const packageName = skillPackageSlug(skill)
+  const tmpDirName = `.tmp-skill-${packageName}`
 
   const lines: string[] = []
-  lines.push(`Установи скилы из репозитория ${skill.htmlUrl} (${scope === 'global' ? 'глобально' : 'в этот проект'}).`)
+  lines.push(`Установи пакет скиллов из репозитория ${skill.htmlUrl} (${scope === 'global' ? 'глобально' : 'в этот проект'}) в отдельную папку пакета.`)
   lines.push('')
   if (skill.description) lines.push(`Описание репозитория: ${skill.description}`)
   lines.push('')
   lines.push('Выполни по шагам:')
   lines.push(`1. Склонируй репозиторий во временную папку: run_command: git clone --depth 1 ${skill.htmlUrl} ${tmpDirName}`)
-  lines.push('2. Найди все .md-файлы, которые начинаются с YAML frontmatter вида:')
-  lines.push('   ---')
-  lines.push('   name: ...')
-  lines.push('   description: ...')
-  lines.push('   ---')
-  lines.push(`   (обычно лежат в подпапке skills/*/SKILL.md или просто *.md в корне/skills/)`)
-  lines.push(`3. Скопируй каждый найденный .md-файл в папку ${targetDir}/ (создай директорию если её нет). Если имена файлов конфликтуют — переименуй с префиксом репозитория.`)
-  lines.push(`4. Удали временную папку ${tmpDirName} (run_command: rm -rf ${tmpDirName} на Linux/Mac или Remove-Item -Recurse -Force ${tmpDirName} на Windows).`)
-  lines.push('5. Сообщи мне сколько скиллов установлено и их названия.')
+  lines.push(`2. Создай папку пакета ${targetDir}/${packageName}/ и перенеси туда ВСЁ содержимое клона, кроме .git, сохраняя структуру: SKILL.md, skills/, commands/, references/, scripts/, assets/, agents/.`)
+  lines.push('   НЕ копируй отдельные .md в корень skills — один пакет = одна папка с его именем.')
+  lines.push(`   Пример: ${targetDir}/${packageName}/skills/<скилл>/SKILL.md и ${targetDir}/${packageName}/commands/<команда>.md`)
+  lines.push('3. Если в репозитории один скилл (единственный SKILL.md без commands/ и scripts/) — папка пакета называется по имени скилла.')
+  lines.push(`4. Если папка ${targetDir}/${packageName}/ уже существует — не перезаписывай молча: сообщи об этом и переустанови только после согласия пользователя.`)
+  lines.push(`5. Удали временную папку ${tmpDirName} (run_command: rm -rf ${tmpDirName} на Linux/Mac или Remove-Item -Recurse -Force ${tmpDirName} на Windows).`)
+  lines.push('6. Не запускай скрипты из репозитория при установке — только копируй файлы.')
+  lines.push('7. Сообщи: имя папки пакета, сколько скиллов/команд/скриптов внутри, какие форматы распознаны и что включённые скиллы стали слеш-командами (/{имя}, при конфликте /{пакет}:{имя}).')
   return lines.join('\n')
 }
 

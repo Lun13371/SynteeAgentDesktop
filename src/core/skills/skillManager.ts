@@ -3,6 +3,7 @@ import type Store from 'electron-store'
 import { join } from 'path'
 import { loadAllSkills, scanSkillDirectory, tagProjectSkills } from './skillLoader'
 import { isSkillInFolder, skillFolderKey } from '../../shared/skillsTree'
+import { isModelInvocable, isUserInvocable } from '../../shared/skillInvocation'
 import type { Skill, SkillState, ExtensionScope, SkillFolderUpdate, SkillSource } from '../../shared/types'
 
 type StateMap = Record<string, Partial<SkillState>>
@@ -104,6 +105,7 @@ export class SkillManager {
     const patch: Partial<SkillState> = {}
     if (typeof update.patch.enabled === 'boolean') patch.enabled = update.patch.enabled
     if (update.patch.scope) patch.scope = update.patch.scope
+    if (update.patch.invocation) patch.invocation = update.patch.invocation
     if (!Object.keys(patch).length) return
     const skills = this.loadSkills(projectWorkdir, update.projectId)
     const candidates = skills.filter(s => s.source === update.source &&
@@ -146,8 +148,17 @@ export class SkillManager {
     if (opts.isIncognito) return []
     return this.loadSkills(opts.projectWorkdir, opts.projectId).filter(skill => {
       const state = this.getState(skill.id, skill.source)
-      return state.enabled && this.scopeApplies(state.scope, opts.projectId)
+      // manual-only skills (disable-model-invocation) stay out of the prompt.
+      return state.enabled && this.scopeApplies(state.scope, opts.projectId) && isModelInvocable(skill, state)
     })
+  }
+
+  /** Скиллы, доступные пользователю как слеш-команды (включены, в области, user-invocable). */
+  getUserInvocableSkills(opts: { projectWorkdir?: string; projectId?: string; isIncognito?: boolean } = {}): Array<Skill & { state: SkillState }> {
+    if (opts.isIncognito) return []
+    return this.loadSkills(opts.projectWorkdir, opts.projectId)
+      .map(skill => ({ ...skill, state: this.getState(skill.id, skill.source) }))
+      .filter(row => row.state.enabled && this.scopeApplies(row.state.scope, opts.projectId) && isUserInvocable(row, row.state))
   }
 
   getAllWithState(opts: { projectWorkdir?: string; projectId?: string } = {}): Array<Skill & { state: SkillState }> {

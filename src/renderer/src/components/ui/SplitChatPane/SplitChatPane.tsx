@@ -19,7 +19,7 @@ import Logo from '../Logo/Logo'
 import { useChatStore, EMPTY_LIVE, selectIsLargeChat } from '../../../store/chat.store'
 import { computeLiveChanges } from '../../../utils/changes'
 import { playDoneSound } from '../../../utils/sounds'
-import { parseSlashCommandWithCustom } from '../../../../../shared/slashCommands'
+import { parseSlashCommandWithCustom, resolveCommandPrompt, hydrateCommands } from '../../../../../shared/slashCommands'
 // Общие классы чата (chat-main/chat-messages/chat-skeleton/chat-empty-state/
 // chat-scroll-down-btn/chat-older-spin). ChatPage keep-alive и тоже импортирует
 // этот CSS — Vite дедуплицирует, двойной загрузки нет.
@@ -260,13 +260,26 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
     return () => { cancelled = true }
   }, [])
 
+  // Скиллы/плагины изменились — перечитываем команды (включая /-команды скиллов).
+  useEffect(() => {
+    const reload = () => {
+      window.syntee.commands.list({ projectWorkdir: currentWorkdir })
+        .then((cmds: unknown) => setCustomCommands(hydrateCommands(cmds as SlashCommand[])))
+        .catch(() => {})
+    }
+    const offSkills = window.syntee.on('skills:updated', reload)
+    const offPlugins = window.syntee.on('plugins:changed', reload)
+    return () => { offSkills?.(); offPlugins?.() }
+  }, [currentWorkdir])
+
   // Загрузка кастомных команд и modes/draft для этого chatId
   useEffect(() => {
     let cancelled = false
     ;(async () => {
       try {
         const cmds = await window.syntee.commands.list({ projectWorkdir: currentWorkdir }) as SlashCommand[]
-        if (!cancelled) setCustomCommands(cmds)
+        // IPC не переносит функцию systemPrompt — восстанавливаем из шаблона.
+        if (!cancelled) setCustomCommands(hydrateCommands(cmds))
       } catch { /* ok */ }
       if (!chat || isIncognito) {
         setDraft('')
@@ -695,22 +708,26 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
 
     const displayContent = raw
     let aiContent: string = raw
-    let oneShotSkill: { name: string; instructions: string } | undefined
+    let oneShotSkill: { name: string; instructions: string; baseDir?: string } | undefined
     let oneShotAllowedTools: string[] | undefined
     let oneShotMode: 'ask' | 'plan' | 'code' | undefined
 
     if (slash) {
-      const sysPrompt = slash.command.systemPrompt(slash.args)
+      const sysPrompt = resolveCommandPrompt(slash.command, slash.args)
       if (sysPrompt) aiContent = sysPrompt
       if (slash.command.custom) {
         if (slash.command.mode) oneShotMode = slash.command.mode
         if (slash.command.allowedTools?.length) oneShotAllowedTools = slash.command.allowedTools
       }
-      if (slash.command.skill) {
+      // Точный id (команды скиллов), иначе уникальное имя — как в ChatPage.
+      const skillTarget = slash.command.skillId ?? slash.command.skill
+      if (skillTarget) {
         try {
-          const skills = await window.syntee.skills.getAll({ projectId: chat?.projectId }) as Array<{ name: string; instructions: string }>
-          const found = skills.find(s => s.name === slash.command.skill)
-          if (found) oneShotSkill = { name: found.name, instructions: found.instructions }
+          const skills = await window.syntee.skills.getAll({ projectId: chat?.projectId }) as Array<{ id?: string; name: string; instructions: string; baseDir?: string }>
+          const byId = skills.find(s => s.id === skillTarget)
+          const byName = byId ? [] : skills.filter(s => s.name === skillTarget)
+          const found = byId ?? (byName.length === 1 ? byName[0] : undefined)
+          if (found) oneShotSkill = { name: found.name, instructions: found.instructions, baseDir: found.baseDir }
         } catch { /* ok */ }
       }
     }
