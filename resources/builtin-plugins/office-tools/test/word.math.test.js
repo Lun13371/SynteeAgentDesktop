@@ -114,27 +114,31 @@ async function main() {
   ok(text.includes('\\frac') || text.includes('frac'), 'text-режим содержит latex формул')
   ok(!text.includes('⟦MATH:'), 'плейсхолдеров не осталось')
 
-  console.log('== [6] word_edit insert_math + сохранение формул ==')
+  console.log('== [6] word_edit insert_blocks(math) — формулы не теряются ==')
   const file2 = path.join(TMP, 'formulas-edit.docx')
   fs.copyFileSync(file1, file2)
+  try { fs.unlinkSync(file2 + '.bak') } catch { /* нет старого бэкапа — хорошо */ }
+  const scan0 = require('../dist/lib/word/ooxml').scanBody(new AdmZip(file2).readAsText('word/document.xml'))
+  const anchor = scan0.blocks[1] ? scan0.blocks[1].id : null
   const res = await applyOps(file2, [
-    { op: 'insert_math', latex: '\\vec{F} = m \\vec{a}', after: 1 },
-    { op: 'append_blocks', blocks: [{ type: 'paragraph', text: 'Конец документа' }] },
+    { op: 'insert_blocks', after: anchor, blocks: [{ type: 'math', latex: '\\vec{F} = m \\vec{a}' }] },
+    { op: 'insert_blocks', at: 'end', blocks: [{ type: 'paragraph', text: 'Конец документа' }] },
   ])
   ok(res.applied.length === 2, 'применено 2 ops')
-  ok(res.applied[0].includes('insert_math'), 'insert_math в applied')
+  ok(res.applied[0].includes('insert_blocks'), 'insert_blocks в applied: ' + res.applied[0])
 
   const xml2 = new AdmZip(file2).readAsText('word/document.xml')
   const omathCount2 = (xml2.match(/<m:oMath>/g) || []).length
   ok(omathCount2 === 7, 'формул после правки: ' + omathCount2 + ' (6 старых + 1 новая)')
   ok(xml2.includes('→') || xml2.includes('\u20D7'), 'векторная формула добавлена')
 
-  // старые формулы не потерялись при пересборке
+  // старые формулы не потерялись при точечной вставке
   const full2 = await readDocument(file2, 'full')
   const mathBlocks2 = full2.spec.content.filter((b) => b.type === 'math')
-  ok(mathBlocks2.length === 6, 'после пересборки math-блоков: ' + mathBlocks2.length)
+  ok(mathBlocks2.length === 6, 'после вставки math-блоков: ' + mathBlocks2.length)
   const q2 = mathBlocks2.find((b) => b.latex && b.latex.includes('\\frac') && b.latex.includes('sqrt'))
-  ok(!!q2, 'квадратное уравнение пережило пересборку')
+  ok(!!q2, 'квадратное уравнение пережило вставку')
+  ok(xml2.includes('Конец документа'), 'абзац в конец документа добавлен')
 
   console.log('== [7] edge cases: graceful degradation ==')
   ok(typeof latexToMathElement('') === 'object', 'пустая строка не падает')
@@ -144,8 +148,9 @@ async function main() {
   const el2 = latexToMathElement('\\begin{matrix} a & b') // незакрытая матрица
   ok(typeof el2 === 'object', 'незакрытая матрица не падает')
 
-  console.log('== [8] .bak бэкап ==')
-  ok(fs.existsSync(file2 + '.bak'), '.bak создан при word_edit')
+  console.log('== [8] версия в истории вместо .bak ==')
+  ok(!!res.backup && fs.existsSync(res.backup.file), 'версия оригинала сохранена в истории')
+  ok(!fs.existsSync(file2 + '.bak'), '.bak рядом с файлом не создаётся')
 
   console.log('')
   if (failed) {

@@ -1,13 +1,17 @@
 // read — чтение .pptx через adm-zip (без MS Office).
 // Режимы: meta | slides | full.
-// slides: тексты + заметки по слайдам (компактно для AI).
+// slides: фигуры с устойчивыми id (текст/картинки/диаграммы/таблицы) + заметки.
 // full: объекты с позициями (дюймы), таблицы, диаграммы, картинки → в файлы.
+// У каждого объекта есть id вида s<слайд>-<номер>-<hash4> — им адресуют фигуру
+// операции ppt_edit (set_text / set_shape_position).
 //
-// Хелперы slideOrder/parseRels используются и в edit.js.
+// Хелперы slideOrder/parseRels/listShapes используются и в edit.js.
 
 const fs = require('fs')
 const path = require('path')
 const AdmZip = require('adm-zip')
+const ids = require('../core/ids')
+const X = require('../core/xml')
 
 const EMU_PER_IN = 914400
 
@@ -116,13 +120,12 @@ function txBodyParagraphs(txBodyXml) {
   return paras
 }
 
-/** Позиция spPr: { x, y, w, h } в дюймах (или null). */
+/** Позиция фигуры: { x, y, w, h } в дюймах (или null). */
 function shapePos(spXml) {
-  const spPr = /<p:spPr\b[^>]*\/>|<p:spPr\b[^>]*>([\s\S]*?)<\/p:spPr>/.exec(spXml)
-  if (!spPr) return null
-  const block = spPr[1] || ''
-  const off = /<a:off\b[^>]*>/.exec(block)
-  const ext = /<a:ext\b[^>]*>/.exec(block)
+  const block = /<(?:p|a):xfrm\b[^>]*>([\s\S]*?)<\/(?:p|a):xfrm>/.exec(spXml)
+  if (!block) return null
+  const off = /<a:off\b[^>]*>/.exec(block[1])
+  const ext = /<a:ext\b[^>]*\bcx="[^"]*"[^>]*>/.exec(block[1])
   if (!off || !ext) return null
   const x = Number(attr(off[0], 'x'))
   const y = Number(attr(off[0], 'y'))
@@ -151,6 +154,61 @@ function placeholderType(spXml) {
 function shapeName(spXml) {
   const m = /<p:cNvPr\b[^>]*>/.exec(spXml)
   return m ? attr(m[0], 'name') : undefined
+}
+
+/** XML-id фигуры из p:cNvPr id. */
+function shapeCnvId(spXml) {
+  const m = /<p:cNvPr\b[^>]*>/.exec(spXml)
+  return m ? attr(m[0], 'id') : undefined
+}
+
+/**
+ * Фигуры верхнего уровня spTree слайда (в порядке документа):
+ * p:sp, p:pic, p:graphicFrame, p:grpSp, p:cxnSp.
+ * Одно и то же перечисление используют read (id/ordinal) и edit (адресация фигур),
+ * поэтому ordinal и hash4 в id совпадают.
+ * @returns {Array<{ordinal:number, kind:string, start:number, end:number, xml:string, name?:string, cNvId?:string, phType?:string, text:string|null, paragraphs:string[]}>}
+ */
+function listShapes(slideXml) {
+  const xml = String(slideXml || '')
+  const m = /<p:spTree\b[^>]*>/.exec(xml)
+  if (!m) return []
+  const start = m.index + m[0].length
+  const end = xml.lastIndexOf('</p:spTree>')
+  if (end < start) return []
+  const inner = xml.slice(start, end)
+  const out = []
+  let ord = 0
+  for (const el of X.elementsAny(inner, ['p:sp', 'p:pic', 'p:graphicFrame', 'p:grpSp', 'p:cxnSp'])) {
+    ord++
+    const kind = el.name.slice(2)
+    const sh = {
+      ordinal: ord,
+      kind,
+      start: start + el.start,
+      end: start + el.end,
+      xml: el.xml,
+      name: shapeName(el.xml),
+      cNvId: shapeCnvId(el.xml),
+      phType: kind === 'sp' ? placeholderType(el.xml) : undefined,
+      text: null,
+      paragraphs: [],
+    }
+    if (kind === 'sp') {
+      const tx = /<p:txBody>([\s\S]*?)<\/p:txBody>/.exec(el.xml)
+      if (tx) {
+        sh.paragraphs = txBodyParagraphs(tx[1])
+        sh.text = sh.paragraphs.filter((p) => p !== '').join('\n') || null
+      }
+    }
+    out.push(sh)
+  }
+  return out
+}
+
+/** Устойчивый id фигуры: s<слайд>-<ordinal>-<hash4 текста/имени>. */
+function shapeId(slideNo, sh) {
+  return 's' + slideNo + '-' + sh.ordinal + '-' + ids.fp(sh.text || sh.name || '')
 }
 
 /** rels слайда: Map(rId → {type, target}). */
@@ -273,6 +331,60 @@ function slideTitle(slideXml) {
   return null
 }
 
+/** Декоративные плейсхолдеры (номер слайда, дата, футер, картинка заметок) — в модель не отдаём. */
+const DECOR_PH = ['sldImg', 'sldNum', 'ftr', 'dt', 'hdr']
+
+/** Краткое описание фигуры для slides-режима. */
+function slideShapeEntry(zip, rels, slideNo, sh, counts, texts) {
+  const id = shapeId(slideNo, sh)
+  if (sh.kind === 'sp') {
+    if (sh.text) {
+      texts.push(sh.text)
+      return { id, kind: 'text', ...(sh.name ? { name: sh.name } : {}), text: sh.text }
+    }
+    const pos = shapePos(sh.xml)
+    return { id, kind: 'shape', ...(sh.name ? { name: sh.name } : {}), ...(pos ? { preview: pos.w + '×' + pos.h + ' in' } : {}) }
+  }
+  if (sh.kind === 'pic') {
+    counts.images++
+    const isVideo = /<a:videoFile\b/.test(sh.xml)
+    const isAudio = /<a:audioFile\b/.test(sh.xml)
+    if (isVideo || isAudio) counts.videos++
+    let preview
+    if (isVideo) preview = 'video'
+    else if (isAudio) preview = 'audio'
+    else {
+      const blip = /<a:blip\b[^>]*>/.exec(sh.xml)
+      const rid = blip ? attr(blip[0], 'r:embed') : undefined
+      const rel = rid && rels.get(rid)
+      if (rel) preview = rel.target.split('/').pop()
+    }
+    return { id, kind: 'image', ...(sh.name ? { name: sh.name } : {}), ...(preview ? { preview } : {}) }
+  }
+  if (sh.kind === 'graphicFrame') {
+    const chartRef = /<c:chart\b[^>]*>/.exec(sh.xml)
+    if (chartRef) {
+      counts.charts++
+      let preview
+      const rid = attr(chartRef[0], 'r:id')
+      const rel = rid && rels.get(rid)
+      if (rel && rel.type.endsWith('/chart')) {
+        const ch = readChart(zip, rel.target)
+        if (ch) preview = ch.chartType + (ch.series.length ? ', ' + ch.series.length + ' сер.' : '')
+      }
+      return { id, kind: 'chart', ...(sh.name ? { name: sh.name } : {}), ...(preview ? { preview } : {}) }
+    }
+    const tbl = readTable(sh.xml)
+    if (tbl) {
+      counts.tables++
+      texts.push('[таблица ' + tbl.rows.length + 'x' + tbl.cols + ']')
+      return { id, kind: 'table', ...(sh.name ? { name: sh.name } : {}), preview: tbl.rows.length + '×' + tbl.cols }
+    }
+    return { id, kind: 'shape', ...(sh.name ? { name: sh.name } : {}) }
+  }
+  return { id, kind: 'shape', ...(sh.name ? { name: sh.name } : {}) }
+}
+
 /**
  * Чтение .pptx.
  * @param {string} filePath абсолютный путь
@@ -281,6 +393,8 @@ function slideTitle(slideXml) {
  */
 function readPresentation(filePath, mode, opts) {
   const m = mode || 'slides'
+  const buffer = fs.readFileSync(filePath)
+  const version = ids.shortHash(buffer)
   const { zip, presXml, slidePaths, core } = loadPptx(filePath)
   const size = slideSize(presXml)
 
@@ -308,6 +422,7 @@ function readPresentation(filePath, mode, opts) {
       hiddenSlides: hidden,
       slidesWithNotes: notes,
       slideTitles: titles,
+      version,
     }
   }
 
@@ -316,33 +431,25 @@ function readPresentation(filePath, mode, opts) {
 
   for (let i = 0; i < slidePaths.length; i++) {
     const slidePath = slidePaths[i]
+    const slideNo = i + 1
     const xml = zip.readAsText(slidePath)
     const rels = slideRels(zip, slidePath)
     const entry = {
-      index: i + 1,
+      index: slideNo,
+      n: slideNo,
       hidden: isHidden(xml) || undefined,
       title: slideTitle(xml) || undefined,
       notes: readNotes(zip, slidePath, rels) || undefined,
     }
+    const shapes = listShapes(xml).filter((sh) => !(sh.phType && DECOR_PH.includes(sh.phType)))
 
     if (m === 'slides') {
-      // Компактно: тексты всех фигур
+      const list = []
       const texts = []
-      for (const sp of shapeBlocks(xml)) {
-        const ph = placeholderType(sp)
-        if (ph === 'sldImg' || ph === 'sldNum' || ph === 'ftr' || ph === 'dt') continue
-        const tx = /<p:txBody>([\s\S]*?)<\/p:txBody>/.exec(sp)
-        if (!tx) continue
-        const paras = txBodyParagraphs(tx[1]).filter((p) => p !== '')
-        if (paras.length) texts.push(paras.join('\n'))
-      }
-      // Таблицы
-      const gfRe = /<p:graphicFrame>([\s\S]*?)<\/p:graphicFrame>/g
-      let gf
-      while ((gf = gfRe.exec(xml))) {
-        const tbl = readTable(gf[0])
-        if (tbl) texts.push('[таблица ' + tbl.rows.length + 'x' + tbl.cols + ']')
-      }
+      const counts = { images: 0, charts: 0, tables: 0, videos: 0 }
+      for (const sh of shapes) list.push(slideShapeEntry(zip, rels, slideNo, sh, counts, texts))
+      entry.shapes = list
+      entry.counts = counts
       if (texts.length) entry.texts = texts
       slides.push(entry)
       continue
@@ -350,77 +457,77 @@ function readPresentation(filePath, mode, opts) {
 
     // ── full: объекты с позициями ──
     const objects = []
+    const counts = { images: 0, charts: 0, tables: 0, videos: 0 }
     let imgIdx = 0
 
-    for (const sp of shapeBlocks(xml)) {
-      const ph = placeholderType(sp)
-      const kind = ph ? 'placeholder:' + ph : 'shape'
-      const tx = /<p:txBody>([\s\S]*?)<\/p:txBody>/.exec(sp)
-      const paras = tx ? txBodyParagraphs(tx[1]).filter((p) => p !== '') : []
-      const obj = {
-        kind,
-        name: shapeName(sp) || undefined,
-        ...shapePos(sp),
-      }
-      if (paras.length) obj.text = paras.join('\n')
-      if (!obj.text && kind === 'shape') continue // пустые декоративные фигуры без текста пропускаем
-      objects.push(obj)
-    }
-
-    // Картинки и медиа (видео/аудио тоже в p:pic — различаем по videoFile/audioFile)
-    const picRe = /<p:pic>([\s\S]*?)<\/p:pic>/g
-    let pic
-    while ((pic = picRe.exec(xml))) {
-      imgIdx++
-      const isVideo = /<a:videoFile\b/.test(pic[0])
-      const isAudio = /<a:audioFile\b/.test(pic[0])
-      if (isVideo || isAudio) {
-        objects.push({ kind: isVideo ? 'video' : 'audio', name: shapeName(pic[0]) || undefined, ...shapePos(pic[0]) })
+    for (const sh of shapes) {
+      const id = shapeId(slideNo, sh)
+      if (sh.kind === 'sp') {
+        const kind = sh.phType ? 'placeholder:' + sh.phType : 'shape'
+        const obj = {
+          id,
+          kind,
+          name: sh.name || undefined,
+          ...shapePos(sh.xml),
+        }
+        if (sh.text) obj.text = sh.text
+        if (!obj.text && kind === 'shape') continue // пустые декоративные фигуры без текста пропускаем
+        objects.push(obj)
         continue
       }
-      const blip = /<a:blip\b[^>]*>/.exec(pic[0])
-      const rid = blip ? attr(blip[0], 'r:embed') : undefined
-      const rel = rid && rels.get(rid)
-      const obj = { kind: 'image', name: shapeName(pic[0]) || undefined, ...shapePos(pic[0]) }
-      if (rel && rel.type.endsWith('/image')) {
-        if (opts && opts.imageDir) {
-          const ex = extractImage(zip, rel.target, opts.imageDir, i + 1, imgIdx)
-          if (ex) { images.push(ex); obj.path = ex.path }
+      if (sh.kind === 'pic') {
+        imgIdx++
+        const isVideo = /<a:videoFile\b/.test(sh.xml)
+        const isAudio = /<a:audioFile\b/.test(sh.xml)
+        counts.images++
+        if (isVideo || isAudio) {
+          counts.videos++
+          objects.push({ id, kind: isVideo ? 'video' : 'audio', name: sh.name || undefined, ...shapePos(sh.xml) })
+          continue
         }
-        obj.media = rel.target.split('/').pop()
-      }
-      objects.push(obj)
-    }
-
-    // graphicFrame: таблицы и диаграммы
-    const gfRe = /<p:graphicFrame>([\s\S]*?)<\/p:graphicFrame>/g
-    let gf
-    while ((gf = gfRe.exec(xml))) {
-      const frameXml = gf[0]
-      const pos = shapePos(frameXml)
-      const chartRef = /<c:chart\b[^>]*>/.exec(frameXml)
-      if (chartRef) {
-        const rid = attr(chartRef[0], 'r:id')
+        const blip = /<a:blip\b[^>]*>/.exec(sh.xml)
+        const rid = blip ? attr(blip[0], 'r:embed') : undefined
         const rel = rid && rels.get(rid)
-        const obj = { kind: 'chart', name: shapeName(frameXml) || undefined, ...pos }
-        if (rel && rel.type.endsWith('/chart')) {
-          const ch = readChart(zip, rel.target)
-          if (ch) Object.assign(obj, ch)
+        const obj = { id, kind: 'image', name: sh.name || undefined, ...shapePos(sh.xml) }
+        if (rel && rel.type.endsWith('/image')) {
+          if (opts && opts.imageDir) {
+            const ex = extractImage(zip, rel.target, opts.imageDir, slideNo, imgIdx)
+            if (ex) { images.push(ex); obj.path = ex.path }
+          }
+          obj.media = rel.target.split('/').pop()
         }
         objects.push(obj)
-      } else {
-        const tbl = readTable(frameXml)
+        continue
+      }
+      if (sh.kind === 'graphicFrame') {
+        const pos = shapePos(sh.xml)
+        const chartRef = /<c:chart\b[^>]*>/.exec(sh.xml)
+        if (chartRef) {
+          counts.charts++
+          const rid = attr(chartRef[0], 'r:id')
+          const rel = rid && rels.get(rid)
+          const obj = { id, kind: 'chart', name: sh.name || undefined, ...pos }
+          if (rel && rel.type.endsWith('/chart')) {
+            const ch = readChart(zip, rel.target)
+            if (ch) Object.assign(obj, ch)
+          }
+          objects.push(obj)
+          continue
+        }
+        const tbl = readTable(sh.xml)
         if (tbl) {
-          objects.push({ kind: 'table', name: shapeName(frameXml) || undefined, ...pos, rows: tbl.rows, cols: tbl.cols })
+          counts.tables++
+          objects.push({ id, kind: 'table', name: sh.name || undefined, ...pos, rows: tbl.rows, cols: tbl.cols })
         }
       }
     }
 
     entry.objects = objects
+    entry.counts = counts
     slides.push(entry)
   }
 
-  const res = { slideCount: slidePaths.length, size, slides }
+  const res = { slideCount: slidePaths.length, size, slides, version }
   if (images.length) res.images = images
   return res
 }
@@ -440,9 +547,12 @@ module.exports = {
   slideSize,
   isHidden,
   shapeBlocks,
+  listShapes,
+  shapeId,
   shapePos,
   placeholderType,
   shapeName,
+  shapeCnvId,
   txBodyParagraphs,
   readNotes,
   readChart,

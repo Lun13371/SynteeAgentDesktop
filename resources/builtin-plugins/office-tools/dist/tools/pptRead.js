@@ -2,6 +2,7 @@
 // Картинки извлекаются в файлы (path), base64 в контекст не попадает.
 const nodePath = require('path')
 const state = require('../state')
+const registry = require('./registry')
 const recent = require('../lib/recent')
 
 /** Папка для извлечённых картинок: {pluginDir}/cache/media. */
@@ -44,10 +45,9 @@ async function readPpt({ path: p, mode }) {
 }
 
 function registerPptReadTools(syntee) {
-  syntee.registerTool({
+  registry.defineCore([{
     name: 'ppt_read',
-    description:
-      'Read a .pptx presentation. Modes: "meta" (slide count, size, title, hidden count, slide titles), "slides" (DEFAULT: per-slide texts + speaker notes + hidden flags — compact deck content), "full" (all objects with positions in inches: text shapes, tables with rows, charts with series data, images extracted to files). Use before ppt_edit to locate slides/text, or to understand an existing deck. Images are NEVER returned as base64 — extracted to files (res.images paths) viewable via analyze_image.',
+    description: 'Read a .pptx presentation. Modes: "meta" (slide count, size, title, hidden slides, slide titles), "slides" (DEFAULT: per slide — title, shapes with addressable ids like s3-2-ab12, texts, speaker notes, hidden flag, counts of images/charts/tables/videos), "full" (all objects with ids, kinds and positions in inches, chart series data, table rows, images extracted to files). Every mode returns the file version. Use before ppt_text/ppt_slide/ppt_object edits. Images are never returned as base64 — they are extracted to files (res.images) viewable via analyze_image.',
     parameters: {
       type: 'object',
       properties: {
@@ -57,7 +57,7 @@ function registerPptReadTools(syntee) {
       required: ['path'],
     },
     handler: readPpt,
-  })
+  }])
 }
 
 module.exports = { registerPptReadTools, readPpt }

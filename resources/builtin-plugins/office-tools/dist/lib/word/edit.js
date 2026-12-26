@@ -1,353 +1,567 @@
-// edit — гранулярные правки .docx: read full-спека → применение ops →
-// пересборка через buildDocument → перезапись файла.
+// edit — правки .docx на уровне WordprocessingML по адресуемым блокам.
+//
+// Документ не пересобирается: каждая операция находит нужный абзац/таблицу
+// по id и меняет только его XML. Остальные части пакета не трогаются вовсе.
+// Если ни одна операция ничего не изменила (например, replace_text не нашёл
+// совпадений), файл не перезаписывается.
 
 const fs = require('fs')
-const { readDocument } = require('./read')
-const { buildDocument } = require('./spec')
-const { collectText } = require('./blocks')
-const { backupFile } = require('../backup')
+const X = require('../core/xml')
+const ids = require('../core/ids')
+const { Package } = require('../core/ooxml')
+const safefile = require('../core/safefile')
+const docstate = require('../core/docstate')
+const O = require('./ooxml')
+const frag = require('../core/docxfrag')
 
-/** ctx для пересборки: картинки читаются напрямую через fs; defaults — настройки вёрстки. */
-function makeCtx(defaults) {
-  const ctx = {
-    async readImage(p) {
-      const b64 = fs.readFileSync(p).toString('base64')
-      const ext = (String(p).split('.').pop() || 'png').toLowerCase()
-      return { base64: b64, ext }
+const PAGE_FIELD_ALIGN = { left: 'left', center: 'center', right: 'right' }
+
+// ── Контекст применения ───────────────────────────────────────────────────
+
+function makeCtx(path, pkg, docXml, opts) {
+  return {
+    path,
+    pkg,
+    docXml,
+    opts: opts || {},
+    dirty: false,
+    pkgDirty: false,
+    applied: [],
+    warnings: [],
+    scan: null,
+    // Псевдонимы id: блок изменился своей же правкой → хеш в id устарел,
+    // но индекс и тип блока те же. Позволяет делать несколько операций над
+    // одним блоком в одном пакете (и в следующем вызове).
+    aliases: new Map(),
+    getScan() {
+      if (!this.scan) this.scan = O.scanBody(this.docXml)
+      return this.scan
     },
+    invalidate() { this.scan = null },
+    setDoc(xml) {
+      if (xml !== this.docXml) {
+        this.docXml = xml
+        this.dirty = true
+        this.scan = null
+      }
+    },
+    warn(msg) { if (!this.warnings.includes(msg)) this.warnings.push(msg) },
   }
-  if (defaults) ctx.defaults = defaults
-  return ctx
 }
 
-/** Глубокий мердж page-настроек: margins/watermark — по ключам, остальное — присваиванием. */
-function mergePage(target, patch) {
-  for (const [key, value] of Object.entries(patch || {})) {
-    if (value === undefined || value === null) continue
-    if ((key === 'margins' || key === 'watermark') && typeof value === 'object' && !Array.isArray(value)) {
-      target[key] = { ...(target[key] || {}), ...value }
-    } else {
-      target[key] = value
+/** Все абзацы документа (включая абзацы в ячейках таблиц) — от конца к началу. */
+function paragraphsOf(ctx, onlyBlock) {
+  const scan = ctx.getScan()
+  const out = []
+  const addParas = (xml, baseStart) => {
+    for (const p of X.elements(xml, 'w:p')) out.push({ start: baseStart + p.start, end: baseStart + p.end })
+  }
+  for (const b of scan.blocks) {
+    if (onlyBlock && b.index !== onlyBlock.index) continue
+    if (b.type === 'table') addParas(ctx.docXml.slice(b.start, b.end), b.start)
+    else out.push({ start: b.start, end: b.end })
+  }
+  return out.sort((a, b) => b.start - a.start)
+}
+
+function resolveTarget(ctx, id) {
+  const scan = ctx.getScan()
+  const key = String(id == null ? '' : id).trim()
+  const r = ids.resolve(scan.blocks, key)
+  if (r) {
+    if (r.moved) ctx.warn('Блок ' + key + ' найден по содержимому на позиции ' + r.item.index + ' (нумерация сдвинулась после предыдущих правок)')
+    remember(ctx, key, r.item)
+    return r.item
+  }
+  // блок изменён своей же предыдущей правкой — хеш в id устарел
+  const alias = ctx.aliases.get(key)
+  if (alias) {
+    const b = scan.blocks[alias.index]
+    if (b && b.type === alias.type) {
+      remember(ctx, key, b)
+      return b
     }
   }
+  throw new Error('Блок "' + key + '" не найден в документе. Возможно, документ изменился — перечитай его (word_read) и используй актуальные id.')
 }
 
-/** Рекурсивная замена find→replace во всех строковых полях text/title. */
-function replaceDeep(node, find, replace, once, counter) {
-  if (counter.done) return
-  if (Array.isArray(node)) {
-    for (const item of node) replaceDeep(item, find, replace, once, counter)
-    return
+function remember(ctx, id, block) {
+  if (!block) return
+  ctx.aliases.set(String(id), { index: block.index, type: block.type })
+  if (ctx.aliases.size > 400) {
+    const first = ctx.aliases.keys().next().value
+    ctx.aliases.delete(first)
   }
-  if (!node || typeof node !== 'object') return
-  for (const key of ['text', 'title']) {
-    if (typeof node[key] === 'string' && node[key].includes(find)) {
-      node[key] = once ? node[key].replace(find, replace) : node[key].split(find).join(replace)
-      counter.n++
-      if (once) { counter.done = true; return }
-    }
-  }
-  for (const v of Object.values(node)) {
-    if (v && typeof v === 'object') replaceDeep(v, find, replace, once, counter)
-    if (counter.done) return
-  }
-}
-
-function checkIndex(content, index, op) {
-  if (!Number.isInteger(index) || index < 0 || index >= content.length) {
-    throw new Error(op + ': индекс ' + index + ' вне диапазона 0..' + (content.length - 1))
-  }
-}
-
-/** Плоский текст блока (text/runs/items/rows) — для find_text. */
-function collectBlockText(block) {
-  return collectText(block, []).join(' ')
-}
-
-function insertAt(content, after, blocks, opName) {
-  if (after === undefined || after === null || after === -1) {
-    content.push(...blocks)
-    return 'добавлено в конец'
-  }
-  checkIndex(content, after, opName)
-  content.splice(after + 1, 0, ...blocks)
-  return 'вставлено после блока ' + after
 }
 
 /**
- * Применяет операции к .docx и перезаписывает файл.
- * @param {string} path абсолютный путь до .docx
- * @param {Array} ops операции (в порядке применения)
- * @param {object} [defaults] настройки вёрстки (settings.layoutDefaults) → ctx.buildDocument
- * @returns {Promise<{stats: object, outline: Array, applied: string[]}>}
+ * Сопоставить блоки до/после операции, чтобы старые id оставались рабочими.
+ * При неизменном числе блоков работает по индексу, иначе — по содержимому.
  */
-async function applyOps(path, ops, defaults) {
-  if (!Array.isArray(ops) || !ops.length) throw new Error('ops (массив операций) обязателен')
-  const full = await readDocument(path, 'full')
-  const spec = full.spec
-  const applied = []
+function updateAliases(ctx, before, after) {
+  if (before.length === after.length) {
+    for (let i = 0; i < before.length; i++) {
+      if (after[i] && after[i].type === before[i].type) ctx.aliases.set(before[i].id, { index: i, type: after[i].type })
+    }
+    return
+  }
+  // есть вставки/удаления: сопоставляем по содержимому, сохраняя порядок
+  const used = new Set()
+  let cursor = 0
+  for (const b of before) {
+    for (let j = cursor; j < after.length; j++) {
+      if (used.has(j)) continue
+      if (after[j].type === b.type && after[j].fp === b.fp) {
+        used.add(j)
+        cursor = j + 1
+        ctx.aliases.set(b.id, { index: j, type: after[j].type })
+        break
+      }
+    }
+  }
+}
 
-  for (const op of ops) {
-    const name = op && op.op
-    switch (name) {
-      case 'append_blocks': {
-        if (!Array.isArray(op.blocks) || !op.blocks.length) throw new Error('append_blocks: blocks обязателен')
-        spec.content.push(...op.blocks)
-        applied.push('append_blocks: +' + op.blocks.length)
-        break
+function requireParagraph(ctx, id) {
+  const b = resolveTarget(ctx, id)
+  if (b.type === 'table') throw new Error('Блок ' + id + ' — таблица. Для таблиц используй операции table_* (add_row/delete_row/set_cell/merge)')
+  return b
+}
+
+// ── Операции ──────────────────────────────────────────────────────────────
+
+const OPS = {
+  replace_text(ctx, op) {
+    if (!op.find) throw new Error('replace_text: find обязателен')
+    const find = String(op.find)
+    const replace = String(op.replace == null ? '' : op.replace)
+    const all = op.all !== false
+    let targets
+    let scope
+    if (op.in) {
+      const block = resolveTarget(ctx, op.in)
+      targets = paragraphsOf(ctx, block)
+      scope = op.in
+    } else {
+      targets = paragraphsOf(ctx, null)
+      scope = 'весь документ'
+    }
+    let total = 0
+    let blocksChanged = 0
+    const changedBlocks = []
+    for (const p of targets) {
+      const slice = ctx.docXml.slice(p.start, p.end)
+      const r = O.replaceInParagraph(slice, find, replace, all)
+      if (r.count) {
+        ctx.setDoc(X.splice(ctx.docXml, p.start, p.end, r.xml))
+        total += r.count
+        blocksChanged++
+        if (changedBlocks.length < 8) changedBlocks.push(r.count)
       }
-      case 'insert_after': {
-        const blocks = op.blocks || (op.block ? [op.block] : null)
-        if (!blocks || !blocks.length) throw new Error('insert_after: block или blocks обязателен')
-        applied.push('insert_after: ' + insertAt(spec.content, op.index, blocks, 'insert_after'))
-        break
+    }
+    if (!total) {
+      ctx.applied.push('replace_text "' + find + '": 0 совпадений (' + scope + ') — документ не изменён')
+      return
+    }
+    if (op.expected !== undefined && Number(op.expected) !== total) {
+      throw new Error('replace_text: ожидалось ' + op.expected + ' совпадений, найдено ' + total + '. Правки не применены — уточни формулировку или прочитай документ (word_read).')
+    }
+    ctx.setDoc(ctx.docXml)
+    ctx.applied.push('replace_text "' + find + '" → "' + replace + '": заменено ' + total + ' в ' + blocksChanged + ' абзац(ах)')
+  },
+
+  set_text(ctx, op) {
+    const block = requireParagraph(ctx, op.target)
+    if (op.text === undefined) throw new Error('set_text: text обязателен')
+    const slice = ctx.docXml.slice(block.start, block.end)
+    const next = O.setParagraphText(slice, String(op.text))
+    if (next !== slice) {
+      ctx.setDoc(X.splice(ctx.docXml, block.start, block.end, next))
+      ctx.applied.push('set_text: абзац ' + block.id + ' → "' + String(op.text).slice(0, 60) + '"')
+    } else {
+      ctx.applied.push('set_text: текст абзаца ' + block.id + ' уже совпадает — изменений нет')
+    }
+  },
+
+  async insert_blocks(ctx, op) {
+    if (!Array.isArray(op.blocks) || !op.blocks.length) throw new Error('insert_blocks: blocks (массив блоков спеки) обязателен')
+    const scan = ctx.getScan()
+    let at
+    let where
+    if (op.after) {
+      const b = resolveTarget(ctx, op.after)
+      at = b.end
+      where = 'после ' + b.id
+    } else if (op.before) {
+      const b = resolveTarget(ctx, op.before)
+      at = b.start
+      where = 'перед ' + b.id
+    } else if (op.at === 'start') {
+      at = scan.bodyStart
+      where = 'в начало документа'
+    } else {
+      at = scan.sectPr ? scan.sectPr.start : scan.bodyEnd
+      where = 'в конец документа'
+    }
+    const built = await frag.buildFragment(op.blocks, ctx.opts.fragCtx || {})
+    const spliced = frag.splicePackage(ctx.pkg, built)
+    for (const w of spliced.warnings) ctx.warn(w)
+    ctx.setDoc(X.splice(ctx.docXml, at, at, spliced.xml))
+    ctx.pkgDirty = ctx.pkgDirty || spliced.added.rels > 0 || spliced.added.numbering > 0 || spliced.added.styles > 0 || spliced.added.footnotes > 0
+    ctx.invalidate()
+    ctx.applied.push('insert_blocks: ' + op.blocks.length + ' блок(ов) ' + where
+      + (spliced.added.media ? ', картинок: ' + spliced.added.media : '')
+      + (spliced.added.numbering ? ', нумерация перенесена' : ''))
+  },
+
+  delete_blocks(ctx, op) {
+    const list = Array.isArray(op.targets) ? op.targets : (op.target ? [op.target] : [])
+    if (!list.length) throw new Error('delete_blocks: targets (массив id) обязателен')
+    const targets = list.map(id => resolveTarget(ctx, id))
+    // проверяем, что удаление не уносит sectPr (разрыв секции)
+    for (const t of targets) {
+      if (/<w:sectPr\b/.test(ctx.docXml.slice(t.start, t.end))) {
+        ctx.warn('Блок ' + t.id + ' содержит свойства раздела (sectPr) — секции документа могут объединиться')
       }
-      case 'replace_text': {
-        if (!op.find) throw new Error('replace_text: find обязателен')
-        const counter = { n: 0, done: false }
-        replaceDeep(spec.content, String(op.find), String(op.replace ?? ''), op.all === false, counter)
-        applied.push('replace_text "' + op.find + '": ' + counter.n + ' замен')
-        break
-      }
-      case 'set_style': {
-        checkIndex(spec.content, op.index, 'set_style')
-        const b = spec.content[op.index]
-        if (b.type !== 'paragraph' && b.type !== 'heading') {
-          throw new Error('set_style: блок ' + op.index + ' имеет тип ' + b.type + ' (нужен paragraph)')
+    }
+    targets.sort((a, b) => b.start - a.start)
+    for (const t of targets) ctx.docXml = X.cut(ctx.docXml, t.start, t.end)
+    ctx.dirty = true
+    // Word не любит документ, заканчивающийся таблицей
+    const scan = ctx.getScan()
+    const last = scan.blocks[scan.blocks.length - 1]
+    if (last && last.type === 'table') {
+      const at = scan.sectPr ? scan.sectPr.start : scan.bodyEnd
+      ctx.setDoc(X.splice(ctx.docXml, at, at, '<w:p/>'))
+      ctx.warn('После удаления документ заканчивался таблицей — добавлен пустой абзац (требование Word)')
+    }
+    ctx.applied.push('delete_blocks: удалено ' + targets.length + ' блок(ов)')
+  },
+
+  format(ctx, op) {
+    const props = {}
+    for (const k of ['alignment', 'pStyle', 'keepNext', 'pageBreakBefore']) if (op[k] !== undefined) props[k] = op[k]
+    if (op.indent) props.indent = op.indent
+    if (op.spacing) props.spacing = op.spacing
+    const textStyle = op.textStyle || null
+    if (!Object.keys(props).length && !textStyle) throw new Error('format: нужен хотя бы один параметр (alignment, indent, spacing, pStyle, textStyle, keepNext, pageBreakBefore)')
+
+    let targets
+    if (Array.isArray(op.targets) && op.targets.length) targets = op.targets.map(id => resolveTarget(ctx, id))
+    else if (op.target) targets = [resolveTarget(ctx, op.target)]
+    else if (op.all) targets = ctx.getScan().blocks.slice()
+    else throw new Error('format: укажи targets (id) или all: true')
+
+    let changed = 0
+    // от конца к началу: правки не сдвигают смещения ещё не обработанных блоков
+    targets.sort((a, b) => b.start - a.start)
+    for (const t of targets) {
+      const before = ctx.docXml.slice(t.start, t.end)
+      let next
+      if (t.type === 'table') {
+        // свойства абзацев применяем к каждой ячейке
+        next = before
+        const paras = X.elements(next, 'w:p')
+        for (let i = paras.length - 1; i >= 0; i--) {
+          let p = paras[i].xml
+          p = O.applyParagraphProps(p, props)
+          if (textStyle) p = O.styleAllRuns(p, textStyle)
+          next = X.splice(next, paras[i].start, paras[i].end, p)
         }
-        b.style = { ...(b.style || {}), ...(op.style || {}) }
-        applied.push('set_style: блок ' + op.index)
-        break
+      } else {
+        next = O.applyParagraphProps(before, props)
+        if (textStyle) next = O.styleAllRuns(next, textStyle)
       }
-      case 'insert_table': {
-        if (!op.table || !Array.isArray(op.table.rows)) throw new Error('insert_table: table.rows обязателен')
-        applied.push('insert_table: ' + insertAt(spec.content, op.after, [{ type: 'table', ...op.table }], 'insert_table'))
-        break
+      if (next !== before) {
+        ctx.setDoc(X.splice(ctx.docXml, t.start, t.end, next))
+        changed++
       }
-      case 'add_image': {
-        if (!op.image) throw new Error('add_image: image обязателен')
-        applied.push('add_image: ' + insertAt(spec.content, op.after, [{ type: 'image', ...op.image }], 'add_image'))
-        break
+    }
+    ctx.applied.push('format: изменено ' + changed + ' блок(ов) из ' + targets.length)
+  },
+
+  style_text(ctx, op) {
+    const block = resolveTarget(ctx, op.target)
+    if (!op.find) throw new Error('style_text: find обязателен')
+    if (!op.style || typeof op.style !== 'object') throw new Error('style_text: style обязателен (bold, italic, underline, strike, size, font, color, highlight, superscript, subscript)')
+    const slices = block.type === 'table'
+      ? X.elements(ctx.docXml.slice(block.start, block.end), 'w:p').map(p => ({ start: block.start + p.start, end: block.start + p.end }))
+      : [{ start: block.start, end: block.end }]
+    let count = 0
+    let precise = true
+    for (const s of slices.sort((a, b) => b.start - a.start)) {
+      const slice = ctx.docXml.slice(s.start, s.end)
+      const r = O.styleRuns(slice, String(op.find), op.style, op.all !== false)
+      if (r.count) {
+        ctx.setDoc(X.splice(ctx.docXml, s.start, s.end, r.xml))
+        count += r.count
+        precise = precise && r.precise
       }
-      case 'add_header': {
-        if (!Array.isArray(op.blocks)) throw new Error('add_header: blocks обязателен')
-        spec.header = { blocks: op.blocks }
-        applied.push('add_header: ' + op.blocks.length + ' блоков')
-        break
-      }
-      case 'add_footer': {
-        if (!Array.isArray(op.blocks)) throw new Error('add_footer: blocks обязателен')
-        spec.footer = { blocks: op.blocks, ...(op.pageNumber ? { pageNumber: op.pageNumber } : {}) }
-        applied.push('add_footer: ' + op.blocks.length + ' блоков' + (op.pageNumber ? ' + номер страницы' : ''))
-        break
-      }
-      case 'delete_block': {
-        checkIndex(spec.content, op.index, 'delete_block')
-        const removed = spec.content.splice(op.index, 1)
-        applied.push('delete_block: ' + op.index + ' (' + removed[0].type + ')')
-        break
-      }
-      case 'patch_document': {
-        if (!Array.isArray(op.content)) throw new Error('patch_document: content обязателен')
-        spec.content = op.content
-        applied.push('patch_document: ' + op.content.length + ' блоков')
-        break
-      }
-      case 'set_page': {
-        if (!op.page || typeof op.page !== 'object') throw new Error('set_page: page (объект) обязателен')
-        spec.page = spec.page || {}
-        mergePage(spec.page, op.page)
-        applied.push('set_page: ' + Object.keys(op.page).join(', '))
-        break
-      }
-      case 'add_watermark': {
-        if (!op.text) throw new Error('add_watermark: text обязателен')
-        spec.page = spec.page || {}
-        spec.page.watermark = {
-          text: op.text,
-          ...(op.color ? { color: op.color } : {}),
-          ...(op.opacity != null ? { opacity: op.opacity } : {}),
-          ...(op.diagonal != null ? { diagonal: op.diagonal } : {}),
+    }
+    if (!count) {
+      ctx.applied.push('style_text "' + op.find + '": не найдено в блоке ' + block.id)
+      return
+    }
+    if (!precise) ctx.warn('Фрагмент "' + op.find + '" разбит на несколько элементов оформления — стиль применён к затронутым фрагментам целиком')
+    ctx.applied.push('style_text "' + op.find + '" в ' + block.id + ': применено к ' + count + ' вхождению(ям)')
+  },
+
+  table_add_row(ctx, op) {
+    const block = requireTable(ctx, op.target)
+    const slice = ctx.docXml.slice(block.start, block.end)
+    const res = O.addTableRow(slice, op.cells || [], op.at)
+    ctx.setDoc(X.splice(ctx.docXml, block.start, block.end, res.xml))
+    ctx.applied.push('table_add_row: таблица ' + block.id + ', строка вставлена на позицию ' + res.at)
+  },
+
+  table_set_cell(ctx, op) {
+    const block = requireTable(ctx, op.target)
+    if (op.row == null || op.col == null) throw new Error('table_set_cell: row и col обязательны (нумерация с 0)')
+    const slice = ctx.docXml.slice(block.start, block.end)
+    const next = O.cellTextAt(slice, Number(op.row), Number(op.col), String(op.text == null ? '' : op.text))
+    if (next !== slice) {
+      ctx.setDoc(X.splice(ctx.docXml, block.start, block.end, next))
+      ctx.applied.push('table_set_cell: таблица ' + block.id + ' [' + op.row + ',' + op.col + '] = "' + String(op.text ?? '').slice(0, 40) + '"')
+    } else {
+      ctx.applied.push('table_set_cell: значение уже совпадает')
+    }
+  },
+
+  table_delete_row(ctx, op) {
+    const block = requireTable(ctx, op.target)
+    if (op.row == null) throw new Error('table_delete_row: row обязателен')
+    const slice = ctx.docXml.slice(block.start, block.end)
+    const next = O.deleteTableRow(slice, Number(op.row))
+    ctx.setDoc(X.splice(ctx.docXml, block.start, block.end, next))
+    ctx.applied.push('table_delete_row: таблица ' + block.id + ', строка ' + op.row + ' удалена')
+  },
+
+  table_merge(ctx, op) {
+    const block = requireTable(ctx, op.target)
+    const range = parseTableRange(op.range)
+    const slice = ctx.docXml.slice(block.start, block.end)
+    const next = O.mergeCells(slice, range.r1, range.c1, range.r2, range.c2)
+    ctx.setDoc(X.splice(ctx.docXml, block.start, block.end, next))
+    ctx.applied.push('table_merge: таблица ' + block.id + ', диапазон ' + op.range)
+  },
+
+  page(ctx, op) {
+    const scan = ctx.getScan()
+    const patch = {}
+    for (const k of ['size', 'orientation', 'margins', 'columns', 'differentFirstPage']) if (op[k] !== undefined) patch[k] = op[k]
+    if (!Object.keys(patch).length) throw new Error('page: нужен один из параметров size/orientation/margins/columns/differentFirstPage')
+    if (scan.sectPr) {
+      const next = O.applyPageProps(scan.sectPr.xml, patch)
+      ctx.setDoc(X.splice(ctx.docXml, scan.sectPr.start, scan.sectPr.end, next))
+    } else {
+      const base = '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="850" w:bottom="1134" w:left="1701" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>'
+      const next = O.applyPageProps(base, patch)
+      ctx.setDoc(X.splice(ctx.docXml, scan.bodyEnd, scan.bodyEnd, next))
+    }
+    ctx.applied.push('page: ' + Object.keys(patch).join(', '))
+  },
+
+  header_footer(ctx, op) {
+    const kind = op.which === 'footer' ? 'footer' : 'header'
+    if (op.text === undefined && op.pageNumber === undefined) throw new Error('header_footer: нужен text или pageNumber')
+    const scan = ctx.getScan()
+    const sect = scan.sectPr ? scan.sectPr.xml : ''
+    const hf = O.ensureHeaderFooterPart(ctx.pkg, sect, kind)
+    let partXml = hf.xml
+    if (op.text !== undefined) partXml = O.setPartText(partXml, String(op.text))
+    if (op.pageNumber) {
+      const align = typeof op.pageNumber === 'string' ? (PAGE_FIELD_ALIGN[op.pageNumber] || 'center') : 'center'
+      partXml = O.addPageNumberField(partXml, align)
+    }
+    ctx.pkg.set(hf.part, partXml)
+    ctx.pkgDirty = true
+    if (hf.newSectXml) {
+      const at = scan.sectPr || { start: scan.bodyEnd, end: scan.bodyEnd }
+      ctx.setDoc(X.splice(ctx.docXml, at.start, at.end, hf.newSectXml))
+    }
+    ctx.applied.push(kind + ': ' + (hf.created ? 'создан ' + hf.part : 'обновлён ' + hf.part)
+      + (op.text !== undefined ? ', текст задан' : '') + (op.pageNumber ? ', номер страницы добавлен' : ''))
+  },
+
+  watermark(ctx, op) {
+    if (!op.text) throw new Error('watermark: text обязателен')
+    const scan = ctx.getScan()
+    const { watermarkXml } = require('./media')
+    const hf = O.ensureHeaderFooterPart(ctx.pkg, scan.sectPr ? scan.sectPr.xml : '', 'header')
+    const wmXml = watermarkXml(String(op.text), { color: op.color, opacity: op.opacity, diagonal: op.diagonal })
+    const openEnd = hf.xml.indexOf('>') + 1
+    ctx.pkg.set(hf.part, X.splice(hf.xml, openEnd, openEnd, wmXml))
+    ctx.pkgDirty = true
+    if (hf.newSectXml) {
+      const at = scan.sectPr || { start: scan.bodyEnd, end: scan.bodyEnd }
+      ctx.setDoc(X.splice(ctx.docXml, at.start, at.end, hf.newSectXml))
+    }
+    ctx.applied.push('watermark: "' + op.text + '" → ' + hf.part)
+  },
+
+  remove_watermark(ctx, op) {
+    const docRels = ctx.pkg.rels('word/document.xml')
+    let removed = 0
+    for (const rel of docRels) {
+      if (!/\/header$/.test(rel.type)) continue
+      const part = Package.resolveTarget('word/document.xml', rel.target)
+      const xml = ctx.pkg.text(part)
+      if (!xml || !xml.includes('PowerPlusWaterMarkObject')) continue
+      let next = xml
+      for (const p of X.elements(next, 'w:p')) {
+        if (p.xml.includes('PowerPlusWaterMarkObject')) {
+          next = X.cut(next, p.start, p.end)
+          removed++
         }
-        applied.push('add_watermark: "' + op.text + '"')
-        break
       }
-      case 'remove_watermark': {
-        if (spec.page) delete spec.page.watermark
-        applied.push('remove_watermark')
-        break
+      ctx.pkg.set(part, next)
+      ctx.pkgDirty = true
+    }
+    ctx.applied.push('remove_watermark: ' + (removed ? 'удалено ' + removed : 'водяной знак не найден'))
+  },
+
+  typography(ctx, op) {
+    const scan = ctx.getScan()
+    let changed = 0
+    // красная строка для обычных абзацев текста
+    if (op.firstLineIndent !== undefined) {
+      const v = op.firstLineIndent
+      const cm = (v === 'off' || v === false) ? 0 : (v === 'on' || v === true || v === 'auto') ? 1.25 : Number(v)
+      if (!Number.isFinite(cm)) throw new Error('typography: firstLineIndent — число (см), "on" (1.25 см) или "off"')
+      const twips = Math.round(cm * 567)
+      const targets = scan.blocks.filter(b => b.type === 'paragraph' && !b.hasMath && !b.images)
+      for (const b of targets.slice().sort((a, c) => c.start - a.start)) {
+        const slice = ctx.docXml.slice(b.start, b.end)
+        if (/<w:numPr>/.test(slice)) continue // списки не трогаем
+        const next = O.applyParagraphProps(slice, { indent: { firstLine: twips } })
+        if (next !== slice) { ctx.setDoc(X.splice(ctx.docXml, b.start, b.end, next)); changed++ }
       }
-      case 'set_typography': {
-        const keys = ['firstLineIndent', 'compactLists', 'smartBreaks'].filter((k) => op[k] !== undefined)
-        if (!keys.length) throw new Error('set_typography: нужен firstLineIndent | compactLists | smartBreaks')
-        spec.page = spec.page || {}
-        for (const k of keys) spec.page[k] = op[k]
-        applied.push('set_typography: ' + keys.join(', '))
-        break
-      }
-      case 'insert_at': {
-        if (!Array.isArray(op.blocks) || !op.blocks.length) throw new Error('insert_at: blocks обязателен')
-        const idx = op.index
-        if (!Number.isInteger(idx) || idx < 0 || idx > spec.content.length) {
-          throw new Error('insert_at: индекс ' + idx + ' вне диапазона 0..' + spec.content.length)
-        }
-        if (idx === spec.content.length) spec.content.push(...op.blocks)
-        else spec.content.splice(idx, 0, ...op.blocks)
-        applied.push('insert_at: ' + op.blocks.length + ' блок(ов) перед ' + idx)
-        break
-      }
-      case 'replace_block': {
-        if (!op.block || !op.block.type) throw new Error('replace_block: block (с type) обязателен')
-        checkIndex(spec.content, op.index, 'replace_block')
-        spec.content[op.index] = op.block
-        applied.push('replace_block: ' + op.index + ' → ' + op.block.type)
-        break
-      }
-      case 'move_block': {
-        checkIndex(spec.content, op.from, 'move_block (from)')
-        const to = op.to
-        if (!Number.isInteger(to) || to < 0 || to > spec.content.length - 1) {
-          throw new Error('move_block: to ' + to + ' вне диапазона 0..' + (spec.content.length - 1))
-        }
-        const [item] = spec.content.splice(op.from, 1)
-        spec.content.splice(to, 0, item)
-        applied.push('move_block: ' + op.from + ' → ' + to)
-        break
-      }
-      case 'remove_header': {
-        delete spec.header
-        applied.push('remove_header')
-        break
-      }
-      case 'remove_footer': {
-        delete spec.footer
-        applied.push('remove_footer')
-        break
-      }
-      case 'find_text': {
-        if (!op.find) throw new Error('find_text: find обязателен')
-        const needle = String(op.find)
-        const results = []
-        spec.content.forEach((block, idx) => {
-          const text = collectBlockText(block)
-          if (text && text.includes(needle)) {
-            results.push({ index: idx, type: block.type, preview: text.replace(/\s+/g, ' ').trim().substring(0, 80) })
-          }
-        })
-        applied.push(
-          'find_text "' + needle + '": ' + results.length + ' совпадений ' + JSON.stringify(results),
-        )
-        break
-      }
-      case 'set_run_style': {
-        checkIndex(spec.content, op.index, 'set_run_style')
-        const b = spec.content[op.index]
-        if (b.type !== 'paragraph' && b.type !== 'heading') {
-          throw new Error('set_run_style: блок ' + op.index + ' имеет тип ' + b.type + ' (нужен paragraph/heading)')
-        }
-        // Плоский текст → runs, чтобы можно было стилизовать фрагмент
-        if (!Array.isArray(b.runs) && b.text != null) {
-          b.runs = [{ text: String(b.text) }]
-          delete b.text
-        }
-        if (!Array.isArray(b.runs)) b.runs = []
-        if (op.find) {
-          const needle = String(op.find)
-          let found = false
-          const newRuns = []
-          for (const run of b.runs) {
-            if (!found && run && typeof run.text === 'string' && run.text.includes(needle)) {
-              const parts = run.text.split(needle)
-              const base = { ...run }
-              delete base.style
-              if (parts[0]) newRuns.push({ ...base, text: parts[0] })
-              newRuns.push({ ...base, text: needle, style: { ...(run.style || {}), ...(op.style || {}) } })
-              if (parts[1]) newRuns.push({ ...base, text: parts.slice(1).join(needle) })
-              found = true
+    }
+    // заголовки не отрываются от текста; строки таблиц не рвутся между страницами
+    if (op.smartBreaks !== undefined) {
+      const on = !!op.smartBreaks
+      const scan2 = O.scanBody(ctx.docXml)
+      for (const b of scan2.blocks.slice().sort((a, c) => c.start - a.start)) {
+        const slice = ctx.docXml.slice(b.start, b.end)
+        let next = slice
+        if (b.type === 'heading') {
+          next = O.applyParagraphProps(slice, { keepNext: on })
+        } else if (b.type === 'table') {
+          for (const tr of X.elements(next, 'w:tr')) {
+            if (on) {
+              if (/<w:cantSplit\b/.test(tr.xml)) continue
+              const at = tr.xml.indexOf('>') + 1
+              const patched = X.splice(tr.xml, at, at, '<w:trPr><w:cantSplit/></w:trPr>')
+              next = X.splice(next, tr.start, tr.end, patched)
             } else {
-              newRuns.push(run)
+              const trPr = X.elements(tr.xml, 'w:trPr')[0]
+              if (!trPr) continue
+              const cs = X.elements(trPr.xml, 'w:cantSplit')[0]
+              if (!cs) continue
+              next = X.splice(next, tr.start, tr.end, X.splice(tr.xml, trPr.start, trPr.end, X.cut(trPr.xml, cs.start, cs.end)))
             }
           }
-          if (found) b.runs = newRuns
-          applied.push('set_run_style: ' + (found ? 'применён к "' + needle + '" в блоке ' + op.index : 'текст "' + needle + '" не найден в блоке ' + op.index))
-        } else {
-          for (const run of b.runs) {
-            if (run && typeof run === 'object') run.style = { ...(run.style || {}), ...(op.style || {}) }
-          }
-          applied.push('set_run_style: все runs блока ' + op.index)
         }
-        break
+        if (next !== slice) { ctx.setDoc(X.splice(ctx.docXml, b.start, b.end, next)); changed++ }
       }
-      case 'add_table_row': {
-        checkIndex(spec.content, op.index, 'add_table_row')
-        const b = spec.content[op.index]
-        if (b.type !== 'table') throw new Error('add_table_row: блок ' + op.index + ' имеет тип ' + b.type + ' (нужен table)')
-        if (!Array.isArray(b.rows)) b.rows = []
-        const newRow = Array.isArray(op.cells)
-          ? op.cells.map((c) => (c && typeof c === 'object' ? c : { text: String(c ?? '') }))
-          : []
-        if (op.at != null) {
-          if (!Number.isInteger(op.at) || op.at < 0 || op.at > b.rows.length) {
-            throw new Error('add_table_row: at ' + op.at + ' вне диапазона 0..' + b.rows.length)
-          }
-          b.rows.splice(op.at, 0, newRow)
-          applied.push('add_table_row: строка вставлена в таблицу ' + op.index + ' на позицию ' + op.at)
-        } else {
-          b.rows.push(newRow)
-          applied.push('add_table_row: строка добавлена в таблицу ' + op.index)
-        }
-        break
-      }
-      case 'delete_table_row': {
-        checkIndex(spec.content, op.index, 'delete_table_row')
-        const b = spec.content[op.index]
-        if (b.type !== 'table') throw new Error('delete_table_row: блок ' + op.index + ' имеет тип ' + b.type + ' (нужен table)')
-        if (op.row == null) throw new Error('delete_table_row: row обязателен')
-        if (!Array.isArray(b.rows) || op.row < 0 || op.row >= b.rows.length) {
-          throw new Error('delete_table_row: row ' + op.row + ' вне диапазона 0..' + ((b.rows || []).length - 1))
-        }
-        b.rows.splice(op.row, 1)
-        applied.push('delete_table_row: строка ' + op.row + ' удалена из таблицы ' + op.index)
-        break
-      }
-      case 'merge_cells': {
-        checkIndex(spec.content, op.index, 'merge_cells')
-        const b = spec.content[op.index]
-        if (b.type !== 'table') throw new Error('merge_cells: блок ' + op.index + ' имеет тип ' + b.type + ' (нужен table)')
-        if (!op.range) throw new Error('merge_cells: range обязателен (например "A1:B2")')
-        if (!Array.isArray(b.merged)) b.merged = []
-        if (!b.merged.includes(op.range)) b.merged.push(op.range)
-        applied.push('merge_cells: ' + op.range + ' в таблице ' + op.index)
-        break
-      }
-      case 'insert_list': {
-        if (!Array.isArray(op.items) || !op.items.length) throw new Error('insert_list: items обязателен')
-        const listBlock = {
-          type: 'list',
-          ordered: !!op.ordered,
-          items: op.items.map((item) => (item && typeof item === 'object' ? item : { text: String(item ?? '') })),
-        }
-        applied.push('insert_list: ' + insertAt(spec.content, op.after, [listBlock], 'insert_list'))
-        break
-      }
-      case 'insert_math': {
-        if (!op.latex) throw new Error('insert_math: latex обязателен')
-        const mathBlock = { type: 'math', latex: String(op.latex), display: op.display !== false }
-        applied.push('insert_math: ' + insertAt(spec.content, op.after, [mathBlock], 'insert_math'))
-        break
-      }
-      default:
-        throw new Error(
-          'Неизвестная операция: ' + JSON.stringify(name) +
-          '. Доступно: append_blocks, insert_after, insert_at, replace_text, find_text, set_style, set_run_style, insert_table, add_table_row, delete_table_row, merge_cells, insert_list, insert_math, add_image, add_header, add_footer, delete_block, replace_block, move_block, patch_document, set_page, add_watermark, remove_watermark, set_typography, remove_header, remove_footer',
-        )
+    }
+    ctx.applied.push('typography: изменено ' + changed + ' блок(ов)' + (op.compactLists !== undefined ? ' (compactLists влияет только на word_create)' : ''))
+  },
+}
+
+function requireTable(ctx, id) {
+  const b = resolveTarget(ctx, id)
+  if (b.type !== 'table') throw new Error('Блок ' + id + ' — не таблица (' + b.type + '). Идентификатор таблицы выглядит как tbl3-1a2b')
+  return b
+}
+
+/** "A1:B2" → { r1, c1, r2, c2 } (нумерация строк и столбцов с 0). */
+function parseTableRange(range) {
+  const m = /^([A-Za-z]+)(\d+):([A-Za-z]+)(\d+)$/.exec(String(range || '').trim())
+  if (!m) throw new Error('range: ожидается вида "A1:B2"')
+  const col = (s) => { let n = 0; for (const ch of s.toUpperCase()) n = n * 26 + (ch.charCodeAt(0) - 64); return n - 1 }
+  const c1 = col(m[1]); const r1 = Number(m[2]) - 1
+  const c2 = col(m[3]); const r2 = Number(m[4]) - 1
+  if (c2 < c1 || r2 < r1) throw new Error('range: конец диапазона должен быть правее и ниже начала')
+  return { r1, c1, r2, c2 }
+}
+
+const OP_NAMES = Object.keys(OPS)
+
+/**
+ * Применить операции к .docx.
+ * @param {string} path
+ * @param {object[]} ops
+ * @param {object} [opts] { dryRun, keepVersions, historyRoot, fragCtx, requireBackup }
+ * @returns {Promise<object>} отчёт { applied, warnings, changed, version, backup, blockCount }
+ */
+async function applyOps(path, ops, opts) {
+  if (!Array.isArray(ops) || !ops.length) throw new Error('ops (массив операций) обязателен')
+  opts = opts || {}
+  for (const op of ops) {
+    if (!op || !op.op) throw new Error('У операции не указан op. Доступно: ' + OP_NAMES.join(', '))
+    if (!OPS[op.op]) throw new Error('Неизвестная операция: ' + op.op + '. Доступно: ' + OP_NAMES.join(', '))
+  }
+  const buffer = fs.readFileSync(path)
+  const version = safefile.versionOf(buffer)
+  const fresh = await docstate.check(path, version)
+  if (!fresh.fresh) {
+    throw new Error('Документ изменён после последнего чтения (версия ' + fresh.recorded + ' → ' + version + '). Перечитай его через word_read и повтори правки с актуальными id.')
+  }
+
+  const pkg = Package.fromBuffer(buffer)
+  const docXml = pkg.text('word/document.xml')
+  if (!docXml) throw new Error('В файле нет word/document.xml — это не .docx: ' + path)
+  const ctx = makeCtx(path, pkg, docXml, opts)
+  const recorded = await docstate.current(path)
+  if (recorded && recorded.aliases && typeof recorded.aliases === 'object') {
+    for (const [k, v] of Object.entries(recorded.aliases)) {
+      if (v && Number.isInteger(v.index) && typeof v.type === 'string') ctx.aliases.set(k, v)
     }
   }
 
-  const built = await buildDocument(spec, makeCtx(defaults))
-  backupFile(path) // .bak перед перезаписью (best-effort)
-  fs.writeFileSync(path, built.buffer)
-  return { stats: built.stats, outline: built.outline, applied }
+  for (const op of ops) {
+    const before = ctx.getScan().blocks
+    const xmlBefore = ctx.docXml
+    await OPS[op.op](ctx, op)
+    if (ctx.docXml !== xmlBefore) updateAliases(ctx, before, O.scanBody(ctx.docXml).blocks)
+  }
+
+  const changed = ctx.dirty || ctx.pkgDirty
+  const report = {
+    changed,
+    applied: ctx.applied,
+    warnings: ctx.warnings,
+    version: null,
+    backup: null,
+    blockCount: null,
+  }
+  if (!changed) {
+    // P0: нулевые изменения не перезаписывают файл
+    report.version = version
+    report.blockCount = ctx.getScan().blocks.length
+    return report
+  }
+
+  pkg.set('word/document.xml', ctx.docXml)
+  const out = pkg.toBuffer()
+  if (opts.dryRun) {
+    report.version = safefile.versionOf(out)
+    report.blockCount = O.scanBody(ctx.docXml).blocks.length
+    report.dryRun = true
+    return report
+  }
+  const committed = safefile.commit(path, out, { keepVersions: opts.keepVersions, historyRoot: opts.historyRoot, requireBackup: opts.requireBackup })
+  const aliases = {}
+  for (const [k, v] of ctx.aliases) aliases[k] = v
+  await docstate.record(path, committed.version, { kind: 'word', aliases })
+  const scan = O.scanBody(ctx.docXml)
+  report.version = committed.version
+  report.backup = committed.backup
+  report.blockCount = scan.blocks.length
+  for (const w of committed.warnings) ctx.warn(w)
+  report.warnings = ctx.warnings
+  report.outline = scan.blocks.filter(b => b.type === 'heading').map(b => ({ level: b.heading, text: b.text.slice(0, 120), id: b.id }))
+  return report
 }
 
-module.exports = { applyOps }
+module.exports = { applyOps, OP_NAMES, parseTableRange, OPS }

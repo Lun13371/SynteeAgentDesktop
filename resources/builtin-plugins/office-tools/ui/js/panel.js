@@ -6,6 +6,7 @@
     if (window.OT && window.OT.actions) window.OT.actions.init()
     if (window.OT && window.OT.recent) window.OT.recent.init()
     if (window.OT && window.OT.preview) window.OT.preview.init()
+    if (window.OT && window.OT.history) window.OT.history.init()
     if (window.OT && window.OT.settings) window.OT.settings.init()
   }
 

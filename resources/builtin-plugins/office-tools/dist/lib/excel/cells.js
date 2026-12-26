@@ -74,6 +74,11 @@ function specValueToCell(cellSpec) {
   return v === undefined ? null : v
 }
 
+function errorText(e) {
+  const s = String(e == null ? '' : e)
+  return s.startsWith('#') ? s : '#' + s
+}
+
 /** exceljs cell.value → простое значение (для values-режима) */
 function cellToPlainValue(cell) {
   if (!cell || cell.value === null || cell.value === undefined) return null
@@ -87,7 +92,7 @@ function cellToPlainValue(cell) {
     if (v.richText) return v.richText.map((r) => r.text).join('')
     if (v.formula) return v.result !== undefined && v.result !== null ? v.result : null
     if (v.sharedFormula) return v.result !== undefined && v.result !== null ? v.result : null
-    if (v.error) return '#' + v.error
+    if (v.error) return errorText(v.error)
     if (v.hyperlink) return v.text || v.hyperlink
   }
   return v
@@ -102,10 +107,20 @@ function cellToFormula(cell) {
   return null
 }
 
-/** exceljs cell.value → значение для full-спеки (value или formula) */
+/** exceljs cell.value → значение для full-спеки (value или formula + кэш result) */
 function cellToSpecValue(cell) {
   const f = cellToFormula(cell)
-  if (f) return { formula: f }
+  if (f) {
+    const res = cell.value ? cell.value.result : undefined
+    if (res === undefined || res === null) return { formula: f }
+    if (res instanceof Date) return { formula: f, value: res.toISOString().slice(0, 10) }
+    if (typeof res === 'object') {
+      if (res.error) return { formula: f, value: errorText(res.error) }
+      if (res.richText) return { formula: f, value: res.richText.map((r) => r.text).join('') }
+      return { formula: f }
+    }
+    return { formula: f, value: res }
+  }
   const v = cell.value
   if (v instanceof Date) {
     return { value: v.toISOString().slice(0, 10) }
@@ -113,7 +128,7 @@ function cellToSpecValue(cell) {
   if (v && typeof v === 'object') {
     if (v.richText) return { value: v.richText.map((r) => r.text).join('') }
     if (v.hyperlink) return { value: v.text || v.hyperlink, hyperlink: v.hyperlink }
-    if (v.error) return { value: '#' + v.error }
+    if (v.error) return { value: errorText(v.error) }
   }
   return { value: v === undefined ? null : v }
 }

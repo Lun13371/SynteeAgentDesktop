@@ -125,4 +125,32 @@ async function saveAs(srcPath, outPath, format) {
   return outPath
 }
 
-module.exports = { openBook, exportPdf, addChart, saveAs }
+/**
+ * Пересчитать все формулы книги реальным Excel и сохранить кэш значений.
+ * Нужно после правки формул: OOXML-правка не вычисляет значения.
+ */
+async function recalcBook(filePath) {
+  const ps = [
+    "$ErrorActionPreference = 'Stop'",
+    'try {',
+    "  $excel = New-Object -ComObject Excel.Application",
+    '  $excel.Visible = $false',
+    '  $excel.DisplayAlerts = $false',
+    "  $wb = $excel.Workbooks.Open('" + q(filePath) + "')",
+    '  $excel.CalculateFullRebuild()',
+    '  $wb.Save()',
+    '  $wb.Close($true)',
+    '  $excel.Quit()',
+    "  Write-Output 'OK'",
+    '} catch {',
+    "  Write-Output ('ERR: ' + $_.Exception.Message)",
+    '  try { $excel.Quit() } catch {}',
+    '  exit 1',
+    '}',
+  ].join('\n')
+  const r = await runPs(ps, { timeoutMs: 120000 })
+  assertOk(r, 'Excel recalc')
+  return true
+}
+
+module.exports = { openBook, exportPdf, addChart, saveAs, recalcBook }

@@ -22,6 +22,7 @@
     var pm = s.pageMargins === 'word' || s.pageMargins === 'custom' ? s.pageMargins : 'gost'
     var cm = s.customMargins || {}
     var fli = s.firstLineIndent === 'on' || s.firstLineIndent === 'off' ? s.firstLineIndent : 'auto'
+    var eng = s.engine === 'ooxml' || s.engine === 'com' ? s.engine : 'auto'
     var cmShown = pm === 'custom' ? '' : ' style="display:none"'
     root.innerHTML =
       '<div class="ot-settings">'
@@ -81,6 +82,21 @@
       + '<label class="ot-check"><input type="checkbox" id="ot-smart-breaks"'
       + (s.smartBreaks !== false ? ' checked' : '')
       + '><span>Не отрывать заголовки от текста</span></label>'
+      + '</div>'
+      // --- Правка существующих документов (2.0) ---
+      + '<div class="ot-set-row">'
+      + '<div class="ot-set-label">Движок правок Word</div>'
+      + '<select class="ot-num" id="ot-engine">'
+      + '<option value="auto"' + (eng === 'auto' ? ' selected' : '') + '>Авто (точечная правка XML)</option>'
+      + '<option value="ooxml"' + (eng === 'ooxml' ? ' selected' : '') + '>Только XML (без MS Office)</option>'
+      + '<option value="com"' + (eng === 'com' ? ' selected' : '') + '>Через установленный Word (COM)</option>'
+      + '</select>'
+      + '<div class="ot-set-hint">COM нужен для колонтитулов, сносок и надписей; требует установленный Word</div>'
+      + '</div>'
+      + '<div class="ot-set-row">'
+      + '<div class="ot-set-label">Хранить версий в истории</div>'
+      + '<input type="number" class="ot-num" id="ot-history-keep" min="1" max="50" value="'
+      + (Number(s.historyKeep) || 10) + '">'
       + '</div>'
       + '<div class="ot-error" id="ot-settings-err" style="display:none"></div>'
       + '</div>'
@@ -154,6 +170,18 @@
 
     document.getElementById('ot-smart-breaks').addEventListener('change', function () {
       save({ smartBreaks: this.checked })
+    })
+
+    document.getElementById('ot-engine').addEventListener('change', function () {
+      save({ engine: this.value })
+    })
+
+    document.getElementById('ot-history-keep').addEventListener('change', function () {
+      var n = parseInt(this.value, 10)
+      if (isNaN(n) || n < 1) n = 1
+      if (n > 50) n = 50
+      this.value = n
+      save({ historyKeep: n })
     })
   }
 
