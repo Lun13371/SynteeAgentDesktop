@@ -88,42 +88,59 @@ function compareVersions(a: string, b: string): number {
 
 /** Перезаливает один builtin-плагин из репозитория в {userData}/plugins,
  *  сохраняя рантайм-состояние (node_modules, маркеры зависимостей, кэш).
- * Используется dev-режимом hot reload: правка исходника в
- * resources/builtin-plugins → синк → перезапуск плагина с новым кодом.
- * Данные плагина не страдают — storage лежит в plugins-data/. */
+ *  Используется dev-режимом hot reload: правка исходника в
+ *  resources/builtin-plugins → синк → перезапуск плагина с новым кодом.
+ *  Данные плагина не страдают — storage лежит в plugins-data/.
+ *
+ *  Порядок важен: раньше папка плагина удалялась ДО копирования, и сбой
+ *  копирования (файл занят антивирусом/индексатором, гонка двух reload)
+ *  оставлял копию без dist/ — плагин падал при старте и не поднимался
+ *  («Плагин не запущен»). Теперь новая копия сначала собирается рядом,
+ *  старые исходники уводятся в резерв, и только потом ставятся новые;
+ *  при любом сбое прежний код возвращается на место. */
 export function syncBuiltinPluginDir(srcDir: string, targetDir: string): boolean {
+  const staging = targetDir + '.resync-new'
+  const backup = targetDir + '.resync-old'
+  const moved: string[] = []
+  const placed: string[] = []
   try {
-    // Спасаем рантайм-состояние: выносим во временные папки-соседи.
-    const saved: Array<{ tmp: string; dest: string }> = []
-    for (const name of RESYNC_PRESERVED) {
-      const dest = join(targetDir, name)
-      if (!existsSync(dest)) continue
-      const tmp = targetDir + '.' + name + '.resync-tmp'
-      try {
-        rmSync(tmp, { recursive: true, force: true })
-        renameSync(dest, tmp)
-        saved.push({ tmp, dest })
-      } catch {
-        /* не смогли вынести — просто потеряем с остальной папкой */
-      }
+    // 1. Собираем новую копию исходников рядом (targetDir не трогаем).
+    rmSync(staging, { recursive: true, force: true })
+    cpPluginSources(srcDir, staging)
+    if (!existsSync(join(staging, 'plugin.json'))) throw new Error('в источнике нет plugin.json')
+
+    if (!existsSync(targetDir)) mkdirSync(targetDir, { recursive: true })
+
+    // 2. Старые исходники — в резерв (node_modules/cache/.deps.json остаются на месте).
+    rmSync(backup, { recursive: true, force: true })
+    mkdirSync(backup, { recursive: true })
+    for (const name of readdirSync(targetDir)) {
+      if (RESYNC_PRESERVED.includes(name)) continue
+      renameSync(join(targetDir, name), join(backup, name))
+      moved.push(name)
     }
-    try {
-      rmSync(targetDir, { recursive: true, force: true })
-      cpPluginSources(srcDir, targetDir)
-    } finally {
-      // Возвращаем сохранённое поверх свежих исходников.
-      for (const { tmp, dest } of saved) {
-        try {
-          rmSync(dest, { recursive: true, force: true })
-          renameSync(tmp, dest)
-        } catch {
-          /* ignore */
-        }
-      }
+
+    // 3. Новые исходники на место.
+    for (const name of readdirSync(staging)) {
+      renameSync(join(staging, name), join(targetDir, name))
+      placed.push(name)
     }
+    if (!existsSync(join(targetDir, 'plugin.json'))) throw new Error('после переноса нет plugin.json')
+
+    rmSync(staging, { recursive: true, force: true })
+    rmSync(backup, { recursive: true, force: true })
     return true
   } catch (e) {
     console.warn(`[plugins] builtin resync failed: ${srcDir}:`, (e as Error).message)
+    // Откат: убираем то, что успели поставить, и возвращаем прежний код.
+    for (const name of placed) {
+      try { rmSync(join(targetDir, name), { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+    for (const name of moved) {
+      try { renameSync(join(backup, name), join(targetDir, name)) } catch { /* ignore */ }
+    }
+    try { rmSync(staging, { recursive: true, force: true }) } catch { /* ignore */ }
+    try { rmSync(backup, { recursive: true, force: true }) } catch { /* ignore */ }
     return false
   }
 }

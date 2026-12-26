@@ -272,6 +272,8 @@ export class PluginManager {
   private schedulerJobs = new Map<string, Map<string, SchedulerJob>>()
   /** Hot reload: pluginId → вотчеры entry/plugin.json (разработка плагинов). */
   private hotReloadWatchers = new Map<string, { watchers: FSWatcher[]; timer: NodeJS.Timeout | null }>()
+  /** Hot reload: pluginId → хвост очереди перезагрузок (см. reload()). */
+  private reloadChains = new Map<string, Promise<void>>()
   /** Общий минутный тикер для cron-джоб (создаётся лениво). */
   private cronTicker: NodeJS.Timeout | null = null
   /** Глобальные шорткаты: pluginId → Set<accelerator>. */
@@ -830,11 +832,11 @@ export class PluginManager {
         // поднимет и упавший — удобнее для разработки).
         if (this.getState(pluginId).enabled === false) return
         console.log(`[plugins] hot reload: ${pluginId} (изменён ${label})`)
-        // Dev/builtin: перезаливаем копию из репозитория ДО reload —
-        // reload загрузит уже новый код. (События от перезаливки самой
-        // копии в {userData} отменяются вместе с этим вотчером в stop().)
-        try { opts?.onBeforeReload?.() } catch { /* ignore */ }
-        void this.reload(pluginId).catch(err => {
+        // Dev/builtin: перезаливка копии из репозитория идёт ВНУТРИ очереди
+        // reload (после stop, до start) — так синк не пересекается со стартом
+        // процесса, а события от перезаливки копии в {userData} отменяются
+        // вместе с этим вотчером в stop().
+        void this.reload(pluginId, () => { try { opts?.onBeforeReload?.() } catch { /* ignore */ } }).catch(err => {
           console.warn(`[plugins] hot reload ${pluginId} не удался:`, (err as Error).message)
         })
       }, 800)
@@ -979,11 +981,27 @@ export class PluginManager {
     }
   }
 
-  /** Hot reload: stop + start. */
-  async reload(pluginId: string): Promise<void> {
+  /** Hot reload: stop + start.
+   *  Перезагрузки одного плагина идут строго по очереди: два параллельных
+   *  reload (пачка правок в dist/ → несколько событий вотчера) успевали
+   *  перезалить копию плагина и запустить его одновременно — копия оставалась
+   *  без кода, и плагин больше не поднимался.
+   *  beforeStart выполняется внутри очереди (перезаливка копии из репозитория),
+   *  чтобы синк не шёл параллельно со стартом процесса. */
+  reload(pluginId: string, beforeStart?: () => void): Promise<void> {
+    const prev = this.reloadChains.get(pluginId) ?? Promise.resolve()
+    const next = prev.then(() => this.doReload(pluginId, beforeStart), () => this.doReload(pluginId, beforeStart))
+    const tail = next.then(() => undefined, () => undefined)
+    this.reloadChains.set(pluginId, tail)
+    void tail.then(() => { if (this.reloadChains.get(pluginId) === tail) this.reloadChains.delete(pluginId) })
+    return next
+  }
+
+  private async doReload(pluginId: string, beforeStart?: () => void): Promise<void> {
     await this.stop(pluginId)
     this.errors.delete(pluginId)
     this.lastScan = [] // форсируем перескан (манифест мог измениться)
+    try { beforeStart?.() } catch { /* ignore */ }
     await this.start(pluginId)
   }
 

@@ -424,7 +424,7 @@ function cloneNotesSlide(pkg, notesPart, newSlidePath) {
 // ── фигуры ──────────────────────────────────────────────────────────────────
 
 /** Найти фигуру по объектному id из ppt_read (s1-2-ab12), XML-id (cNvPr id) или имени. */
-function resolveShape(shapes, slideNo, ref, opName) {
+function resolveShape(shapes, slideNo, ref, opName, ctx) {
   const s = String(ref).trim()
   const m = /^s(\d+)-(\d+)-([0-9a-f]{4})$/.exec(s)
   if (m) {
@@ -433,7 +433,15 @@ function resolveShape(shapes, slideNo, ref, opName) {
     const byHash = shapes.find((x) => ids.fp(x.text || x.name || '') === m[3])
     if (sh && ids.fp(sh.text || sh.name || '') === m[3]) return sh
     if (byHash) return byHash
-    if (sh && !byHash) throw new Error(opName + ': id ' + s + ' устарел (текст фигуры изменился) — перечитай слайд через ppt_read')
+    // Текст фигуры изменился после чтения (например, его же правкой в
+    // предыдущем вызове) — фигура на том же месте слайда всё ещё та самая,
+    // поэтому работаем по позиции, но предупреждаем: id стоит перечитать.
+    if (sh) {
+      if (ctx && typeof ctx.warn === 'function') {
+        ctx.warn('id ' + s + ' устарел по тексту фигуры — применено к фигуре №' + ord + ' на слайде ' + slideNo + ' (обнови id через ppt_read)')
+      }
+      return sh
+    }
     throw new Error(opName + ': фигура ' + s + ' не найдена на слайде ' + slideNo + ' (фигур: ' + shapes.length + '). Доступно: ' + shapes.map((x) => R.shapeId(slideNo, x)).join(', '))
   }
   const byId = shapes.find((x) => x.cNvId === s)
@@ -770,7 +778,7 @@ function opSetText(ctx, op) {
   const shapes = R.listShapes(xml)
   let target = null
   if (op.shape !== undefined && op.shape !== null && op.shape !== '') {
-    target = resolveShape(shapes, idx, op.shape, 'set_text')
+    target = resolveShape(shapes, idx, op.shape, 'set_text', ctx)
   } else {
     let bestArea = -1
     for (const sh of shapes) {
@@ -855,7 +863,7 @@ function opSetShapePosition(ctx, op) {
   const slidePath = ctx.slidePaths[idx - 1]
   const xml = ctx.pkg.text(slidePath) || ''
   const shapes = R.listShapes(xml)
-  const sh = resolveShape(shapes, idx, op.shape, 'set_shape_position')
+  const sh = resolveShape(shapes, idx, op.shape, 'set_shape_position', ctx)
   const cur = readXfrmEmu(sh.xml)
   if (!cur) ctx.warnings.push('set_shape_position: у фигуры не было xfrm — создан новый (не указанные координаты/размеры = 0)')
   const pos = { x: cur ? cur.x : 0, y: cur ? cur.y : 0, w: cur ? cur.w : 0, h: cur ? cur.h : 0 }

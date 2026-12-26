@@ -301,7 +301,19 @@ async function buildWorkbook(spec) {
   const rawBuffer = Buffer.from(await wb.xlsx.writeBuffer())
   let out = rawBuffer
   if (Array.isArray(spec.definedNames) && spec.definedNames.length) {
-    out = XO.injectDefinedNames(out, spec.definedNames)
+    // формат строгий: {name, range} — иначе запись молча пропадала, и модель
+    // считала, что именованный диапазон создан
+    spec.definedNames.forEach((dn, i) => {
+      if (!dn || !dn.name) throw new Error('spec.definedNames[' + i + ']: нужен name')
+      const text = dn.range != null ? dn.range : (Array.isArray(dn.ranges) ? dn.ranges.join(',') : (dn.value != null ? dn.value : null))
+      if (text == null || String(text).trim() === '') {
+        throw new Error('spec.definedNames[' + i + '] ("' + dn.name + '"): нужен range, например {name:"Итог2025", range:"Продажи!$C$4"}')
+      }
+    })
+    out = XO.injectDefinedNames(out, spec.definedNames.map(dn => ({
+      ...dn,
+      range: dn.range != null ? dn.range : (Array.isArray(dn.ranges) ? dn.ranges.join(',') : dn.value),
+    })))
   }
   if (Object.keys(rawPasswords).length) {
     out = XO.restoreLegacyPasswords(out, rawPasswords)
