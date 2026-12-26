@@ -1,11 +1,16 @@
-/* AgentCard — sub-agent activity card, styled after the reference: a single
-   inline header (iridescent orb · role name · task · live status) that expands
-   into a terse rail timeline of the agent's thoughts and tool calls. Minimal
-   chrome, monochrome labels, file targets as chips. The orb carries all the
-   color; the rest stays quiet so the log reads cleanly. */
+/* AgentCard — карточка активности саб-агента: одна строка шапки
+   (орб · роль · задача · живой статус), раскрывающаяся в ленту действий.
+   Внутри — тот же язык, что у ленты хода работы (ToolChain): глагол 13px,
+   цель 12px, мета 11px, строка 24px, плашка файла — общий FileChip.
+   Цвет несёт только орб и статусы, остальное — монохром. */
 
 .agent-c {
   position: relative;
+  /* Карточка не тянется на всю колонку чата: у неё своя рамка, и растянутая
+     на 1200px строка читается как пустая (статус и шеврон улетали в правый
+     край, задача тянулась, лента действий расползалась). */
+  width: 100%;
+  max-width: var(--agent-card-max, 620px);
   margin: 6px 0;
   border-radius: 12px;
   border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
@@ -29,12 +34,13 @@
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 9px 10px 9px 12px;
+  min-height: 32px;
+  padding: 5px 8px 5px 10px;
 }
 .agent-c__toggle {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   flex: 1;
   min-width: 0;
   padding: 0;
@@ -50,32 +56,34 @@
   outline-offset: 3px;
   border-radius: 8px;
 }
+/* Имя роли — как глагол в ленте: 13px/500, самый читаемый текст строки. */
 .agent-c__name {
   flex-shrink: 0;
   font-size: 13px;
-  font-weight: 600;
-  color: var(--text-primary);
+  font-weight: 500;
+  color: var(--tc2-text, var(--text-primary));
   letter-spacing: 0.01em;
 }
 .agent-c__dot {
   flex-shrink: 0;
-  color: var(--text-muted);
-  opacity: 0.5;
+  color: var(--tc2-dim, var(--text-muted));
+  opacity: 0.6;
 }
+/* Задача — цель строки: 12px, приглушённая (как .tc2-iter-preview). */
 .agent-c__task {
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 13px;
-  color: var(--text-secondary);
+  font-size: 12px;
+  color: var(--tc2-dim, var(--text-secondary));
 }
 .agent-c__status {
   flex-shrink: 0;
   white-space: nowrap;
-  font-size: 12.5px;
-  color: var(--text-muted);
+  font-size: 11px;
+  color: var(--tc2-dim, var(--text-muted));
   font-variant-numeric: tabular-nums;
 }
 .agent-c__status--error { color: #f87171; }
@@ -113,43 +121,33 @@
   outline-offset: 1px;
 }
 
-/* ── Expandable feed ── */
+/* ── Раскрывающаяся лента действий ── */
 .agent-c__feed { overflow: hidden; }
 .agent-c__feed-inner {
-  padding: 2px 12px 11px;
+  padding: 0 10px 8px;
   display: flex;
   flex-direction: column;
+  gap: 0;
 }
 
+/* Строка ленты: рельса 16px + тело, шаг 24px — как .tc2-iter. */
 .agent-c__frow {
   position: relative;
   display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 4px 0;
-}
-/* Faint rail line connecting the row icons (skipped after the last row). */
-.agent-c__frow:not(:last-child)::before {
-  content: '';
-  position: absolute;
-  left: 9px;
-  top: 17px;
-  bottom: -4px;
-  width: 1px;
-  transform: translateX(-50%);
-  background: color-mix(in srgb, var(--border) 85%, transparent);
+  align-items: center;
+  gap: 7px;
+  min-height: 24px;
 }
 .agent-c__frail {
-  position: relative;
-  z-index: 1;
   flex-shrink: 0;
-  width: 18px;
+  width: 16px;
   display: flex;
+  align-items: center;
   justify-content: center;
-  padding-top: 1px;
-  color: var(--text-muted);
+  color: var(--tc2-dim, var(--text-muted));
 }
 .agent-c__frail .app-icon { opacity: 0.85; }
+.agent-c__frow--think .agent-c__frail { color: #a78bfa; }
 .agent-c__frow--running .agent-c__frail { color: var(--accent); }
 .agent-c__frow--failed .agent-c__frail { color: #f87171; }
 
@@ -159,18 +157,17 @@
   gap: 6px;
   flex: 1;
   min-width: 0;
-  line-height: 1.45;
 }
 .agent-c__flabel {
   flex-shrink: 0;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--tc2-text, var(--text-primary));
 }
 .agent-c__fsep {
   flex-shrink: 0;
-  color: var(--text-muted);
-  opacity: 0.5;
+  color: var(--tc2-dim, var(--text-muted));
+  opacity: 0.6;
 }
 .agent-c__fpreview {
   flex: 0 1 auto;
@@ -178,50 +175,35 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12.5px;
-  color: var(--text-muted);
+  font-size: 12px;
+  color: var(--tc2-dim, var(--text-secondary));
 }
 .agent-c__fpreview--mono {
-  font-family: 'SF Mono', 'Cascadia Code', 'Fira Code', monospace;
+  font-family: var(--font-mono);
   font-size: 11.5px;
 }
-.agent-c__fchips {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  overflow: hidden;
-}
-.agent-c__chip {
+/* Плашка файла — общая с лентой (FileChip): тот же кегль, что у глагола. */
+.agent-c__fbody .file-chip { min-width: 0; font-size: 12.5px; }
+.agent-c__fbody .file-chip-name { max-width: 260px; }
+.agent-c__fmore {
   flex-shrink: 0;
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 1px 8px;
-  border: 1px solid color-mix(in srgb, var(--border) 90%, transparent);
-  border-radius: 6px;
-  background: var(--overlay-2);
-  color: var(--text-secondary);
-  font-family: 'SF Mono', 'Cascadia Code', 'Fira Code', monospace;
-  font-size: 11px;
+  font-size: 10.5px;
+  color: var(--text-muted);
 }
 .agent-c__fbadge {
   flex-shrink: 0;
-  padding: 0 6px;
-  border-radius: 5px;
-  font-size: 10px;
-  font-weight: 600;
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
   color: #f87171;
-  background: color-mix(in srgb, #f87171 15%, transparent);
 }
 
 /* Running spinner — replaces the rail icon for the in-flight step. */
 .agent-c__fspin {
-  width: 12px;
-  height: 12px;
+  width: 10px;
+  height: 10px;
   border-radius: 50%;
-  border: 2px solid var(--overlay-3);
+  border: 1.5px solid var(--overlay-4, rgba(255, 255, 255, 0.12));
   border-top-color: var(--accent);
   animation: agent-c-spin 0.7s linear infinite;
 }
@@ -230,43 +212,44 @@
 .agent-c__waiting {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 4px 0 2px;
-  font-size: 12.5px;
-  color: var(--text-muted);
+  gap: 7px;
+  min-height: 24px;
+  font-size: 12px;
+  color: var(--tc2-dim, var(--text-muted));
 }
 
-/* ── Terminal blocks ── */
+/* ── Терминальные блоки ── */
+/* Ошибка — как .tc2-err-line: mono 11px, красная линия слева, без красной
+   плашки на всю ширину. */
 .agent-c__error {
-  margin-top: 6px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  border: 1px solid color-mix(in srgb, #f87171 30%, transparent);
-  background: color-mix(in srgb, #f87171 9%, transparent);
-  color: #fca5a5;
-  font-size: 12px;
+  margin: 4px 0 2px 23px;
+  padding-left: 8px;
+  border-left: 2px solid color-mix(in srgb, #f87171 55%, transparent);
+  font-family: var(--font-mono);
+  font-size: 11px;
   line-height: 1.5;
+  color: #fca5a5;
   white-space: pre-wrap;
   word-break: break-word;
 }
 .agent-c__result {
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
 }
 .agent-c__result-label {
-  font-size: 9.5px;
+  font-size: 10px;
   font-weight: 600;
-  letter-spacing: 0.07em;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--text-muted);
   opacity: 0.8;
 }
 .agent-c__result-text {
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.55;
   color: var(--text-secondary);
   white-space: pre-wrap;

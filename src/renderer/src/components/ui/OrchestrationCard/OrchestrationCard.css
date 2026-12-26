@@ -5,6 +5,9 @@
 
 .orch-c {
   position: relative;
+  /* Как у AgentCard: компактная карточка, а не на всю колонку чата. */
+  width: 100%;
+  max-width: var(--agent-card-max, 620px);
   margin: 6px 0;
   border-radius: 12px;
   border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
@@ -28,12 +31,13 @@
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 9px 10px 9px 12px;
+  min-height: 32px;
+  padding: 5px 8px 5px 10px;
 }
 .orch-c__toggle {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   flex: 1;
   min-width: 0;
   padding: 0;
@@ -79,8 +83,8 @@
 .orch-c__name {
   flex-shrink: 0;
   font-size: 13px;
-  font-weight: 600;
-  color: var(--text-primary);
+  font-weight: 500;
+  color: var(--tc2-text, var(--text-primary));
   letter-spacing: 0.01em;
 }
 .orch-c__dot {
@@ -90,8 +94,8 @@
 }
 .orch-c__count {
   flex-shrink: 0;
-  font-size: 12.5px;
-  color: var(--text-secondary);
+  font-size: 12px;
+  color: var(--tc2-dim, var(--text-secondary));
   font-variant-numeric: tabular-nums;
 }
 .orch-c__status {
@@ -100,8 +104,8 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12.5px;
-  color: var(--text-muted);
+  font-size: 11px;
+  color: var(--tc2-dim, var(--text-muted));
   font-variant-numeric: tabular-nums;
 }
 .orch-c__status--failed { color: #f87171; }
@@ -119,41 +123,29 @@
 /* ── Expandable rail ── */
 .orch-c__body { overflow: hidden; }
 .orch-c__body-inner {
-  padding: 2px 12px 11px;
+  padding: 0 10px 8px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 0;
 }
 
 .orch-c__row {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  padding: 3px 0;
+  gap: 7px;
+  min-height: 24px;
   position: relative;
 }
-/* Вертикальная рельса между фазами. */
-.orch-c__row:not(:last-child)::before {
-  content: '';
-  position: absolute;
-  left: 8px;
-  top: 20px;
-  bottom: -6px;
-  width: 1px;
-  background: color-mix(in srgb, var(--border) 80%, transparent);
-}
+/* Рельса фазы — та же колонка 16×24, что у строк ленты; вертикальной линии
+   между фазами нет (её нет и в ленте хода работы). */
 .orch-c__rail {
   flex-shrink: 0;
-  width: 17px;
-  height: 17px;
+  width: 16px;
+  height: 24px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--text-muted);
-  position: relative;
-  z-index: 1;
-  background: color-mix(in srgb, var(--bg-secondary) 90%, transparent);
-  border-radius: 50%;
+  color: var(--tc2-dim, var(--text-muted));
 }
 .orch-c__rbody {
   flex: 1;
@@ -166,16 +158,15 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  min-width: 0;
-  font-size: 12.5px;
+  min-width: 24px;
+  min-height: 24px;
+  font-size: 13px;
 }
 .orch-c__phase {
   flex-shrink: 0;
-  font-weight: 600;
-  color: var(--text-primary);
+  font-weight: 500;
+  color: var(--tc2-text, var(--text-primary));
 }
-.orch-c__row--running .orch-c__phase { color: var(--text-primary); }
-.orch-c__row--blocked .orch-c__phase { color: var(--text-primary); }
 .orch-c__sep {
   flex-shrink: 0;
   color: var(--text-muted);
@@ -187,9 +178,9 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--text-secondary);
+  color: var(--tc2-dim, var(--text-secondary));
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 12px;
+  font-size: 11.5px;
 }
 .orch-c__effort {
   flex-shrink: 0;
@@ -204,9 +195,11 @@
 .orch-c__dur {
   flex-shrink: 0;
   margin-left: auto;
-  color: var(--text-muted);
-  font-size: 11.5px;
+  color: var(--tc2-dim, var(--text-muted));
+  font-family: var(--font-mono);
+  font-size: 10.5px;
   font-variant-numeric: tabular-nums;
+  opacity: 0.85;
 }
 .orch-c__badge {
   flex-shrink: 0;
@@ -219,7 +212,7 @@
 }
 .orch-c__detail {
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--tc2-dim, var(--text-muted));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -239,9 +232,9 @@
 
 .orch-c__note {
   margin-top: 2px;
-  padding-left: 25px;
+  padding-left: 23px;
   font-size: 11.5px;
-  color: var(--text-muted);
+  color: var(--tc2-dim, var(--text-muted));
 }
 .orch-c__note--error { color: color-mix(in srgb, #f87171 80%, var(--text-muted)); }
 

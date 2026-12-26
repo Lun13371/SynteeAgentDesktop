@@ -2,8 +2,9 @@ import { useState, useEffect, useRef, memo, useMemo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import AppIcon, { type IconName } from '../AppIcon/AppIcon'
 import AgentOrb from '../AgentOrb/AgentOrb'
+import FileChip from '../ToolChain/FileChip'
+import { describeActivity } from '../ToolChain/describeTool'
 import { getSubagentRole } from '../../../../../shared/subagent-roles'
-import { getToolMeta } from '../../../../../shared/toolMeta'
 import './AgentCard.css'
 
 export type AgentStatus = 'pending' | 'running' | 'done' | 'error' | 'cancelled'
@@ -30,86 +31,9 @@ interface AgentCardProps {
   live?: boolean
 }
 
-// Qoder-style activity labels for the sub-agent feed. The reference card reads
-// as a terse English log ("Thought", "Terminal command ran", "Search content",
-// "Read file"); role names are already English (subagent-roles.nameEn).
-const FEED_LABELS: Record<string, string> = {
-  search_code: 'Search content',
-  find_files: 'Search files',
-  search_web: 'Search web',
-  search_images: 'Search images',
-  read_file: 'Read file',
-  read_files: 'Read files',
-  edit_file: 'Edit file',
-  write_file: 'Write file',
-  list_directory: 'List directory',
-  get_diagnostics: 'Diagnostics',
-  execute_code: 'Run code',
-  fetch_page: 'Fetch page',
-  generate_image: 'Generate image',
-  analyze_image: 'Analyze image',
-  spawn_agent: 'Spawn agent',
-  get_agent_status: 'Agent status',
-  update_todo: 'Update plan',
-  recall_memory: 'Recall memory',
-  save_memory: 'Save memory',
-  update_working_memory: 'Update memory',
-  ask_user: 'Ask user',
-}
-
-function humanize(name: string): string {
-  const base = name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name
-  const spaced = base.replace(/_/g, ' ')
-  return spaced.charAt(0).toUpperCase() + spaced.slice(1)
-}
-
-function labelFor(name: string, done: boolean): string {
-  if (name === 'run_command') return done ? 'Terminal command ran' : 'Running command'
-  return FEED_LABELS[name] ?? humanize(name)
-}
-
-function basename(p: string): string {
-  const parts = p.split(/[\\/]/)
-  return parts[parts.length - 1] || p
-}
-
-function firstArg(args?: Record<string, unknown>): string {
-  if (!args) return ''
-  const v = Object.values(args)[0]
-  return typeof v === 'string' ? v : v == null ? '' : String(v)
-}
-
 function truncate(s: string, n: number): string {
   const clean = s.replace(/\s+/g, ' ').trim()
   return clean.length > n ? clean.slice(0, n) + '…' : clean
-}
-
-// File-backed tools render their target as a chip.
-function fileChips(name: string, args?: Record<string, unknown>): string[] | null {
-  if (name === 'read_files') {
-    const paths = args?.paths
-    if (Array.isArray(paths)) return paths.filter((p): p is string => typeof p === 'string').map(basename)
-    const fa = firstArg(args)
-    return fa ? [basename(fa)] : null
-  }
-  if (name === 'read_file' || name === 'edit_file' || name === 'write_file') {
-    const p = (args?.path ?? args?.file_path ?? args?.filePath) as string | undefined
-    const target = typeof p === 'string' ? p : firstArg(args)
-    return target ? [basename(target)] : null
-  }
-  return null
-}
-
-function previewFor(name: string, args?: Record<string, unknown>): { text: string; mono: boolean } {
-  const fa = firstArg(args)
-  if (name === 'run_command') return { text: String(args?.command ?? fa), mono: true }
-  if (name === 'search_code' || name === 'find_files') {
-    const pat = String(args?.pattern ?? args?.query ?? fa)
-    const path = args?.path ? ` · ${String(args.path)}` : ''
-    return { text: pat + path, mono: true }
-  }
-  if (name === 'list_directory') return { text: String(args?.path ?? fa), mono: true }
-  return { text: fa, mono: false }
 }
 
 type FeedItem =
@@ -148,14 +72,15 @@ function buildFeed(steps: AgentCardData['steps'], isLive: boolean): FeedItem[] {
   return items
 }
 
+// Единицы — как у ленты хода работы: «12с», «1м 05с» (а не «12s»).
 function formatElapsed(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000))
-  if (s < 60) return `${s}s`
-  return `${Math.floor(s / 60)}m ${s % 60}s`
+  if (s < 60) return `${s}с`
+  return `${Math.floor(s / 60)}м ${String(s % 60).padStart(2, '0')}с`
 }
 
-// Ticking "Subagent running for Xs" — only the status span re-renders each
-// second, not the whole card / feed.
+// Тикающий статус — перерисовывается раз в секунду только сам span, а не
+// карточка и лента.
 const LiveStatus = memo(function LiveStatus({ status, createdAt, finishedAt }: {
   status: AgentStatus
   createdAt: number
@@ -168,49 +93,51 @@ const LiveStatus = memo(function LiveStatus({ status, createdAt, finishedAt }: {
     return () => clearInterval(id)
   }, [status])
   const t = formatElapsed((finishedAt ?? Date.now()) - createdAt)
-  if (status === 'running') return <span className="agent-c__status">Subagent running for {t}</span>
-  if (status === 'pending') return <span className="agent-c__status">Subagent starting…</span>
-  if (status === 'done') return <span className="agent-c__status">Subagent finished in {t}</span>
-  if (status === 'error') return <span className="agent-c__status agent-c__status--error">Subagent failed</span>
-  return <span className="agent-c__status">Subagent cancelled</span>
+  if (status === 'running') return <span className="agent-c__status">Работает {t}</span>
+  if (status === 'pending') return <span className="agent-c__status">Запускается…</span>
+  if (status === 'done') return <span className="agent-c__status">Работал {t}</span>
+  if (status === 'error') return <span className="agent-c__status agent-c__status--error">Ошибка</span>
+  return <span className="agent-c__status">Отменён</span>
 })
 
 const FeedRow = memo(function FeedRow({ item }: { item: FeedItem }) {
   if (item.kind === 'thought') {
     return (
-      <div className="agent-c__frow">
-        <div className="agent-c__frail"><AppIcon name="brain" size="xs" /></div>
+      <div className="agent-c__frow agent-c__frow--think">
+        <div className="agent-c__frail"><AppIcon name="sparkles" size="xs" /></div>
         <div className="agent-c__fbody">
-          <span className="agent-c__flabel">Thought</span>
+          <span className="agent-c__flabel">Размышлял</span>
           <span className="agent-c__fsep">·</span>
-          <span className="agent-c__fpreview">{truncate(item.text, 120)}</span>
+          <span className="agent-c__fpreview" title={item.text}>{truncate(item.text, 120)}</span>
         </div>
       </div>
     )
   }
-  const meta = getToolMeta(item.name)
-  const chips = fileChips(item.name, item.args)
-  const preview = previewFor(item.name, item.args)
+  // Описание действия — тот же словарь, что у ленты (describeTool):
+  // «Прочитал [TS] ToolChain.tsx», «Искал в коде handleSubmit»,
+  // «Выполнил команду npm run build». Глагол в настоящем, пока вызов идёт.
+  const d = describeActivity(item.name, item.args)
+  const verb = item.running ? d.present : d.verb
   return (
     <div className={`agent-c__frow${item.running ? ' agent-c__frow--running' : ''}${item.failed ? ' agent-c__frow--failed' : ''}`}>
       <div className="agent-c__frail">
         {item.running
           ? <span className="agent-c__fspin" />
-          : <AppIcon name={meta.icon as IconName} size="xs" />}
+          : <AppIcon name={d.icon as IconName} size="xs" />}
       </div>
       <div className="agent-c__fbody">
-        <span className="agent-c__flabel">{labelFor(item.name, item.done)}</span>
-        <span className="agent-c__fsep">·</span>
-        {chips ? (
-          <span className="agent-c__fchips">
-            {chips.map((c, i) => <span key={i} className="agent-c__chip" title={c}>{c}</span>)}
-          </span>
-        ) : preview.text ? (
-          <span className={`agent-c__fpreview${preview.mono ? ' agent-c__fpreview--mono' : ''}`} title={preview.text}>
-            {truncate(preview.text, 90)}
+        <span className="agent-c__flabel">{verb}</span>
+        {d.file ? (
+          <>
+            <FileChip path={d.file} showDir={false} isDir={d.fileIsDir || undefined} />
+            {d.more ? <span className="agent-c__fmore">+{d.more}</span> : null}
+          </>
+        ) : d.text ? (
+          <span className={`agent-c__fpreview${d.textMono ? ' agent-c__fpreview--mono' : ''}`} title={d.text}>
+            {truncate(d.text, 90)}
           </span>
         ) : null}
-        {item.failed && <span className="agent-c__fbadge">error</span>}
+        {item.failed && <span className="agent-c__fbadge">ошибка</span>}
       </div>
     </div>
   )
@@ -280,7 +207,11 @@ const AgentCard = memo(function AgentCard({ agent, onClick }: AgentCardProps) {
             initial={{ height: 0, opacity: 0 }}
             animate={{ height: 'auto', opacity: 1 }}
             exit={{ height: 0, opacity: 0 }}
-            transition={{ duration: 0.24, ease: [0.4, 0, 0.2, 1] }}
+            transition={{
+              height: { duration: 0.32, ease: [0.4, 0, 0.2, 1] },
+              opacity: { duration: 0.22, ease: 'easeOut' },
+            }}
+            style={{ overflow: 'hidden' }}
           >
             <div className="agent-c__feed-inner">
               {feed.map(item => <FeedRow key={item.key} item={item} />)}
@@ -298,7 +229,7 @@ const AgentCard = memo(function AgentCard({ agent, onClick }: AgentCardProps) {
 
               {agent.status === 'done' && agent.summary && (
                 <div className="agent-c__result">
-                  <span className="agent-c__result-label">Result</span>
+                  <span className="agent-c__result-label">Итог</span>
                   <span className="agent-c__result-text">{agent.summary}</span>
                 </div>
               )}

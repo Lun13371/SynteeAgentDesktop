@@ -62,11 +62,19 @@ const ORB_STATUS: Record<OverallStatus, 'running' | 'done' | 'error' | 'cancelle
 
 function statusText(status: OverallStatus, elapsedMs: number): string {
   const t = formatOrchestrationElapsed(elapsedMs)
-  if (status === 'running') return `Running for ${t}`
-  if (status === 'done') return `Finished in ${t}`
-  if (status === 'stopped') return `Stopped after ${t}`
-  if (status === 'failed') return `Failed after ${t}`
-  return `Finished in ${t} · not confirmed`
+  if (status === 'running') return `Работает ${t}`
+  if (status === 'done') return `Работал ${t}`
+  if (status === 'stopped') return `Остановился через ${t}`
+  if (status === 'failed') return `Упал через ${t}`
+  return `Работал ${t} · без подтверждения`
+}
+
+/** «2/3 фаз» — согласование числительного с «фаз». */
+function phasesCount(done: number, total: number): string {
+  const mod10 = total % 10
+  const mod100 = total % 100
+  const word = total === 1 ? 'фаза' : mod10 === 1 && mod100 !== 11 ? 'фазы' : 'фаз'
+  return `${done}/${total} ${word}`
 }
 
 function phaseDuration(p: OrchestrationProgress, now: number): number {
@@ -97,7 +105,7 @@ const PhaseRow = memo(function PhaseRow({ phase, now }: { phase: OrchestrationPr
             <span className="orch-c__effort" title="Уровень мышления">{phase.model.reasoningValue}</span>
           )}
           <span className="orch-c__dur">{formatOrchestrationElapsed(dur)}</span>
-          {phase.status === 'blocked' && <span className="orch-c__badge">blocked</span>}
+          {phase.status === 'blocked' && <span className="orch-c__badge">не подтверждена</span>}
         </div>
         {phase.detail && (
           <div className="orch-c__detail" title={phase.detail}>{phase.detail}</div>
@@ -171,9 +179,9 @@ const OrchestrationCard = memo(function OrchestrationCard({ progress, runStatus,
           onClick={() => setExpanded(v => !v)}
         >
           <AgentOrb role={undefined} status={ORB_STATUS[status]} size={18} />
-          <span className="orch-c__name">Orchestrator</span>
+          <span className="orch-c__name">Оркестратор</span>
           <span className="orch-c__dot">·</span>
-          <span className="orch-c__count">{phasesDone}/{progress.length} phases</span>
+          <span className="orch-c__count">{phasesCount(phasesDone, progress.length)}</span>
           <span className="orch-c__dot">·</span>
           <span className={`orch-c__status orch-c__status--${status}`}>{statusText(status, elapsedMs)}</span>
           <AppIcon
@@ -204,7 +212,11 @@ const OrchestrationCard = memo(function OrchestrationCard({ progress, runStatus,
             initial={{ height: 0, opacity: 0 }}
             animate={{ height: 'auto', opacity: 1 }}
             exit={{ height: 0, opacity: 0 }}
-            transition={{ duration: 0.22, ease: [0.4, 0, 0.2, 1] }}
+            transition={{
+              height: { duration: 0.32, ease: [0.4, 0, 0.2, 1] },
+              opacity: { duration: 0.22, ease: 'easeOut' },
+            }}
+            style={{ overflow: 'hidden' }}
           >
             <div className="orch-c__body-inner">
               {ordered.map(p => (
