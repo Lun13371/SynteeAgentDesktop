@@ -349,6 +349,11 @@
   color: var(--accent);
 }
 
+/* Не обновлять всю размытую панель на каждом vsync ради 9px иконки. */
+.git-tools-plan-mark .is-spinning {
+  animation: git-tools-spin 1s steps(20) infinite;
+}
+
 .git-tools-plan-item.is-in_progress .git-tools-plan-text {
   color: var(--text-primary, rgba(255, 255, 255, 0.94));
   font-weight: 550;

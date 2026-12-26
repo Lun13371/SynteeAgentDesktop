@@ -98,7 +98,7 @@
   border-top-color: var(--accent, #4ade80);
   border-radius: 50%;
   display: inline-block;
-  animation: todo-spin 0.8s linear infinite;
+  animation: todo-spin 0.8s steps(16) infinite;
 }
 
 @keyframes todo-spin {

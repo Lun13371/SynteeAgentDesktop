@@ -133,7 +133,7 @@
    (opacity: 0). На картинку подсказка не влияет. */
 .tc2--running .tc2-header-glow::before {
   will-change: transform;
-  animation: tc2-header-shimmer-x 5s linear infinite;
+  animation: tc2-header-shimmer-x 5s steps(100) infinite;
 }
 .tc2-header > *:not(.tc2-header-glow) {
   position: relative;
@@ -327,7 +327,7 @@
 }
 .tc2-mini-chip--pulse {
   color: var(--text-muted);
-  animation: tc2-pulse-opacity 1.2s infinite;
+  animation: tc2-pulse-opacity 1.2s steps(12) infinite;
 }
 
 /* Живая шапка — текущий аргумент */
@@ -524,7 +524,7 @@
   border: 1.5px solid transparent;
   border-top-color: currentColor;
   border-right-color: currentColor;
-  animation: tc2-spin 0.7s linear infinite;
+  animation: tc2-spin 0.7s steps(14) infinite;
 }
 /* Ошибка шага: без красного свечения. Точка остаётся нейтральной — статус
    читается по крестику внутри и по бейджу «ошибка» в строке. */
@@ -543,7 +543,7 @@
 .tc2-dot--thinking {
   background: var(--border) !important;
   color: var(--text-muted) !important;
-  animation: tc2-pulse-opacity 1.2s infinite;
+  animation: tc2-pulse-opacity 1.2s steps(12) infinite;
 }
 .tc2-rail-line {
   width: 1px; flex: 1; min-height: 8px;
@@ -610,9 +610,7 @@
   overflow: hidden;
   /* contain: paint — клип тот же, что у overflow (оба по padding-box),
      визуально ничего не меняется. Блик в ::before здесь 600 % ширины:
-     771×22 → 4626×22 ≈ 102 кпикс, containment обрезает его до строки.
-     Вклад в загрузку GPU не измерялся отдельно (суммарный эффект всей
-     группы правок — в пределах шума, см. комментарий на .tc2-border-arc). */
+     771×22 → 4626×22 ≈ 102 кпикс, containment обрезает его до строки. */
   contain: paint;
   /* Блик теперь в ::before, поэтому фон должен быть пустым: иначе при
      --open (bg-hover) градиент лёг бы ПОВЕРХ фона, а раньше он его заменял. */
@@ -637,7 +635,7 @@
   /* transition как у background в базовом правиле — hover гасит блик плавно */
   transition: opacity 0.12s;
   will-change: transform;
-  animation: tc2-shimmer-x 2s linear infinite;
+  animation: tc2-shimmer-x 2s steps(40) infinite;
 }
 /* Позиционированный ::before рисуется ПОВЕРХ inline-контента — поднимаем текст. */
 .tc2-iter-header--running > * {
@@ -711,7 +709,7 @@
 .tc2-badge--fail    { background: var(--bg-tertiary, rgba(255,255,255,0.07)); color: var(--text-secondary); }
 .tc2-badge--running {
   background: rgba(99,102,241,0.15); color: #818cf8;
-  animation: tc2-pulse-opacity 1.2s infinite;
+  animation: tc2-pulse-opacity 1.2s steps(12) infinite;
 }
 .tc2-badge--mcp {
   background: rgba(167,139,250,0.15); color: #a78bfa;
@@ -1273,7 +1271,7 @@
 .tc2-running-text {
   font-size: 11px;
   color: var(--text-muted);
-  animation: tc2-pulse-opacity 1.2s infinite;
+  animation: tc2-pulse-opacity 1.2s steps(12) infinite;
 }
 
 /* ── Строка "Думаю…" ── */
@@ -1284,7 +1282,7 @@
 }
 .tc2-thinking-label {
   font-size: 12px;
-  animation: tc2-pulse-opacity 1.2s infinite;
+  animation: tc2-pulse-opacity 1.2s steps(12) infinite;
 }
 
 /* ── Спиннер ── */
@@ -1293,7 +1291,7 @@
   border-radius: 50%;
   border: 1.5px solid var(--border);
   border-top-color: var(--accent);
-  animation: tc2-spin 0.7s linear infinite;
+  animation: tc2-spin 0.7s steps(14) infinite;
   flex-shrink: 0;
 }
 
@@ -1311,84 +1309,57 @@
   50%       { opacity: 0.35; }
 }
 
-/* ── Conic-gradient рамка на running-блоке ── */
-/* Рамка БЕЗ анимации CSS-переменной.
-   Раньше @keyframes анимировал --tc2-angle внутри conic-gradient(from …).
-   Анимация custom property НЕ композитится → style recalc поддерева +
-   пересборка градиента + mask-composite: exclude → полный repaint слоя
-   каждый кадр (на 144 Гц это 144 repaint/с).
-   Теперь: conic-gradient статичен (без `from`), вращается сам слой через
-   individual-свойство `rotate` — оно композитится на GPU, без repaint.
-   Геометрия: conic-gradient зависит ТОЛЬКО от угла от центра, поэтому
-   вращение квадрата вокруг центра карточки даёт ту же картинку, что
-   вращение угла. Квадрат 2W × 2W (сторона = 2 ширины карточки) — при любом
-   угле его вписанный круг радиуса W всегда покрыт, а карточка W × H
-   (H заметно меньше W) в этот круг вписывается.
-   Слой обёрнут в span: маска (content-box + exclude) остаётся статичной на
-   обёртке и обрезает вращающийся градиент по рамке 1px. */
+/* Блик идёт по часовой стрелке. Двигаются только полосы толщиной 1px,
+   без вращения квадрата поверх всей карточки и полноразмерной маски. */
 .tc2 {
   position: relative;
 }
 .tc2-border-arc {
   position: absolute;
-  inset: -1px;
-  border-radius: inherit;
-  padding: 1px;
-  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-          mask-composite: exclude;
-  overflow: hidden;
-  /* contain: paint — визуально НИЧЕГО не меняет: клип containment и клип
-     overflow режут по одному и тому же padding-box, картинка побитово та же
-     (проверено снимками окна через PrintWindow).
-
-     Зачем: ::before здесь 200 % ширины + aspect-ratio 1 → на карточке
-     833×505 это квадрат 1666×1666 = 2.78 Мпикс, хотя рамка — 1 пиксель
-     (CDP показывал его крупнейшим слоем в дереве с причинами
-     ActiveRotateAnimation/WillChangeRotate). Containment обрезает растр
-     рамкой карточки — 0.42 Мпикс, в 6.6 раза меньше работы на слой.
-
-     ЧЕСТНО О ВЫИГРЫШЕ: замеренная нагрузка GPU 3D от этого НЕ упала
-     (45 % → 46 %, в пределах шума). Стоимость кадра здесь определяется не
-     размером растра, а самим фактом производства ~144 кадров/с (панель
-     144 Гц) и пересчётом backdrop-filter по 1 млн px каждый кадр. Правка
-     оставлена как сокращение памяти под слои и лишней растеризации, а не
-     как средство снизить загрузку видеокарты. */
-  contain: paint;
+  inset: 0;
   pointer-events: none;
-  z-index: 0;
-  opacity: 0;
-  transition: opacity 0.4s ease;
+  z-index: 1;
+  --lap: 2.5s;
 }
-.tc2-border-arc::before {
+.tc2-border-arc > span {
+  position: absolute;
+  overflow: clip;
+  inset: 0;
+}
+.tc2-edge-top, .tc2-edge-bottom { height: 1px; }
+.tc2-edge-left, .tc2-edge-right { width: 1px; }
+.tc2-border-arc > .tc2-edge-right { left: auto; }
+.tc2-border-arc > .tc2-edge-bottom { top: auto; }
+.tc2-edge-bottom, .tc2-edge-left { transform: scale(-1); }
+
+/* За четверть оборота центр градиента проходит одну сторону. На углу
+   хвост предыдущей полосы перекрывается с началом следующей. */
+.tc2-border-arc > span::before {
   content: '';
   position: absolute;
-  left: 50%;
-  top: 50%;
-  width: 200%;
-  aspect-ratio: 1;
-  translate: -50% -50%;
-  background: conic-gradient(
-    transparent 70%,
-    var(--accent, #6366f1) 80%,
-    transparent 90%
-  );
+  inset: 0;
+  background: linear-gradient(var(--direction, to right), transparent 10%, var(--accent, #6366f1), transparent 90%);
+  /* 30 шагов за половину оборота (1.25 с); сдвиг на четверть = 15 шагов. */
+  animation: var(--sweep, tc2-edge-x) var(--lap) steps(30) infinite;
+  animation-delay: calc(var(--phase, 0) * var(--lap));
 }
-/* Вращение только в --running: в истории чата рамка с opacity: 0 не должна
-   крутить невидимый композитированный слой.
-   will-change тоже ТОЛЬКО здесь. Раньше он висел на базовом ::before, и
-   каждая карточка в истории (а их десятки) держала в памяти промотированный
-   слой 1666×1666 — при том что ни одна из них ничего не анимирует.
-   Свойство-подсказка на картинку не влияет. */
-.tc2--running .tc2-border-arc {
-  opacity: 1;
+.tc2-edge-right { --phase: -0.75; }
+.tc2-edge-bottom { --phase: -0.5; }
+.tc2-edge-left { --phase: -0.25; }
+.tc2-edge-right, .tc2-edge-left {
+  --direction: to bottom;
+  --sweep: tc2-edge-y;
 }
-.tc2--running .tc2-border-arc::before {
-  will-change: rotate;
-  animation: tc2-border-rotate 2.5s linear infinite;
+@keyframes tc2-edge-x {
+  from { transform: translateX(-100%); }
+  50%, to { transform: translateX(100%); }
 }
-@keyframes tc2-border-rotate {
-  to { rotate: 360deg; }
+@keyframes tc2-edge-y {
+  from { transform: translateY(-100%); }
+  50%, to { transform: translateY(100%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tc2-border-arc > span::before { animation-play-state: paused; }
 }
 
 /* ── Группа повторяющихся тулов ── */

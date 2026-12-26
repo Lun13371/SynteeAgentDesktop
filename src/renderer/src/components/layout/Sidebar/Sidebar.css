@@ -383,7 +383,7 @@
   border: 1.5px solid var(--border);
   border-top-color: var(--accent);
   border-radius: 50%;
-  animation: sidebar-spin 0.8s linear infinite;
+  animation: sidebar-spin 0.8s steps(16) infinite;
   flex-shrink: 0;
 }
 /* Compacting — чат сжимает контекст (/compact): спиннер полностью
