@@ -1,0 +1,59 @@
+.completion-glow {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  border-radius: inherit;
+  pointer-events: none;
+  user-select: none;
+  color: var(--glow-color);
+  z-index: 1;
+}
+
+/* Перемещаем только декоративный слой. Высота пути следует за пузырём,
+   а ширина светового следа не растёт бесконечно на длинных ответах. */
+.completion-glow__travel {
+  position: absolute;
+  inset: 0;
+  animation: completion-rise var(--glow-time) cubic-bezier(.36,.1,.24,1) both;
+}
+.completion-glow__band {
+  position: absolute;
+  top: 0;
+  left: -5%;
+  width: 140%;
+  height: clamp(42px, 85%, 150px);
+  mask-image: linear-gradient(transparent, #000 20% 65%, transparent);
+  animation: completion-drift var(--glow-time) ease-in-out both;
+}
+.completion-glow--aurora .completion-glow__band {
+  background:
+    radial-gradient(ellipse 32% 42% at 63% 55%, color-mix(in srgb, currentColor 50%, #56efca), transparent),
+    radial-gradient(ellipse 29% 44% at 30% 39%, color-mix(in srgb, currentColor 55%, #ac72ff), transparent),
+    radial-gradient(ellipse 48% 45% at 48% 52%, currentColor, transparent);
+}
+.completion-glow--shimmer .completion-glow__band {
+  background: linear-gradient(179deg, transparent 32%, currentColor 49%, transparent 62%);
+  height: clamp(28px, 65%, 86px);
+}
+.completion-glow--pulse .completion-glow__travel {
+  background: radial-gradient(ellipse at 50% 65%, currentColor, transparent 78%);
+  animation-name: completion-pulse;
+}
+@keyframes completion-rise {
+  0% { transform: translateY(100%); opacity: 0; }
+  14%, 72% { opacity: 1; }
+  100% { transform: translateY(0); opacity: 0; }
+}
+@keyframes completion-drift {
+  from { transform: translate(0, -42%); }
+  to { transform: translate(-21%, -42%); }
+}
+@keyframes completion-pulse {
+  0% { opacity: 0; transform: scale(.85); }
+  36% { opacity: .7; }
+  100% { opacity: 0; transform: scale(1.12); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .completion-glow { visibility: hidden; }
+  .completion-glow__travel, .completion-glow__band { animation-duration: 1ms; }
+}

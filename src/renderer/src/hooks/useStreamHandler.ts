@@ -2,7 +2,9 @@ import { useEffect } from 'react'
 import { IPC_EVENTS } from '../../../shared/constants'
 import type { Message } from '../../../shared/types'
 import { useChatStore } from '../store/chat.store'
-import { buffers, getBuf, liveSet, liveClear, isSideChat, sideParent, isAuxWindow, promoteMsgId, scheduleFlush, clearBufTimers } from './chatRunRuntime'
+import { useSettingsStore } from '../store/settings.store'
+import { queueCompletionEffect } from '../store/completionEffect'
+import { buffers, getBuf, liveSet, liveClear, isSideChat, sideParent, isAuxWindow, promoteMsgId, scheduleFlush } from './chatRunRuntime'
 
 /**
  * Обработка стриминга токенов ответа: CHAT_STREAM_TOKEN (текст + reasoning),
@@ -69,6 +71,7 @@ export function useStreamHandler() {
 
     // CHAT_STREAM_DONE — финал стрима, сохранение в БД
     const offDone = window.syntee.on(IPC_EVENTS.CHAT_STREAM_DONE, (data: { chatId: string; message: Message }) => {
+      if (!data?.message || !data.chatId) return // У оверлея свой формат события без Message.
       console.log('[chat-flow] CHAT_STREAM_DONE chatId=%s msgId=%s content=%d chars steps=%d',
         data.chatId, data.message.id, (data.message.content || '').length, data.message.toolSteps?.length ?? 0)
       const buf = buffers.get(data.chatId)
@@ -86,8 +89,15 @@ export function useStreamHandler() {
       }
       buffers.delete(data.chatId)
 
-      if (isSideChat(data.chatId)) {
-        const parentId = sideParent(data.chatId)
+      const side = isSideChat(data.chatId)
+      const { currentChatId, splitChatId } = useChatStore.getState()
+      const visibleChatId = side ? sideParent(data.chatId) : data.chatId
+      if (visibleChatId === currentChatId || visibleChatId === splitChatId) {
+        queueCompletionEffect(data.message, useSettingsStore.getState().settings.completionEffect)
+      }
+
+      if (side) {
+        const parentId = visibleChatId
         liveClear(data.chatId)
         useChatStore.getState().addSideMessage(parentId, data.message)
         useChatStore.getState().setSideRunStatus(parentId, 'done')

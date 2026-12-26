@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, memo, useMemo } from 'react'
 import { createPortal } from 'react-dom'
-import { motion, AnimatePresence } from 'framer-motion'
+import { motion, AnimatePresence, useReducedMotion } from 'framer-motion'
 import { useShallow } from 'zustand/react/shallow'
 import { useSettingsStore } from '../../store/settings.store'
 import { useUIStore, DEFAULT_THEME_SCHEDULE } from '../../store/ui.store'
@@ -31,6 +31,9 @@ import { SectionTitle, Field, Group, ConfirmButton, GROUP_TOGGLE_EVENT } from '.
 import VoiceInputButton from '../../components/ui/VoiceInputButton/VoiceInputButton'
 import type { SttProviderId, VoiceLanguage, VoiceModelId, VoiceModelInfo } from '../../../../shared/voice'
 import { MSG_ANIM_VARIANTS } from '../../components/ui/MessageBubble/MessageBubble'
+import { CompletionGlow } from '../../components/ui/MessageBubble/CompletionGlow'
+import { defaultCompletionEffect, normalizeCompletionEffect, type CompletionEffect } from '../../store/completionEffect'
+import { isValidHex, normalizeHex } from '../../utils/colorUtils'
 import { playNavigateSound, setSoundVolume as setSoundVolumeModule, setSoundAssignmentsFlag } from '../../utils/sounds'
 import { applyFontToDOM, applyMonoToDOM, injectCustomFonts, applyAccentToDOM, applyGlassToDOM, applyDensityToDOM, applyGradientAccentToDOM, applyCustomThemeToDOM, applyBgImageToDOM, applyRainbowAccentToDOM, applyFontSizeToDOM } from '../../App'
 import type { CustomFont } from '../../App'
@@ -153,6 +156,7 @@ const FIELD_INDEX: { section: Section; id: string; label: string; keywords?: str
   { section: 'appearance', id: 'showTime', label: 'Время сообщений', keywords: ['время', 'таймстамп'] },
   { section: 'appearance', id: 'userMarkdown', label: 'Markdown в своих сообщениях', keywords: ['markdown', 'разметка'] },
   { section: 'appearance', id: 'sendEffect', label: 'Эффект отправки', keywords: ['эффект', 'ripple'] },
+  { section: 'appearance', id: 'completionEffect', label: 'Волна завершения ответа', keywords: ['волна', 'завершение', 'эффект', 'сияние', 'блик', 'пульс', 'анимация', 'ответ', 'completion', 'glow'] },
   // Голос
   { section: 'voice', id: 'wakeWord', label: 'Wake word', keywords: ['вейк', 'слово', 'активация'] },
   { section: 'voice', id: 'voiceId', label: 'Голос ассистента', keywords: ['голос', 'tts', 'озвучка'] },
@@ -910,6 +914,236 @@ const AVATAR_STYLES: { id: string; label: string; icon: IconName | null }[] = [
   { id: 'emoji',  label: 'Эмодзи', icon: 'bot' },
   { id: 'none',   label: 'Нет',    icon: 'x' },
 ]
+
+// ── Эффект завершения ответа (волна/сияние/блик/пульс по сообщению) ──
+type CompletionStyle = CompletionEffect['style']
+
+const COMPLETION_STYLE_OPTIONS: { value: CompletionStyle; label: string }[] = [
+  { value: 'wave',    label: 'Волна' },
+  { value: 'aurora',  label: 'Сияние' },
+  { value: 'shimmer', label: 'Блик' },
+  { value: 'pulse',   label: 'Пульс' },
+]
+const COMPLETION_DIRECTION_OPTIONS: { value: CompletionEffect['direction']; label: string }[] = [
+  { value: 'up',   label: 'Снизу вверх' },
+  { value: 'down', label: 'Сверху вниз' },
+]
+const COMPLETION_DEFAULT_CUSTOM_COLOR = '#7dd3fc'
+
+function isDefaultCompletionEffect(e: CompletionEffect): boolean {
+  return (
+    e.enabled === defaultCompletionEffect.enabled &&
+    e.style === defaultCompletionEffect.style &&
+    e.direction === defaultCompletionEffect.direction &&
+    e.color === defaultCompletionEffect.color &&
+    e.intensity === defaultCompletionEffect.intensity &&
+    e.duration === defaultCompletionEffect.duration
+  )
+}
+
+/** Красивый компактный предпросмотр эффекта завершения ответа. */
+function CompletionEffectPreview({ effect }: { effect: CompletionEffect }) {
+  const reducedMotion = useReducedMotion() === true
+  const [manualRun, setManualRun] = useState(0)
+  const [endedSignature, setEndedSignature] = useState<string | null>(null)
+
+  // Подпись текущих параметров: при любом изменении эффект перезапускается,
+  // а после onEnd — останавливается (сравниваем с endedSignature).
+  const signature = `${effect.style}|${effect.direction}|${effect.color}|${effect.intensity}|${effect.duration}|${manualRun}`
+  const canPlay = effect.enabled && !reducedMotion
+  const active = canPlay && endedSignature !== signature
+
+  const replay = () => {
+    if (!canPlay) return
+    setEndedSignature(null)
+    setManualRun(n => n + 1)
+  }
+
+  return (
+    <div className="completion-preview">
+      <div className="completion-preview__stage">
+        <div className="completion-preview__avatar" aria-hidden="true">S</div>
+        <div className="completion-preview__bubble">
+          <span className="completion-preview__line" style={{ width: '86%' }} />
+          <span className="completion-preview__line" style={{ width: '68%' }} />
+          <span className="completion-preview__line" style={{ width: '45%' }} />
+          {active && (
+            <CompletionGlow
+              key={signature}
+              effect={effect}
+              onEnd={() => setEndedSignature(signature)}
+            />
+          )}
+          {!effect.enabled && (
+            <span className="completion-preview__overlay">Эффект выключен</span>
+          )}
+        </div>
+      </div>
+      <div className="completion-preview__actions">
+        <button
+          type="button"
+          className="completion-preview__play"
+          onClick={replay}
+          disabled={!canPlay}
+        >
+          <span className="completion-preview__play-glyph" aria-hidden="true">▶</span>
+          Воспроизвести
+        </button>
+      </div>
+      {reducedMotion && (
+        <span className="completion-preview__hint">Анимации отключены в системе</span>
+      )}
+    </div>
+  )
+}
+
+/** Настройка эффекта завершения ответа: выключатель, стиль, направление, цвет, интенсивность, длительность. */
+function CompletionEffectPanel({ effect, onChange }: {
+  effect: CompletionEffect
+  onChange: (next: CompletionEffect) => void
+}) {
+  const [lastCustomHex, setLastCustomHex] = useState(
+    effect.color !== 'accent' ? effect.color : COMPLETION_DEFAULT_CUSTOM_COLOR,
+  )
+  const [hexDraft, setHexDraft] = useState<string | null>(null)
+
+  const patch = (p: Partial<CompletionEffect>) => {
+    onChange(normalizeCompletionEffect({ ...effect, ...p }))
+  }
+
+  const customColor = effect.color !== 'accent' ? effect.color : lastCustomHex
+  const colorMode = effect.color === 'accent' ? 'accent' : 'custom'
+
+  const pickColorMode = (mode: string) => {
+    setHexDraft(null)
+    if (mode === 'accent') {
+      patch({ color: 'accent' })
+      return
+    }
+    setLastCustomHex(customColor)
+    patch({ color: customColor })
+  }
+
+  const handleHexChange = (raw: string) => {
+    setHexDraft(raw)
+    if (isValidHex(raw)) {
+      const normalized = normalizeHex(raw)
+      setLastCustomHex(normalized)
+      patch({ color: normalized })
+    }
+  }
+
+  return (
+    <div className="completion-effect">
+      <div className="completion-effect__bar">
+        <span className="completion-effect__bar-label">Показывать эффект после ответа ассистента</span>
+        <Toggle aria-label="Волна завершения ответа" value={effect.enabled} onChange={v => patch({ enabled: v })} />
+      </div>
+
+      <div className="completion-effect__body">
+        <div className="completion-effect__controls">
+          <div className="completion-effect__row">
+            <span className="completion-effect__row-label">Стиль</span>
+            <SegmentedControl
+              value={effect.style}
+              onChange={v => patch({ style: v as CompletionStyle })}
+              options={COMPLETION_STYLE_OPTIONS}
+            />
+          </div>
+
+          {effect.style !== 'pulse' ? (
+            <div className="completion-effect__row">
+              <span className="completion-effect__row-label">Направление</span>
+              <SegmentedControl
+                value={effect.direction}
+                onChange={v => patch({ direction: v as CompletionEffect['direction'] })}
+                options={COMPLETION_DIRECTION_OPTIONS}
+              />
+            </div>
+          ) : (
+            <p className="completion-effect__note">Для стиля «Пульс» направление не используется</p>
+          )}
+
+          <div className="completion-effect__row">
+            <span className="completion-effect__row-label">Цвет</span>
+            <SegmentedControl
+              value={colorMode}
+              onChange={pickColorMode}
+              options={[
+                { value: 'accent', label: 'Акцент темы' },
+                { value: 'custom', label: 'Свой цвет' },
+              ]}
+            />
+          </div>
+
+          {colorMode === 'custom' && (
+            <div className="completion-effect__color-row">
+              <input
+                type="color"
+                className="completion-effect__color"
+                value={customColor}
+                onChange={e => {
+                  const v = e.target.value
+                  setLastCustomHex(v)
+                  setHexDraft(null)
+                  patch({ color: v })
+                }}
+                aria-label="Пользовательский цвет эффекта"
+              />
+              <input
+                type="text"
+                className="settings-input settings-input--sm completion-effect__hex"
+                value={hexDraft ?? customColor}
+                maxLength={7}
+                spellCheck={false}
+                autoComplete="off"
+                onChange={e => handleHexChange(e.target.value)}
+                onBlur={() => setHexDraft(null)}
+                aria-label="HEX-цвет эффекта"
+              />
+            </div>
+          )}
+
+          <div className="completion-effect__slider">
+            <div className="completion-effect__slider-head">
+              <span className="completion-effect__row-label">Интенсивность</span>
+              <span className="completion-effect__value">{effect.intensity}%</span>
+            </div>
+            <input
+              type="range"
+              min={10}
+              max={100}
+              step={5}
+              value={effect.intensity}
+              onChange={e => patch({ intensity: Number(e.target.value) })}
+              className="settings-slider"
+              aria-label="Интенсивность эффекта"
+            />
+          </div>
+
+          <div className="completion-effect__slider">
+            <div className="completion-effect__slider-head">
+              <span className="completion-effect__row-label">Длительность</span>
+              <span className="completion-effect__value">{(effect.duration / 1000).toFixed(1)} с</span>
+            </div>
+            <input
+              type="range"
+              min={0.6}
+              max={3}
+              step={0.1}
+              value={effect.duration / 1000}
+              onChange={e => patch({ duration: Math.round(Number(e.target.value) * 1000) })}
+              className="settings-slider"
+              aria-label="Длительность эффекта"
+            />
+          </div>
+        </div>
+
+        <CompletionEffectPreview effect={effect} />
+      </div>
+    </div>
+  )
+}
 // 36 встроенных тем (25 тёмных + 11 светлых) — данные из builtinThemes.ts
 // (единый источник: карточки здесь, шаблоны редактора тем, проверка isBuiltin).
 const THEMES = BUILTIN_THEMES.map(t => ({ id: t.id, label: t.label, group: t.group, colors: t.card }))
@@ -1243,6 +1477,11 @@ const AppearanceSection = memo(function AppearanceSection({ settings, onSet }: {
   const systemSyncLight = (settings['systemSyncLight'] as string) || 'light'
   const fontSizeUI = (settings['fontSizeUI'] as number) ?? 14
   const fontSizeChat = (settings['fontSizeChat'] as number) ?? 14
+  // Единый объект настроек эффекта завершения ответа (нормализуем на чтение).
+  const completionEffect = useMemo(
+    () => normalizeCompletionEffect(settings['completionEffect']),
+    [settings],
+  )
 
   // Клик по карточке: встроенная → theme=id; кастомная → activeCustomThemeId + theme='custom'.
   // (Старый код для неактивной кастомной карточки писал uuid в theme — чиним.)
@@ -1282,9 +1521,10 @@ const AppearanceSection = memo(function AppearanceSection({ settings, onSet }: {
       (settings['avatarStyle'] as string || 'hex') !== 'hex' ||
       (settings['showTime'] as string || 'hover') !== 'hover' ||
       !!settings['userMarkdown'] ||
-      settings['sendEffect'] === false
+      settings['sendEffect'] === false ||
+      !isDefaultCompletionEffect(completionEffect)
     )
-  }, [settings])
+  }, [settings, completionEffect])
 
   const handleAppearanceReset = useCallback(() => {
     onSet('theme', 'dark')
@@ -1302,6 +1542,7 @@ const AppearanceSection = memo(function AppearanceSection({ settings, onSet }: {
     onSet('showTime', 'hover')
     onSet('userMarkdown', false)
     onSet('sendEffect', true)
+    onSet('completionEffect', { ...defaultCompletionEffect })
   }, [onSet])
 
   const commitAccent = useCallback((c: string) => {
@@ -2051,6 +2292,18 @@ const AppearanceSection = memo(function AppearanceSection({ settings, onSet }: {
 
       <Field id="sendEffect" label="Эффект отправки" description="Ripple-вспышка на кнопке при отправке">
         <Toggle value={settings['sendEffect'] !== false} onChange={v => onSet('sendEffect', v)} />
+      </Field>
+
+      <Field
+        id="completionEffect"
+        label="Волна завершения ответа"
+        description="Световая волна по сообщению, когда ассистент закончил отвечать"
+        block
+      >
+        <CompletionEffectPanel
+          effect={completionEffect}
+          onChange={next => onSet('completionEffect', next)}
+        />
       </Field>
       </Group>
 

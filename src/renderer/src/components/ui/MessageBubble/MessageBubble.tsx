@@ -48,6 +48,7 @@ import {
 } from '../../../../../shared/attachmentMarkdown'
 import '../InlineAttachmentRenderer/InlineAttachmentRenderer.css'
 import 'katex/dist/katex.min.css'
+import { MessageCompletionGlow } from './CompletionGlow'
 import './MessageBubble.css'
 import { SystemDivider } from './SystemDivider'
 import {
@@ -1281,6 +1282,10 @@ const MessageContent = memo(function MessageContent({
             live-рендера с нестандартным id. */}
         {!isUser && !editorActive && !isLiveBubble && !isStreaming && messageSteps.length > 0 && (
           <MessageFileChanges steps={messageSteps} workdir={workdir} />
+        )}
+
+        {message.finishReason === 'done' && !editorActive && (
+          <MessageCompletionGlow key={message.id} message={message} />
         )}
 
         {/* Footer: кнопки действий + время + панель статистики */}
