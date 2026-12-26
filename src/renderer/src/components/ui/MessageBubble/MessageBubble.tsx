@@ -727,11 +727,12 @@ const MessageContent = memo(function MessageContent({
     liveThinking?.isLive === true
   )
 
-  // Текущее рассуждение уходит внутрь ленты, только если у последней итерации
-  // есть тулы (иначе оно рендерится отдельным блоком ниже — без дубля).
-  const liveThinkingInChain = isStreaming && (liveIters?.[liveIters.length - 1]?.steps.length ?? 0) > 0
-    ? liveThinking
-    : undefined
+  // Текущее рассуждение живёт ВНУТРИ ленты всегда, когда лента показана —
+  // в том числе если модель думает ПОСЛЕ последнего тула. Раньше условие
+  // требовало тулы у последней итерации, и такое рассуждение оказывалось
+  // отдельным блоком ЗА лентой работы. Нет ленты (тулов ещё не было) —
+  // блок рисуется отдельно, как и раньше.
+  const liveThinkingInChain = isStreaming && chainStepCount > 0 ? liveThinking : undefined
 
   // ── Контент под шагом ВНУТРИ ленты ────────────────────────────────────
   // Карточки саб-агентов рендерятся одним слотом под своей итерацией: блок
@@ -936,7 +937,10 @@ const MessageContent = memo(function MessageContent({
                 <div key={i} className={`message-iteration${editorActive ? ' message-iteration--editing' : ''}`}>
                   {/* Рассуждение: в ленте (выше) для итераций с тулами; здесь —
                       только когда тулов нет, и целиком в режиме редактора. */}
-                  {iter.thinking && (editorActive || !hasSteps) && (
+                  {/* Рассуждение итерации без тулов уже попало в сводку ленты
+                      («Размышления · Nс»), когда лента отрисована — отдельный
+                      блок снаружи не нужен, иначе оно висит за работой. */}
+                  {iter.thinking && (editorActive || (!hasSteps && chainStepCount === 0)) && (
                     <ThinkingBlock text={iter.thinking} thinkingMs={iter.thinkingMs} />
                   )}
                   {editorActive ? (
@@ -1088,7 +1092,7 @@ const MessageContent = memo(function MessageContent({
                 <div key={ii} className="message-segment">
                   {/* Итерация без тулов (финальный ответ / чистый reasoning) —
                       её текст и рассуждение остаются в сообщении. */}
-                  {iter.thinking && !hasSteps && (
+                  {iter.thinking && !hasSteps && chainStepCount === 0 && (
                     <ThinkingBlock text={iter.thinking} thinkingMs={iter.thinkingMs} />
                   )}
                   {!hasSteps && iterText && (
@@ -1130,9 +1134,9 @@ const MessageContent = memo(function MessageContent({
                 текст ещё в store до save). text убран из liveThinking —
                 ThinkingBlock читает его из store через storeChatId. */}
             {liveThinking && (liveThinking.isLive || liveThinking.ms !== undefined) &&
-              // Если у последней итерации есть тулы — live-thinking уже
-              // отрендерен последней строкой её цепочки (единая лента).
-              !(isStreaming && liveIters[liveIters.length - 1]?.steps?.length > 0) && (
+              // Если лента отрисована — live-thinking уже внутри неё
+              // (единая лента, в том числе когда тулов у итерации нет).
+              !liveThinkingInChain && (
               <ThinkingBlock
                 liveText={liveThinking?.text}
                 thinkingMs={liveThinking.ms}

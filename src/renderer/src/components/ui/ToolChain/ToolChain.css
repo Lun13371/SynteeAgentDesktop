@@ -154,7 +154,8 @@
 .tc2-iters-wrap {
   display: grid;
   grid-template-rows: 0fr;
-  transition: grid-template-rows 0.28s cubic-bezier(0.4, 0, 0.2, 1);
+  /* Сворачивание прогона в сводку — тем же спокойным движением, что и строки. */
+  transition: grid-template-rows 0.36s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .tc2-iters-wrap--open {
   grid-template-rows: 1fr;
@@ -206,7 +207,9 @@
   height: 24px;
   color: color-mix(in srgb, var(--row-color, #94a3b8) 42%, var(--text-muted));
   opacity: 0.85;
-  transition: color 0.2s ease, opacity 0.2s ease;
+  /* Появление и «остывание» иконки — плавное: активная и завершённая строка
+     не переключаются рывком. */
+  transition: color 0.4s ease, opacity 0.4s ease;
 }
 .tc2-rail--run {
   color: var(--row-color, var(--accent));
@@ -282,6 +285,8 @@
   color: var(--tc2-text);
   flex-shrink: 0;
   white-space: nowrap;
+  /* Активная строка «остывает» плавно: текст и иконка не переключаются рывком. */
+  transition: color 0.4s ease;
 }
 /* Глагол живёт в обёртке с кроссфейдом: старый и новый текст лежат в одной
    ячейке сетки, поэтому строка не прыгает по высоте при смене глагола. */
@@ -492,6 +497,9 @@
 
 /* ── Обычный текст модели внутри ленты ───────────────────────────────── */
 .tc2-note { padding: 2px 0 6px 0; }
+/* Тот же этапный отступ, что у строк: текст модели читается как отдельный
+   этап, а не прилипает к предыдущему действию. */
+.tc2-note--stage { margin-top: 8px; }
 .tc2-note-text {
   white-space: normal;
   overflow-wrap: anywhere;
@@ -530,16 +538,21 @@
 /* ── Анимации появления ─────────────────────────────────────────────── */
 /* Новая строка = новый DOM-узел, поэтому анимация проигрывается один раз
    и не может «потеряться» после перемонтирования. Только в живом прогоне:
-   в истории строки появляются без движения. */
+   в истории строки появляются без движения.
+   Кривая и длительность как в референсе: не рывок за 0.2с, а спокойное
+   протекание за 0.42с с easeOutExpo — глаз не режется. */
+/* Строка разворачивается слева направо (clip-path) с лёгким подъёмом:
+   так появление читается как «строка печатается», а не выскакивает блоком. */
 @keyframes tc2-row-in {
-  from { opacity: 0; translate: 0 6px; }
-  to   { opacity: 1; translate: 0 0; }
+  from { opacity: 0; translate: 0 5px; clip-path: inset(0 100% 0 0); }
+  to   { opacity: 1; translate: 0 0;    clip-path: inset(0 0 0 0); }
 }
 .tc2--running .tc2-iter,
 .tc2--running .tc2-note,
+.tc2--running .tc2-iter-extra,
 .tc2--running .tc2-live-action,
 .tc2--running .tc2-think-row {
-  animation: tc2-row-in 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  animation: tc2-row-in 0.42s cubic-bezier(0.16, 1, 0.3, 1);
 }
 /* Свернувшаяся лента после прогона: строки сразу в конечном состоянии. */
 .tc2--collapsed .tc2-iters { transition: none; }
@@ -552,11 +565,18 @@
    не двигаются вообще. */
 @media (prefers-reduced-motion: no-preference) {
   @keyframes tc2-verb-in {
-    from { opacity: 0; translate: 0 2px; }
+    from { opacity: 0; translate: 0 3px; }
     to   { opacity: 1; translate: 0 0; }
   }
-  .tc2--running .tc2-iter-verb > .tc2-verb-cur {
-    animation: tc2-verb-in 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  /* Мета строки (итог, время, счётчики) не выпрыгивает, а проявляется тем же
+     движением: десятки миллисекунд не читаются как информация, но взгляд
+     не дёргается. */
+  .tc2--running .tc2-iter-hint,
+  .tc2--running .tc2-iter-duration,
+  .tc2--running .tc2-iter-diffstat,
+  .tc2--running .tc2-iter-files-more,
+  .tc2--running .tc2-iter-state:not(.tc2-iter-state--run) {
+    animation: tc2-verb-in 0.34s cubic-bezier(0.16, 1, 0.3, 1);
   }
   /* Перелив активного глагола — тот же, что у живого заголовка, но медленнее. */
   .tc2--running .tc2-iter--run:not(.tc2-iter--fail) .tc2-iter-verb > .tc2-verb-cur {
@@ -570,19 +590,18 @@
     -webkit-background-clip: text;
     background-clip: text;
     -webkit-text-fill-color: transparent;
-    animation:
-      tc2-verb-in 0.24s cubic-bezier(0.22, 1, 0.36, 1),
-      tc2-verb-shine 2.4s linear infinite;
+    animation: tc2-verb-shine 3s linear infinite;
   }
   /* Строка вложенного вызова execute_code тоже въезжает. */
   .tc2--running .tc2-trace-row {
-    animation: tc2-verb-in 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    animation: tc2-verb-in 0.34s cubic-bezier(0.16, 1, 0.3, 1);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .tc2--running .tc2-iter,
   .tc2--running .tc2-note,
+  .tc2--running .tc2-iter-extra,
   .tc2--running .tc2-live-action,
   .tc2--running .tc2-think-row,
   .tc2-rail--run svg,

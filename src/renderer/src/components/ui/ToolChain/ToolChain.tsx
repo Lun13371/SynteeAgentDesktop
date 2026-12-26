@@ -195,15 +195,16 @@ export interface ToolChainSection {
 const NO_GROUP_TOOLS = new Set(['spawn_agent', 'ask_user', 'update_todo'])
 
 type ChainEntry =
-  | { kind: 'text'; key: string; text: string; si: number }
+  | { kind: 'text'; key: string; text: string; si: number; stage?: boolean }
   | { kind: 'single'; key: string; iter: Iteration; si: number; stage?: boolean }
   | { kind: 'group'; key: string; group: GroupSummary; iters: Iteration[]; si: number; stage?: boolean }
-  /** Все рассуждения хода работы одной раскрываемой строкой («Размышления · 48с»).
-   *  Раньше на каждое рассуждение рисовалась своя строка «Размышление · 248мс»,
-   *  и лента выглядела как лог: каждая вторая строка — размышление. */
-  | { kind: 'thinking'; key: string; items: Array<{ text: string; ms?: number }>; ms: number }
-  | { kind: 'steer'; key: string; step: ToolStep; si: number }
-  | { kind: 'assistant'; key: string; step: ToolStep; si: number }
+  /** Рассуждение раунда — на своём месте в ленте, одной раскрываемой строкой
+   *  «Размышление · 2.3с». Свёрнутое, оно не шумит (в отличие от старого
+   *  ThinkingBlock), но остаётся там, где модель действительно думала, а не
+   *  собирается всё в один блок в конце работы. */
+  | { kind: 'thinking'; key: string; items: Array<{ text: string; ms?: number }>; ms: number; si?: number; stage?: boolean }
+  | { kind: 'steer'; key: string; step: ToolStep; si: number; stage?: boolean }
+  | { kind: 'assistant'; key: string; step: ToolStep; si: number; stage?: boolean }
 
 /**
  * execute_code — служебная обёртка: пользователю важно, ЧТО изменилось, а не
@@ -280,14 +281,27 @@ function buildChain(
   liveMode: boolean,
 ): ChainEntry[] {
   const flat: ChainEntry[] = []
-  const thinkings: Array<{ text: string; ms?: number }> = []
 
   sectionIters.forEach((iters, si) => {
     const sec = sections[si] ?? {}
-    // Рассуждения больше не занимают по строке: они копятся и показываются
-    // одной раскрываемой строкой в конце хода работы. Во время прогона
-    // текущее рассуждение идёт отдельным live-блоком (liveThinking).
-    if (sec.thinking) thinkings.push({ text: sec.thinking, ms: sec.thinkingMs })
+    // Рассуждение раунда стоит НА СВОЁМ месте — перед его текстом и тулами.
+    // Одна свёрнутая строка «Размышление · 2.3с»: не шумит, но и не пропадает
+    // и не съезжает в общий блок в конце работы.
+    //
+    // Пустые рассуждения не показываем: провайдер шлёт thinking-блок и на
+    // раунды, где модель не думала — в базе это один пробел/перевод строки
+    // с thinkingMs 20–60мс. Такие «фантомные» строки после каждого действия
+    // только засоряли ленту.
+    const thinkingText = sec.thinking?.trim()
+    if (thinkingText) {
+      flat.push({
+        kind: 'thinking',
+        key: `th-${si}`,
+        items: [{ text: thinkingText, ms: sec.thinkingMs }],
+        ms: sec.thinkingMs ?? 0,
+        si,
+      })
+    }
     if (sec.text) flat.push({ kind: 'text', key: `tx-${si}`, text: sec.text, si })
     // §steer: идём по raw-steps секции, чтобы карточка реплики встала на своё
     // место в ленте. Для секций без steer результат идентичен iters.
@@ -373,14 +387,13 @@ function buildChain(
     const sig = e.kind === 'single'
       ? describeActivity(e.iter.call.toolName, e.iter.call.toolArgs).kind
       : e.kind
-    if (prevSig && sig !== prevSig && (e.kind === 'single' || e.kind === 'group')) e.stage = true
+    // Этапный отступ получают все строки, включая рассуждения: иначе
+    // «Размышление» прилипало к предыдущему тулу вплотную, а следующий
+    // тул отъезжал на 8px — и спейсинг выглядел рваным.
+    if (prevSig && sig !== prevSig) e.stage = true
     prevSig = sig
   }
 
-  if (!liveMode && thinkings.length > 0) {
-    const ms = thinkings.reduce((sum, t) => sum + (t.ms ?? 0), 0)
-    out.push({ kind: 'thinking', key: 'thinking-all', items: thinkings, ms })
-  }
   return out
 }
 
@@ -950,40 +963,95 @@ const DiffBlock = memo(function DiffBlock({ diff, path, isFail }: {
   )
 }, (prev, next) => prev.diff === next.diff && prev.path === next.path && prev.isFail === next.isFail)
 
+/** Системная настройка «меньше движения» — читаем один раз на анимацию. */
+function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+}
+
 /**
- * Глагол строки с мягкой сменой текста: «Выполняю команду» → «Выполнил команду».
- * Старое значение остаётся в DOM до конца анимации и гаснет поверх нового —
- * настоящий кроссфейд, а не рывок. Таймеров нет: старый узел снимается по
- * onAnimationEnd, поэтому DOM не растёт.
+ * Печатная машинка для короткого текста: при смене значения текст набирается
+ * посимвольно. rAF-цикл сам завершается по времени и отменяется на unmount —
+ * ни таймеров, ни накопления узлов. На первом рендере (mount) текст уже полный:
+ * анимацию появления делает сама строка (tc2-row-in).
  */
-const VerbSwap = memo(function VerbSwap({ text, className }: { text: string; className?: string }) {
+function useTypewriter(text: string, enabled: boolean): string {
+  // В состоянии лежит и «для какого текста» набрана строка: пока новый текст
+  // ещё не начал печататься, показываем пустоту, а не прошлый глагол.
+  const [state, setState] = useState<{ forText: string; value: string }>({ forText: text, value: text })
+  const mountedRef = useRef(false)
+  useEffect(() => {
+    if (!mountedRef.current) {
+      mountedRef.current = true
+      setState({ forText: text, value: text })
+      return
+    }
+    const chars = Array.from(text)
+    if (!enabled || prefersReducedMotion() || chars.length < 2) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setState({ forText: text, value: text })
+      return
+    }
+    const dur = Math.min(460, 160 + chars.length * 24)
+    const started = performance.now()
+    let raf = 0
+    setState({ forText: text, value: '' })
+    const tick = (now: number) => {
+      const p = Math.min(1, (now - started) / dur)
+      setState({ forText: text, value: chars.slice(0, Math.ceil(p * chars.length)).join('') })
+      if (p < 1) raf = requestAnimationFrame(tick)
+    }
+    raf = requestAnimationFrame(tick)
+    return () => { if (raf) cancelAnimationFrame(raf) }
+  }, [text, enabled])
+  if (!enabled) return text
+  return state.forText === text ? state.value : ''
+}
+
+/**
+ * Глагол строки: при смене «Выполняю» → «Выполнил» новый текст набирается
+ * посимвольно, а старое значение гаснет поверх него (кроссфейд), поэтому
+ * строка не прыгает ни по ширине, ни по высоте. Таймеров нет: старый узел
+ * снимается по onAnimationEnd.
+ */
+const VerbSwap = memo(function VerbSwap({ text, className, animate }: {
+  text: string
+  className?: string
+  /** Живой прогон: анимация допустима. В истории текст статичен. */
+  animate?: boolean
+}) {
   const [prev, setPrev] = useState<string | null>(null)
   const [shown, setShown] = useState(text)
   if (text !== shown) {
     setPrev(shown)
     setShown(text)
   }
+  if (!animate && prev !== null) setPrev(null)
+  const typed = useTypewriter(text, !!animate)
   return (
     <span className={className ? `tc2-verb-swap ${className}` : 'tc2-verb-swap'}>
-      {prev !== null && (
+      {prev !== null && animate && (
         <span className="tc2-verb-old" aria-hidden="true" onAnimationEnd={() => setPrev(null)}>
           {prev}
         </span>
       )}
-      <span key={text} className="tc2-verb-cur">{text}</span>
+      <span key={text} className="tc2-verb-cur">{typed}</span>
     </span>
   )
 })
 
 // Один блок итерации
 const IterationBlock = memo(function IterationBlock({
-  iter, isRunning, mode, liveSessionId, chatId, workdir, stage,
+  iter, isRunning, mode, liveSessionId, chatId, workdir, stage, animate,
 }: {
   iter: Iteration
   isRunning: boolean
   mode: ToolOutputMode
   /** Начало нового смыслового этапа — чуть больше воздуха сверху. */
   stage?: boolean
+  /** Живой прогон: глагол перепечатывается при смене, в истории — статичен. */
+  animate?: boolean
   liveSessionId?: string
   /** §stop-tool — chatId для остановки выполняющегося run_command. */
   chatId?: string
@@ -1134,7 +1202,7 @@ const IterationBlock = memo(function IterationBlock({
           onClick={toggleOpen}
           title={durMs != null ? `${descriptor.label} · ${formatDuration(durMs)}` : descriptor.label}
         >
-          <VerbSwap className="tc2-iter-verb" text={verbText} />
+          <VerbSwap className="tc2-iter-verb" text={verbText} animate={animate} />
 
           {descriptor.service && <span className="tc2-iter-service">{descriptor.service}</span>}
 
@@ -1427,10 +1495,6 @@ const IterationBlock = memo(function IterationBlock({
   prev.liveSessionId === next.liveSessionId &&
   prev.chatId === next.chatId && prev.workdir === next.workdir)
 
-// Сколько итераций показываем при раскрытии цепочки и шаг догрузки.
-const ITERS_PAGE = 15
-const ITERS_CHUNK = 10
-
 // Тик таймера обновляет только цифры, не цепочку и не подпись действия.
 const LiveTimer = memo(function LiveTimer({ startTime }: { startTime?: number }) {
   const [mountedAt] = useState(Date.now)
@@ -1450,19 +1514,19 @@ const LiveTimer = memo(function LiveTimer({ startTime }: { startTime?: number })
   return <span className="tc2-elapsed tc2-elapsed--live">{elapsedStr}</span>
 })
 
-// ── Размышления одной строкой ─────────────────────────────────────────
-// Десяток строк «Размышление · 248мс» вперемешку с действиями превращал ленту
-// в лог выполнения программы. Теперь все рассуждения хода работы — одна
-// раскрываемая строка с суммарным временем; содержимое доступно в
-// хронологическом порядке, ничего не теряется.
-const ThinkingSummary = memo(function ThinkingSummary({ items, ms }: {
+// ── Рассуждение раунда строкой ленты ──────────────────────────────────
+// Свёрнутая строка «Размышление · 2.3с» стоит там, где модель думала —
+// перед своими тулами. Разворачивается в текст. Один блок на раунд, а не
+// общая свалка всех рассуждений в конце работы.
+const ThinkingSummary = memo(function ThinkingSummary({ items, ms, stage }: {
   items: Array<{ text: string; ms?: number }>
   ms: number
+  stage?: boolean
 }) {
   const [open, setOpen] = useState(false)
   const remeasure = useChatRemeasure()
   return (
-    <div className="tc2-iter tc2-iter--think">
+    <div className={`tc2-iter tc2-iter--think${stage ? ' tc2-iter--stage' : ''}`}>
       <div className="tc2-rail" style={{ '--row-color': '#a78bfa' } as React.CSSProperties} aria-hidden="true">
         <AppIcon name="sparkles" size="xs" />
       </div>
@@ -1472,7 +1536,7 @@ const ThinkingSummary = memo(function ThinkingSummary({ items, ms }: {
           onClick={() => setOpen(v => !v)}
           title="Рассуждения агента"
         >
-          <span className="tc2-iter-verb">Размышления</span>
+          <span className="tc2-iter-verb">{items.length > 1 ? 'Размышления' : 'Размышление'}</span>
           {ms > 0 && <span className="tc2-iter-hint">{formatDoneDuration(ms)}</span>}
           <span className="tc2-iter-spacer" />
           <AppIcon name={open ? 'chevronUp' : 'chevronDown'} size="xs" />
@@ -1708,12 +1772,6 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
     followGate: () => liveMode && !collapsed,
     buttonEnabled: liveMode && !collapsed,
   })
-  // Окно видимых итераций: длинные цепочки (100+ тулов) при раскрытии раньше
-  // монтировали ВСЕ IterationBlock разом (со stagger-анимациями и springs) →
-  // фриз. Показываем последние ITERS_PAGE, кнопка «предыдущие» расширяет окно
-  // к началу. Live-хвост (последние действия) виден всегда.
-  const [itersExtra, setItersExtra] = useState(0)
-
   // ── Мемоизированные агрегаты — раньше 4× filter/some на каждом рендере ──
   // ToolChain ре-рендерится при каждом токен-флеше (50мс) во время стриминга.
   // 4× filter/some по iters + 1× filter по steps = O(n) на каждый рендер.
@@ -1782,13 +1840,6 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   // Время старта для тикающего таймера (стабильное — timestamp первого шага).
   const runStartTime = allSteps[0]?.timestamp
 
-  // ── Видимое окно ленты ──
-  // ITERS_PAGE ограничивает количество монтируемых тул-блоков: длинные
-  // цепочки (100+ тулов) при раскрытии монтировали всё разом → фриз.
-  // Показываем хвост, кнопка «предыдущие» расширяет окно к началу.
-  const visibleCount = Math.min(iters.length, ITERS_PAGE + itersExtra)
-  const hiddenCount = iters.length - visibleCount
-
   // ── Единая лента сообщения: Think → текст → тулы → Think → … ──
   // Структура строится по liveMode (isRunning || busy), а НЕ по isRunning:
   // isRunning на время прогона мигает (между «тул завершился» и «следующий
@@ -1808,23 +1859,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
       else if (e.kind === 'group') n += e.iters.length
     }
     return n
-  }, [chain])  // Обрезаем по окну — сколько тул-итераций уже «спрятано» в начале ленты.
-  const visibleChain = useMemo(() => {
-    if (hiddenCount <= 0) return chain
-    let skip = hiddenCount
-    let startIdx = 0
-    for (let i = 0; i < chain.length; i++) {
-      const e = chain[i]
-      if (e.kind === 'single') {
-        if (skip === 0) { startIdx = i; break }
-        skip--
-      } else if (e.kind === 'group') {
-        if (e.iters.length >= skip) { startIdx = i; break }
-        skip -= e.iters.length
-      }
-    }
-    return startIdx > 0 ? chain.slice(startIdx) : chain
-  }, [chain, hiddenCount])
+  }, [chain])
 
   // Появление новых строк анимирует CSS (.tc2--running .tc2-iter-header),
   // а не JS: анимация привязана к монтированию элемента в DOM, поэтому не
@@ -1962,15 +1997,10 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
               расти может что угодно внутри (вывод команды, reasoning, diff),
               отклик нужен на РЕАЛЬНЫЙ рост содержимого, а не на re-render. */}
           <div className="tc2-iters-inner" ref={innerRef}>
-            {hiddenCount > 0 && (
-              <button className="tc2-show-more" onClick={() => setItersExtra(e => e + ITERS_CHUNK)}>
-                Показать ещё {Math.min(ITERS_CHUNK, hiddenCount)} из {hiddenCount} предыдущих действий
-              </button>
-            )}
-            {visibleChain.map((entry) => {
+            {chain.map((entry) => {
               // Рассуждение — строкой ленты (Think внутри окна хода работы).
               if (entry.kind === 'thinking') {
-                return <ThinkingSummary key={entry.key} items={entry.items} ms={entry.ms} />
+                return <ThinkingSummary key={entry.key} items={entry.items} ms={entry.ms} stage={entry.stage} />
               }
               // Обычный текст модели перед тулами — тоже внутри ленты, чтобы
               // при сворачивании хода работы он уходил вместе с ним, а не
@@ -1982,7 +2012,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
               // серый монолит, в котором пустые строки стрима давали провалы.
               if (entry.kind === 'text') {
                 return (
-                  <div key={entry.key} className="tc2-note">
+                  <div key={entry.key} className={`tc2-note${entry.stage ? ' tc2-note--stage' : ''}`}>
                     <div className="tc2-note-text message-content selectable">
                       <ParsedContent
                         text={entry.text}
@@ -2033,6 +2063,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                     isRunning={!!isRunning}
                     mode={mode}
                     stage={entry.stage}
+                    animate={liveMode}
                     liveSessionId={runCmdActive && iter.call.toolName === 'run_command' && !iter.result ? runCmdSessionId : undefined}
                     chatId={chatId}
                     workdir={workdir}
@@ -2063,16 +2094,33 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                 «ход работы» читался одной лентой (Think → тулы → Think).
                 ThinkingBlock сам подписан на store по storeChatId — токены
                 ре-рендерят только его, не всю цепочку. */}
-            {liveThinking && (liveThinking.isLive || liveThinking.ms !== undefined) && (
-              <div className="tc2-thinking-embed tc2-thinking-embed--live">
-                <ThinkingBlock
-                  thinkingMs={liveThinking.ms}
-                  isLive={liveThinking.isLive}
-                  storeChatId={liveThinking.storeChatId}
-                  liveText={liveThinking.text}
-                />
-              </div>
-            )}
+            {/* Живой блок рассуждения: появление и уход — по высоте, а не
+                мгновенным unmount. Когда прогон заканчивается, провайдер
+                перестаёт передавать liveThinking — раньше блок пропадал одним
+                кадром, теперь плавно схлопывается. */}
+            <AnimatePresence initial={false}>
+              {liveThinking && (liveThinking.isLive || liveThinking.ms !== undefined) && (
+                <motion.div
+                  key="live-thinking"
+                  className="tc2-thinking-embed tc2-thinking-embed--live"
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: 'auto', opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={{
+                    height: { duration: 0.36, ease: [0.22, 1, 0.36, 1] },
+                    opacity: { duration: 0.26, ease: 'easeOut' },
+                  }}
+                  style={{ overflow: 'hidden' }}
+                >
+                  <ThinkingBlock
+                    thinkingMs={liveThinking.ms}
+                    isLive={liveThinking.isLive}
+                    storeChatId={liveThinking.storeChatId}
+                    liveText={liveThinking.text}
+                  />
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
         </div>
       </div>
