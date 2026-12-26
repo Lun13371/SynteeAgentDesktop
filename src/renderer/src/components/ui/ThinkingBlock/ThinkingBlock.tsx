@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useMemo, useCallback, memo } from 'react'
 import { useChatStore } from '../../../store/chat.store'
+import { useSmartScroll } from '../../../hooks/useSmartScroll'
 import './ThinkingBlock.css'
 
 interface ThinkingBlockProps {
@@ -134,6 +135,7 @@ const ThinkingBlock = memo(function ThinkingBlock({ text, liveText, thinkingMs, 
   // Persisted-блок (из БД) — свёрнут по умолчанию, раскрывается по клику.
   const [open, setOpen] = useState(!!isLive)
   const bodyRef = useRef<HTMLDivElement>(null)
+  const textRef = useRef<HTMLDivElement>(null)
   const prevLiveRef = useRef<boolean>(!!isLive)
   // Запоминаем, что пользователь сам закрыл/открыл — не перебиваем его выбор
   const userToggledRef = useRef(false)
@@ -164,12 +166,16 @@ const ThinkingBlock = memo(function ThinkingBlock({ text, liveText, thinkingMs, 
     ? storeThinking
     : typeof liveText === 'string' ? liveText : typeof text === 'string' ? text : ''
 
-  // Автоскролл текста при стриминге
-  useEffect(() => {
-    if (open && isLive && bodyRef.current) {
-      bodyRef.current.scrollTop = bodyRef.current.scrollHeight
-    }
-  }, [displayText, open, isLive])
+  // Автоскролл текста при стриминге — общий Smart Scroll (пресет thinking):
+  // следует за хвостом, пока идёт live и пользователь не отлистнул вверх;
+  // ручная прокрутка внутри рассуждения больше не перебивается. Кнопки тут нет.
+  useSmartScroll({
+    preset: 'thinking',
+    scrollRef: bodyRef,
+    contentRef: textRef,
+    followGate: () => !!isLive,
+    buttonEnabled: false,
+  })
 
   // Мемоизируем split — раньше .split('\n').map() на каждом рендере (а рендер
   // происходит на каждом токене стрима — 50мс). Теперь только при смене текста.
@@ -209,7 +215,7 @@ const ThinkingBlock = memo(function ThinkingBlock({ text, liveText, thinkingMs, 
       {open && (
         <div className={`tb-body ${isLive ? 'tb-body--live' : ''}`}>
           <div className="tb-body-inner" ref={bodyRef}>
-            <div className="tb-text">
+            <div className="tb-text" ref={textRef}>
               {lines.map((line, i) => (
                 <p key={i} className={line.trim() === '' ? 'tb-line--empty' : 'tb-line'}>
                   {line || '\u00A0'}

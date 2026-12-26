@@ -223,6 +223,9 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
   const [customCommands, setCustomCommands] = useState<SlashCommand[]>([])
 
   const scrollContainerRef = useRef<HTMLDivElement>(null)
+  // Контент ленты (высота virtualizer.getTotalSize()) — Smart Scroll следит
+  // за его ростом/сжатием через ResizeObserver.
+  const chatContentRef = useRef<HTMLDivElement>(null)
   const chatInputWrapRef = useRef<HTMLDivElement>(null)
 
   // ── Загрузка модели / reasoning при монтировании ──
@@ -406,6 +409,7 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
     handleTouchMove,
   } = useChatAutoscroll({
     scrollContainerRef,
+    contentRef: chatContentRef,
     isStreaming: isTyping,
     onScrollExtra: () => {
       const el = scrollContainerRef.current
@@ -792,7 +796,8 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
     } else {
       addMessage(userMsg)
       initChatSend(chatId)
-      requestAnimationFrame(() => pinAutoscroll(true))
+      // Мгновенный прыжок; низ дожимает окно «липкого низа» движка.
+      pinAutoscroll(true)
     }
   }, [chatId, customCommands, replyTo, isIncognito, planningMode, askMode, imageMode, activeMode, reasoningValue, addMessage, setMessagesWindow, pinAutoscroll, chat])
 
@@ -891,7 +896,7 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
             </div>
           )}
           <ChatRemeasureContext.Provider value={requestRemeasure}>
-            <div style={{ height: virtualizer.getTotalSize(), width: '100%', position: 'relative' }}>
+            <div ref={chatContentRef} style={{ height: virtualizer.getTotalSize(), width: '100%', position: 'relative' }}>
               {virtualizer.getVirtualItems().map(vItem => {
                 const msg = displayMessages[vItem.index]
                 const isLive = msg.id === 'split-live-streaming-bubble'

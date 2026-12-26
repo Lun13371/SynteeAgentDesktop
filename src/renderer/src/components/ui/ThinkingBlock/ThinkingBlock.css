@@ -134,6 +134,8 @@
   padding: 6px 0 6px 20px;
   border-left: 2px solid var(--overlay-3);
   contain: content;
+  /* Колесо внутри рассуждения не утаскивает за собой сообщение/чат. */
+  overscroll-behavior: contain;
 }
 .tb-body-inner::-webkit-scrollbar { width: 2px; }
 .tb-body-inner::-webkit-scrollbar-track { background: transparent; }

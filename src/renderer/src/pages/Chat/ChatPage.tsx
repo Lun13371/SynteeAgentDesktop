@@ -334,6 +334,10 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
 
   const { add: toast } = useToast()
   const scrollContainerRef = useRef<HTMLDivElement>(null)
+  // Контент ленты (контейнер высотой virtualizer.getTotalSize()). Нужен
+  // Smart Scroll: ResizeObserver на самом скроллере НЕ видит рост содержимого
+  // (его бэкс-бокс не меняется), поэтому следим за этим узлом.
+  const chatContentRef = useRef<HTMLDivElement>(null)
   const chatInputWrapRef = useRef<HTMLDivElement>(null)
   const [toolOutputMode, setToolOutputMode] = useState<ToolOutputMode>('normal')
   const [isLoadingMessages, setIsLoadingMessages] = useState(false)
@@ -759,7 +763,10 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
       // НЕ прыгаем в низ, если пользователь читает выше: раньше pin(true) на
       // каждом завершении прогона утаскивал его к последнему сообщению. Догон
       // низа остаётся только для тех, кто и так прилип к низу.
-      if (pinnedRef.current) requestAnimationFrame(() => pinAutoscroll(true))
+      // Отложенный pin не нужен: окно «липкого низа» (stickMs) у движка
+      // дожимает низ после перемеров виртуализатора само. А отложенный вызов
+      // мог вернуть вниз того, кто уже начал читать.
+      if (pinnedRef.current) pinAutoscroll(true)
     }
     prevRunSoundStatusRef.current = { chatId: currentChatId, status }
     // pinAutoscroll объявлен ниже по коду (const), включать в deps нельзя —
@@ -1482,6 +1489,7 @@ const chatId = compactingCurrentChatIdRef.current
     handleTouchMove,
   } = useChatAutoscroll({
     scrollContainerRef,
+    contentRef: chatContentRef,
     isStreaming: isTyping,
     onScrollExtra: () => {
       const el = scrollContainerRef.current
@@ -2514,12 +2522,11 @@ const chatId = compactingCurrentChatIdRef.current
       // Запрос стартовал сразу — показываем user-сообщение и live-пузырь.
       addMessage(userMsg)
       initChatSend(chatId)
-      // Принудительно скроллим вниз — addMessage обновит DOM, и scrollHeight
-      // станет актуальным. Двойной rAF: первый кадр — React коммитит DOM +
-      // виртуализатор рендерит новый item с оценочным размером, второй кадр —
-      // scrollHeight актуален, прыгаем к низу. Без двойного rAF виртуализатор
-      // может ещё не отдать итоговую высоту → скролл к позиции «без сообщения».
-      requestAnimationFrame(() => requestAnimationFrame(() => pinAutoscroll(true)))
+      // Мгновенный прыжок в низ. Дожимать низ после перемеров виртуализатора
+      // (новый live-пузырь получает оценочную высоту) будет окно «липкого
+      // низа» движка — двойной rAF больше не нужен: он мог вернуть вниз того,
+      // кто уже начал листать.
+      pinAutoscroll(true)
     }
 
     // ── Обновляем историю навигации по стрелкам ──
@@ -3378,6 +3385,7 @@ const chatId = compactingCurrentChatIdRef.current
               )}
               <ChatRemeasureContext.Provider value={requestRemeasure}>
                 <div
+                  ref={chatContentRef}
                   style={{
                     height: virtualizer.getTotalSize(),
                     width: '100%',

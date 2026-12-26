@@ -359,6 +359,9 @@
   word-break: break-word;
   max-height: 320px;
   overflow-y: auto;
+  /* Вывод команды — самостоятельная область прокрутки: колесо на его краю
+     не уносит ход работы и чат. */
+  overscroll-behavior: contain;
 }
 
 /* ── Файловая операция (write_file / edit_file) ───────────────────────── */

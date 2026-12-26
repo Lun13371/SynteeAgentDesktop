@@ -407,6 +407,9 @@
   gap: 0;
   opacity: 0;
   transition: opacity 0.2s ease, padding 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  /* Якорь чтения восстанавливает Smart Scroll сам — нативный scroll-anchoring
+     Chromium дал бы двойную компенсацию (рывок при схлопывании карточек). */
+  overflow-anchor: none;
 }
 .tc2-iters-wrap--open .tc2-iters {
   opacity: 1;

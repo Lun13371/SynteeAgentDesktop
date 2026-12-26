@@ -14,6 +14,7 @@ import type { ToolOutputMode, SteerAttachmentMeta, Attachment } from '../../../.
 import { getSubagentRole } from '../../../../../shared/subagent-roles'
 import { useChatRemeasure } from '../MessageBubble/remeasure'
 import { removePendingSteer } from '../../../hooks/chatRunRuntime'
+import { useSmartScroll } from '../../../hooks/useSmartScroll'
 import { stripAttachTokens } from '../../../../../shared/attachmentMarkdown'
 import { copyToClipboard } from '../../../utils/clipboard'
 import renderInlineAttachments from '../InlineAttachmentRenderer/InlineAttachmentRenderer'
@@ -683,6 +684,12 @@ const LiveCommandOutput = memo(function LiveCommandOutput({ sessionId, command, 
   const pendingRef = useRef(false)
   const preRef = useRef<HTMLPreElement>(null)
 
+  // Автоскролл вывода — через общий Smart Scroll (пресет terminal): следует за
+  // хвостом, пока пользователь не отлистнул вверх; кнопка возврата тут не
+  // нужна. Раньше эффект при каждом обновлении вывода делал синхронный
+  // scrollTop = scrollHeight, что форсило layout 50KB-<pre> на каждый — джанк.
+  const { notifyLayout } = useSmartScroll({ preset: 'terminal', scrollRef: preRef })
+
   useEffect(() => {
     if (!sessionId) return
     bufRef.current = ''
@@ -713,16 +720,11 @@ const LiveCommandOutput = memo(function LiveCommandOutput({ sessionId, command, 
     }
   }, [sessionId])
 
-  // Авто-скролл вниз при обновлении — только если пользователь и так у низа.
-  // Раньше скроллили всегда: чтение середины вывода отрывалось потоком, а
-  // каждый scrollTop=scrollHeight форсил синхронный layout 50KB-<pre> на
-  // каждый rAF-апдейт → джанк во время долгих команд.
+  // Вывод обновился — сообщаем движку, что контент изменился (у <pre> нет
+  // внутреннего узла, за которым можно было бы наблюдать ResizeObserver).
   useEffect(() => {
-    const pre = preRef.current
-    if (!pre) return
-    const nearBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 48
-    if (nearBottom) pre.scrollTop = pre.scrollHeight
-  }, [output])
+    notifyLayout()
+  }, [output, notifyLayout])
 
   // Одна и та же карточка, что и у завершённой команды: команда сверху,
   // потоковый вывод ниже — без отдельного блока «Вывод».
@@ -1550,10 +1552,23 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
     [textHasMath],
   )
   const textMdComponents = useMemo(() => createMdComponents({ workdir }), [workdir])
-  // Прилип ли автоскролл к хвосту ленты. true — новые действия подтягиваются
-  // вниз; false — пользователь ушёл читать историю, его не трогаем.
-  const pinnedRef = useRef(true)
-  const [showJumpDown, setShowJumpDown] = useState(false)
+
+  // ── Автоскролл живого окна — общий Smart Scroll ──────────────────────────
+  // Раньше здесь была своя реализация (~150 строк: ResizeObserver + ручной
+  // «прилип/отлип» + scrollTop = scrollHeight рывками). Теперь единый движок:
+  //   • follow  — идёт прогон, окно раскрыто: плавный догон низа по времени;
+  //   • reading — пользователь отлистнул вверх: позицию держит якорь чтения
+  //     по data-tc-step (сжатие карточки над читаемым не уносит текст);
+  //   • кнопка «к последним» — производная от фактической геометрии и
+  //     состояния, показывается только в живом окне и только когда реально
+  //     далеко от низа; в follow её не бывает.
+  const { showJumpButton, pinToBottom } = useSmartScroll({
+    preset: 'toolchain',
+    scrollRef: itersRef,
+    contentRef: innerRef,
+    followGate: () => liveMode && !collapsed,
+    buttonEnabled: liveMode && !collapsed,
+  })
   // Окно видимых итераций: длинные цепочки (100+ тулов) при раскрытии раньше
   // монтировали ВСЕ IterationBlock разом (со stagger-анимациями и springs) →
   // фриз. Показываем последние ITERS_PAGE, кнопка «предыдущие» расширяет окно
@@ -1691,153 +1706,26 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   // зависит от того, «видел» ли компонент шаг раньше, и не может молча
   // пропуститься после перемонтирования чата или виртуализатора.
 
-  // Источник отклика — ResizeObserver на внутреннем контейнере ленты
-  // (см. эффект ниже): отдельный счётчик длины текста больше не нужен,
-  // рост <pre>-вывода и reasoning ловится самим RO.
+  // (автоскролл живого окна перенесён в общий Smart Scroll — вызов
+  // useSmartScroll выше: одна машина состояний на все области прокрутки.)
 
-  // ── Умный автоскролл живого окна ────────────────────────────────────
-  // Подписываемся на РЕАЛЬНЫЙ рост содержимого (ResizeObserver), а не на
-  // React-рендеры: вывод команды стримится внутри <pre>, reasoning растёт из
-  // Zustand, diff/detals раскрываются по анимации — на всё это нужен отклик.
-  //   • прилип (pinned) — пользователь у низа (зазор < 24px): тянем хвост;
-  //   • отпустил — прокрутил вверх читать: НЕ трогаем скролл, показываем
-  //      кнопку «к последним действиям»;
-  //   • сам вернулся в низ → снова прилипает, кнопка гаснет.
-  // Пороги: 24px на определение «у низа» — чтобы «у низа» ловилось и после
-  // дробного scrollTop с HiDPI.
-  useEffect(() => {
-    const el = itersRef.current
-    const inner = innerRef.current
-    if (!el || !inner) return
-    const BOTTOM_GAP = 24
-    const atBottom = () => el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_GAP
-    const stick = () => { el.scrollTop = el.scrollHeight }
-    // Высота контента на прошлом scroll-событии. Нужна, чтобы отличить
-    // РУЧНОЙ доезд до низа от КЛАМПА: когда выполнявшийся тул схлопывается в
-    // итоговую карточку, scrollHeight падает, Chromium прижимает scrollTop к
-    // новому низу → «atBottom» → ложный re-pin → следующее RO-событие
-    // утаскивало читающего выше вниз.
-    let prevSh = el.scrollHeight
-    // Свежий жест пользователя внутри окна (колесо/кнопка мыши/клавиатура).
-    // Только он даёт право «прилипнуть» — не программные сдвиги.
-    let gestureAt = 0
-    const markGesture = () => { gestureAt = performance.now() }
-
-    const onScroll = () => {
-      const sh = el.scrollHeight
-      const shrank = sh < prevSh - 1
-      prevSh = sh
-      const bottom = atBottom()
-      const fresh = performance.now() - gestureAt < 600
-      if (shrank) {
-        // Сжатие контента — не повод менять прилипание и не повод прыгать.
-        setShowJumpDown(v => {
-          const next = liveMode && !bottom
-          return v === next ? v : next
-        })
-        return
-      }
-      if (bottom && !pinnedRef.current && fresh) pinnedRef.current = true
-      if (liveMode && pinnedRef.current && !bottom) pinnedRef.current = false
-      // Кнопку показываем только в живом окне: в истории пользователь сам
-      // управляет скроллом, лишний оверлей там мешает.
-      setShowJumpDown(v => {
-        const next = liveMode && !bottom
-        return v === next ? v : next
-      })
-    }
-    el.addEventListener('scroll', onScroll, { passive: true })
-    el.addEventListener('wheel', markGesture, { passive: true })
-    el.addEventListener('pointerdown', markGesture, { passive: true })
-    el.addEventListener('keydown', markGesture)
-
-    // ── Якорь чтения внутри окна ────────────────────────────────────────
-    // Карточка выполняющегося тула высокая, по завершении схлопывается в
-    // строку — контент ВЫШЕ читаемого сжимается, и всё уезжает вверх
-    // (а если упрётся в низ — Chromium клампнёт scrollTop). Держим шаг,
-    // который сейчас у верхнего края окна, на том же месте.
-    let anchor: { el: Element; top: number } | null = null
-    const captureAnchor = (): void => {
-      if (pinnedRef.current) { anchor = null; return }
-      const boxTop = el.getBoundingClientRect().top
-      const items = inner.children
-      for (let i = 0; i < items.length; i++) {
-        const r = items[i].getBoundingClientRect()
-        if (r.bottom > boxTop + 1) {
-          anchor = { el: items[i], top: r.top - boxTop }
-          return
-        }
-      }
-      anchor = null
-    }
-    const restoreAnchor = (): void => {
-      if (!anchor || !anchor.el.isConnected || pinnedRef.current) return
-      const delta = (anchor.el.getBoundingClientRect().top - el.getBoundingClientRect().top) - anchor.top
-      if (Math.abs(delta) < 1) return
-      el.scrollTop += delta
-      prevSh = el.scrollHeight
-    }
-    // Переснимаем якорь на ручной прокрутке и запоминаем перед сжатием.
-    const onGesture = (): void => { markGesture(); captureAnchor() }
-    el.addEventListener('wheel', onGesture, { passive: true })
-    el.addEventListener('pointerup', onGesture, { passive: true })
-
-    let raf = 0
-    let lastInnerH = inner.getBoundingClientRect().height
-    const ro = new ResizeObserver(() => {
-      if (raf) return
-      raf = requestAnimationFrame(() => {
-        raf = 0
-        const h = inner.getBoundingClientRect().height
-        const shrank = h < lastInnerH - 1
-        lastInnerH = h
-        // Сжатие контента — возвращаем якорь (читаемое остаётся на месте).
-        if (shrank) {
-          restoreAnchor()
-          prevSh = el.scrollHeight
-          return
-        }
-        // Догоняем низ только если человек реально прилип. Признак «прилип»
-        // ставит исключительно жест (onScroll с fresh) или кнопка «вниз».
-        if (liveMode && pinnedRef.current && !collapsed) stick()
-      })
-    })
-    ro.observe(inner)
-    return () => {
-      el.removeEventListener('scroll', onScroll)
-      el.removeEventListener('wheel', markGesture)
-      el.removeEventListener('pointerdown', markGesture)
-      el.removeEventListener('keydown', markGesture)
-      el.removeEventListener('wheel', onGesture)
-      el.removeEventListener('pointerup', onGesture)
-      ro.disconnect()
-      if (raf) cancelAnimationFrame(raf)
-    }
-  }, [collapsed, liveMode])
-
-  // Отпустил прокрутку ↑ и появились новые действия → кнопка возврата.
+  // Кнопка «к последним»: прыжок в низ и прилипание (окно «липкого низа»
+  // движка дожимает низ после перемеров).
   const jumpToBottom = useCallback(() => {
-    const el = itersRef.current
-    if (!el) return
-    pinnedRef.current = true
-    setShowJumpDown(false)
-    el.scrollTop = el.scrollHeight
-  }, [])
+    pinToBottom(true)
+  }, [pinToBottom])
 
-  // Открыл окно заново — сразу прилипаем к хвосту. Раньше эффект висел на
-  // [collapsed, isRunning]: isRunning дёргается на каждом туле, и КАЖДОЕ его
-  // изменение сбрасывало pinned=true + scrollTop в низ — читающего внутри
-  // тулчейна телепало вниз посреди работы агента. Теперь только на
-  // РАСКРЫТИИ окна (collapsed false), а не на смене статуса прогона.
+  // Открыл окно заново — сразу прилипаем к хвосту. Эффект висит только на
+  // РАСКРЫТИИ окна (collapsed false): isRunning дёргается на каждом туле, и
+  // сброс на его смене утаскивал читающего внутри тулчейна вниз посреди
+  // работы агента.
   const wasCollapsedRef = useRef(collapsed)
   useEffect(() => {
     const opened = wasCollapsedRef.current && !collapsed
     wasCollapsedRef.current = collapsed
     if (!opened) return
-    pinnedRef.current = true
-    const el = itersRef.current
-    if (el) el.scrollTop = el.scrollHeight
-  }, [collapsed])
+    pinToBottom(true)
+  }, [collapsed, pinToBottom])
 
   // Map id→index больше не нужен (defaultOpen убран) — isLast считается
   // по позиции в видимой ленте.
@@ -2083,7 +1971,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
         </div>
         {/* Пользователь прокрутил вверх читать — автоскролл отпущен.
             Кнопка возвращает к хвосту и снова прилипает. */}
-        {showJumpDown && !collapsed && liveMode && (
+        {showJumpButton && !collapsed && liveMode && (
           <button className="tc2-jump-down" onClick={jumpToBottom} title="К последним действиям">
             <AppIcon name="chevronDown" size="xs" />
             <span>к последним</span>

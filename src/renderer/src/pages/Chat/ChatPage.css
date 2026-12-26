@@ -462,6 +462,10 @@ border-top-color: var(--accent, #7c6cff);
      (useLayoutEffect на messages.length) — отключаем встроенный
      scroll-anchoring Chromium, чтобы он не дублировал компенсацию. */
   overflow-anchor: none;
+  /* Колесо на краю ленты не уводит прокрутку в родителя, а программный
+     догон низа (Smart Scroll) не конфликтует с нативным smooth-scroll. */
+  overscroll-behavior: contain;
+  scroll-behavior: auto;
   /* Нижний отступ под плавающий .chat-input-wrap: его высоту меряет
      ResizeObserver (ChatPage.tsx) и кладёт в --chat-input-h. Значение меняется
      при появлении todo-панели (workdir/planning) и смене размера инпута —
