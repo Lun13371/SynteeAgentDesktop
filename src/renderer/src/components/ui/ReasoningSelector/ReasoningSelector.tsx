@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useMemo } from 'react'
+import { useState, useRef, useEffect, useMemo, useId } from 'react'
 import { createPortal } from 'react-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
@@ -22,33 +22,38 @@ interface ReasoningSelectorProps {
 const PANEL_WIDTH = 268
 
 // ── Индикатор глубины мышления ──────────────────────────────────────────────
-// Единый для бейджа и панели: 4 полоски, заполнено ровно столько, сколько
-// «глубины» у выбранного режима. Цвет растёт по шкале:
-// off → серый, low → голубой, medium → сиреневый, high → розовый.
+// Единый для бейджа и панели: 5 полосок, заполнено ровно столько, сколько
+// «глубины» у выбранного режима (off → 0 … high → 4, xhigh → 5, max → 5).
+// Цвет растёт по шкале: off → серый, low → голубой, medium → сиреневый,
+// high → розовый, xhigh → тёплый градиент (оранжевый → розовый),
+// max/ultra → переливающийся градиент (бирюза → сиреневый → розовый).
+// Так верхние ступени визуально отличаются, а не выглядят одинаково.
 
-const BAR_HEIGHTS = [5, 8, 11, 14]
+const BAR_HEIGHTS = [4, 6.5, 9, 11.5, 13.5]
 
-type EffortLevel = 'off' | 'low' | 'medium' | 'high'
+type EffortLevel = 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
-/** Сколько полосок заполнено: 0 — мышление выключено, 4 — максимум. */
+/** Сколько полосок заполнено: 0 — мышление выключено, 5 — максимум. */
 function effortSteps(config: ModelReasoningConfig, value: string): number {
   if (!value || value === 'off' || value === 'none') return 0
   switch (config.paramType) {
-    case 'always_on': return 4
-    case 'toggle': return 3
+    case 'always_on': return 5
+    case 'toggle': return 4
     case 'thinking_budget': {
       const n = parseInt(value)
       if (Number.isNaN(n)) return 2
       if (n <= 1024) return 1
-      if (n <= 6000) return 2
-      if (n <= 20000) return 3
-      return 4
+      if (n <= 4096) return 2
+      if (n <= 10000) return 3
+      if (n <= 24000) return 4
+      return 5
     }
     default:
       if (value === 'minimal') return 1
       if (value === 'low') return 2
       if (value === 'medium') return 3
-      return 4
+      if (value === 'high') return 4
+      return 5
   }
 }
 
@@ -58,7 +63,12 @@ function effortLevel(config: ModelReasoningConfig, value: string): EffortLevel {
   if (steps <= 0) return 'off'
   if (steps <= 2) return 'low'
   if (steps === 3) return 'medium'
-  return 'high'
+  if (steps === 4) return 'high'
+  // Верхняя ступень: max/ultra и большой бюджет — «переливающийся» уровень,
+  // xhigh и средний бюджет — тёплый градиент.
+  if (value === 'max' || value === 'ultra') return 'max'
+  if (/^\d+$/.test(value)) return parseInt(value) >= 32000 ? 'max' : 'xhigh'
+  return 'xhigh'
 }
 
 function ReasonBars({
@@ -70,6 +80,10 @@ function ReasonBars({
   level: EffortLevel
   size?: number
 }) {
+  // Свой id градиента на каждый индикатор: у бейджа и строк панели разные svg.
+  const gradId = `rsb${useId().replace(/[^a-zA-Z0-9]/g, '')}`
+  const gradient = level === 'xhigh' || level === 'max'
+  const onFill = gradient ? `url(#${gradId})` : undefined
   return (
     <svg
       className={`rs-bars rs-bars--${level}`}
@@ -79,17 +93,39 @@ function ReasonBars({
       fill="none"
       aria-hidden="true"
     >
-      {BAR_HEIGHTS.map((h, i) => (
-        <rect
-          key={i}
-          x={0.6 + i * 4}
-          y={14 - h}
-          width={2.8}
-          height={h}
-          rx={1.4}
-          className={`rs-bar${i < steps ? ' rs-bar--on' : ''}`}
-        />
-      ))}
+      {gradient && (
+        <defs>
+          <linearGradient id={gradId} x1="0" y1="0" x2="1" y2="0">
+            {level === 'xhigh' ? (
+              <>
+                <stop offset="0" stopColor="#fb923c" />
+                <stop offset="1" stopColor="#f472b6" />
+              </>
+            ) : (
+              <>
+                <stop offset="0" className="rs-grad-stop rs-grad-stop--1" stopColor="#22d3ee" />
+                <stop offset="0.5" className="rs-grad-stop rs-grad-stop--2" stopColor="#a78bfa" />
+                <stop offset="1" className="rs-grad-stop rs-grad-stop--3" stopColor="#f472b6" />
+              </>
+            )}
+          </linearGradient>
+        </defs>
+      )}
+      {BAR_HEIGHTS.map((h, i) => {
+        const on = i < steps
+        return (
+          <rect
+            key={i}
+            x={0.5 + i * 3.2}
+            y={14 - h}
+            width={2.2}
+            height={h}
+            rx={1.1}
+            className={`rs-bar${on ? ' rs-bar--on' : ''}`}
+            style={on && onFill ? { fill: onFill } : undefined}
+          />
+        )
+      })}
     </svg>
   )
 }
@@ -243,7 +279,7 @@ export default function ReasoningSelector({ modelId, value, onChange }: Reasonin
     return (
       <span className="rs-badge" title={config.hint}>
         <span className="rs-badge-bars">
-          <ReasonBars steps={4} level="high" size={13} />
+          <ReasonBars steps={5} level="high" size={13} />
         </span>
         Thinking
       </span>

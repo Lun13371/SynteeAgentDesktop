@@ -1,7 +1,8 @@
 /* ── Индикатор глубины мышления ────────────────────────────────────────────
-   4 полоски: заполнено ровно столько, сколько «глубины» у режима.
+   5 полосок: заполнено ровно столько, сколько «глубины» у режима.
    Цвет растёт по шкале: off → серый, low → голубой, medium → сиреневый,
-   high → розовый. Единый для бейджа, строк панели и всегда-включённых моделей. */
+   high → розовый, xhigh → тёплый градиент, max → переливающийся градиент.
+   Единый для бейджа, строк панели и всегда-включённых моделей. */
 .rs-bars { display: block; }
 .rs-bar {
   fill: currentColor;
@@ -13,6 +14,39 @@
 .rs-bars--low    { color: #38bdf8; }
 .rs-bars--medium { color: #a78bfa; }
 .rs-bars--high   { color: #e879f9; }
+/* xhigh — тёплый градиент на заполненных полосках (fill приходит из SVG),
+   незаполненные полоски — базовый цвет ступени */
+.rs-bars--xhigh  { color: #fb923c; }
+/* max/ultra — переливающийся градиент + мягкое свечение */
+.rs-bars--max {
+  color: #a78bfa;
+  filter: drop-shadow(0 0 3px rgba(167,139,250,0.45));
+}
+
+/* Перелив градиента max: три стопа циклично меняют цвет со сдвигом фазы —
+   получается бегущая бирюзово-сиренево-розовая волна по полоскам. */
+.rs-grad-stop { animation: rs-grad-flow 4.2s ease-in-out infinite; }
+.rs-grad-stop--1 { animation-delay: 0s; }
+.rs-grad-stop--2 { animation-delay: -0.7s; }
+.rs-grad-stop--3 { animation-delay: -1.4s; }
+@keyframes rs-grad-flow {
+  0%, 100% { stop-color: #22d3ee; }
+  33%      { stop-color: #a78bfa; }
+  66%      { stop-color: #f472b6; }
+}
+/* В списке переливается только активный пункт (и бейдж) — остальные строки
+   показывают статичный градиент, чтобы панель не рябила. */
+.rs-row:not(.rs-row--active) .rs-grad-stop { animation: none; }
+.rs-row:not(.rs-row--active) .rs-grad-stop--1 { stop-color: #22d3ee; }
+.rs-row:not(.rs-row--active) .rs-grad-stop--2 { stop-color: #a78bfa; }
+.rs-row:not(.rs-row--active) .rs-grad-stop--3 { stop-color: #f472b6; }
+
+@media (prefers-reduced-motion: reduce) {
+  .rs-grad-stop { animation: none; }
+  .rs-grad-stop--1 { stop-color: #22d3ee; }
+  .rs-grad-stop--2 { stop-color: #a78bfa; }
+  .rs-grad-stop--3 { stop-color: #f472b6; }
+}
 
 /* ── Основная кнопка — нейтральный чип, ВЫСОТА КАК У model-selector-badge
    (padding 3px + контент 14px + border = ~22px). Цвет уровня живёт
@@ -170,6 +204,8 @@
 .rs-row--active.rs-row--low .rs-row-label    { color: #7dd3fc; }
 .rs-row--active.rs-row--medium .rs-row-label { color: #c4b5fd; }
 .rs-row--active.rs-row--high .rs-row-label   { color: #f0abfc; }
+.rs-row--active.rs-row--xhigh .rs-row-label  { color: #fdba74; }
+.rs-row--active.rs-row--max .rs-row-label    { color: #f9a8d4; }
 
 .rs-row-desc {
   font-size: 10.5px;
