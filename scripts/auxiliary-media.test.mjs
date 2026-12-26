@@ -331,3 +331,19 @@ test('Parent attachment MIME extensions remain explicitly unsupported by these a
   for (const ext of ['m4a', 'opus']) assert.match((await analyzeAudioFile({ path: `track.${ext}` }, store)).error, /Unsupported audio file type.*No automatic conversion/)
   for (const ext of ['mkv', 'avi']) assert.match((await analyzeVideoFile({ path: `clip.${ext}` }, store)).error, /Unsupported video file type.*No automatic conversion/)
 })
+
+test('Media tools get the raised agent guard instead of the 180 s ceiling', () => {
+  const shared = load('src/core/ai/shared.ts', { '../logger': { log() {} } })
+  // Собственный таймаут медиа-запроса доходит до 900 с (видео через Gateway).
+  assert.ok(shared.MAX_MEDIA_TOOL_TIMEOUT_MS >= 900 * 1000, 'guard must cover the media request cap')
+  assert.ok(shared.MAX_MEDIA_TOOL_TIMEOUT_MS > shared.MAX_TOOL_TIMEOUT_MS)
+  const agent = readFileSync('src/core/agent/Agent.ts', 'utf8')
+  assert.match(agent, /fn\.name === 'analyze_video' \|\| fn\.name === 'analyze_audio'/)
+  assert.match(agent, /\?\s*MAX_MEDIA_TOOL_TIMEOUT_MS/)
+  // Guard гасит сам вызов, иначе фоновый fetch живёт до своего таймера.
+  assert.match(agent, /callAbort\.abort\(new Error\(`Tool \$\{fn\.name\} timed out`\)\)/)
+  const dispatcher = readFileSync('src/core/agent/toolDispatcher.ts', 'utf8')
+  // Медиа получает per-call сигнал (кнопка «Остановить»), а не только run-level.
+  assert.match(dispatcher, /analyzeVideoFile\([\s\S]{0,220}signal: signal \?\? this\.mediaSignal/)
+  assert.match(dispatcher, /analyzeAudioFile\([\s\S]{0,260}signal: signal \?\? this\.mediaSignal/)
+})

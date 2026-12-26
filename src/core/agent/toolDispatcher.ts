@@ -456,10 +456,12 @@ export class ToolDispatcher {
         })
       case 'analyze_video':
         if (dryRun) return { success: true, output: '[DRY RUN] Video analysis not requested; no file uploaded.' }
-        return analyzeVideoFile(resolvedArgs as { path: string; question?: string }, this.store, this.workdir, { signal: this.mediaSignal, modelRole: this.modelRole })
+        // signal — per-call (кнопка «Остановить» в карточке тула), mediaSignal —
+        // run-level (chat:stop). Берём per-call, он уже скомбинирован с ran-level.
+        return analyzeVideoFile(resolvedArgs as { path: string; question?: string }, this.store, this.workdir, { signal: signal ?? this.mediaSignal, modelRole: this.modelRole })
       case 'analyze_audio':
         if (dryRun) return { success: true, output: '[DRY RUN] Audio analysis not requested; no file uploaded.' }
-        return analyzeAudioFile(resolvedArgs as { path: string; question?: string; task?: 'analyze' | 'transcribe' }, this.store, this.workdir, { signal: this.mediaSignal, modelRole: this.modelRole })
+        return analyzeAudioFile(resolvedArgs as { path: string; question?: string; task?: 'analyze' | 'transcribe' }, this.store, this.workdir, { signal: signal ?? this.mediaSignal, modelRole: this.modelRole })
       case 'analyze_image':
         // Распознавание картинки с диска: прямой пас (imageParts) для
         // vision-способной основной модели, иначе — описание от vision-модели.

@@ -21,7 +21,7 @@ import {
 } from '../context/contextManager'
 import type { ChatMessage } from '../context/contextManager'
 import { calibrationKey, computeRequestContextSnapshot, type UsageSnapshot } from '../tokens/usageTracker'
-import { MAX_TOOL_TIMEOUT_MS, MAX_RUN_COMMAND_TIMEOUT_MS } from '../ai/shared'
+import { MAX_TOOL_TIMEOUT_MS, MAX_RUN_COMMAND_TIMEOUT_MS, MAX_MEDIA_TOOL_TIMEOUT_MS } from '../ai/shared'
 import { getSubagentRole } from '../../shared/subagent-roles'
 import type { FileCacheEntry } from '../context/fileCacheTypes'
 import { resolve } from 'path'
@@ -2155,10 +2155,21 @@ export class Agent {
                 } else {
                   // run_command живёт по своему таймауту (900 с по умолчанию) —
                   // общий guard в 180 с срезал бы долгую сборку раньше времени.
-                  const toolTimeoutMs = fn.name === 'run_command' ? MAX_RUN_COMMAND_TIMEOUT_MS : MAX_TOOL_TIMEOUT_MS
+                  // Видео/аудио живут по таймауту mediaSupport (до 600 с у видео
+                  // через Gateway, максимум 900 с) — им нужен тот же потолок.
+                  const toolTimeoutMs = fn.name === 'run_command'
+                    ? MAX_RUN_COMMAND_TIMEOUT_MS
+                    : fn.name === 'analyze_video' || fn.name === 'analyze_audio'
+                      ? MAX_MEDIA_TOOL_TIMEOUT_MS
+                      : MAX_TOOL_TIMEOUT_MS
                   let timer: ReturnType<typeof setTimeout> | undefined
                   const timeout = new Promise<never>((_, reject) => {
-                    timer = setTimeout(() => reject(new Error(`Tool ${fn.name} exceeded the execution timeout (${toolTimeoutMs / 1000}s).`)), toolTimeoutMs)
+                    timer = setTimeout(() => {
+                      // Guard срабатывает только если тул завис: гасим и сам вызов,
+                      // иначе фоновый fetch медиа живёт до своего таймера (до 900 с).
+                      callAbort.abort(new Error(`Tool ${fn.name} timed out`))
+                      reject(new Error(`Tool ${fn.name} exceeded the execution timeout (${toolTimeoutMs / 1000}s).`))
+                    }, toolTimeoutMs)
                   })
                   try { result = await Promise.race([toolPromise, timeout]) }
                   finally { clearTimeout(timer) }
