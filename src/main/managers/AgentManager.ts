@@ -1360,11 +1360,12 @@ resolve({ summary: record.summary, error: record.error })
                   {
                     action: msg.action as
                       | 'search' | 'semantic' | 'callers' | 'callees' | 'file' | 'overview'
-                      | 'god' | 'communities' | 'path' | 'explain' | 'affected',
+                      | 'god' | 'communities' | 'path' | 'explain' | 'affected' | 'affected_files',
                     query: msg.query as string | undefined,
                     to: msg.to as string | undefined,
                     path: msg.path as string | undefined,
                     nodeId: msg.nodeId as string | undefined,
+                    paths: msg.paths as string[] | undefined,
                     limit: msg.limit as number | undefined,
                     depth: msg.depth as number | undefined,
                     relations: msg.relations as Array<'calls' | 'references' | 'imports'> | undefined,

@@ -28,6 +28,7 @@ function parseMsbuild(output: string): DiagnosticEntry[] {
 
 export const dotnetProvider: DiagnosticProvider = {
   name: 'dotnet',
+  executesProjectCode: true,
 
   detect(dir) {
     return hasFileMatching(dir, ['.csproj', '.sln', '.fsproj'])

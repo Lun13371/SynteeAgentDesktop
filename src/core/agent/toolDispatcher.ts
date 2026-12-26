@@ -5,7 +5,7 @@
 // The Agent class creates a ToolDispatcher and delegates executeTool calls.
 
 import type Store from 'electron-store'
-import { resolve } from 'path'
+import { resolve, relative } from 'path'
 import { existsSync } from 'fs'
 import { stat } from 'fs/promises'
 import {
@@ -15,6 +15,7 @@ import {
   readFiles, searchCode,
   fetchPage, searchImages, getDiagnostics,
   projectMapQuery,
+  type DiagnosticsMode,
   type SearchImagesOpts,
   type ToolResult, editFile,
 } from '../tools'
@@ -87,6 +88,9 @@ export class ToolDispatcher {
   /** Защищённые переменные: key → decrypted value. Подстановка ${{KEY}} в
    *  аргументы тулов и обратная маскировка в результатах. */
   secretValues?: Map<string, string>
+  /** Read-only ран (Ask/Planning, read-only роли-субагенты): get_diagnostics
+   *  не запускает проверки, исполняющие сборку проекта. */
+  readOnly = false
 
   // ── Mutable tool-execution state ──
   private historyPages?: () => Set<string>
@@ -340,12 +344,42 @@ export class ToolDispatcher {
         return this.readPage(resolvedArgs)
       case 'find_files':
         return findFiles(resolvedArgs.pattern as string, resolvedArgs.path as string, { maxResults: resolvedArgs.max_results as number | undefined, workdir: this.workdir })
-      case 'get_diagnostics':
+      case 'get_diagnostics': {
+        const projectId = this.projectId
+        const projectRoot = resolve(this.workdir ?? process.cwd())
+        const resolveAffected = projectId
+          ? async (paths: string[]): Promise<string[]> => {
+            // Граф кода хранит пути относительно корня проекта и живёт в main
+            // (в worker-потоке БД нет) — идём тем же путём, что и project_map.
+            const relPaths = paths.map(p => relative(projectRoot, p).replace(/\\/g, '/')).filter(p => p && !p.startsWith('..'))
+            if (!relPaths.length) return []
+            const result = callbacks?.onProjectMap
+              ? await callbacks.onProjectMap({ action: 'affected_files', paths: relPaths, projectId, depth: 2 })
+              : await projectMapQuery({ action: 'affected_files', paths: relPaths, depth: 2 }, projectId)
+            if (!result.success) return []
+            try {
+              const parsed = JSON.parse(result.output) as { files?: string[] }
+              return Array.isArray(parsed.files) ? parsed.files.map(f => resolve(projectRoot, f)) : []
+            } catch { return [] }
+          }
+          : undefined
         return getDiagnostics(
           resolve(this.workdir ?? process.cwd(), (resolvedArgs.path ?? resolvedArgs.cwd ?? '.') as string),
           resolvedArgs.files as string[] | undefined,
-          { offset: resolvedArgs.offset as number | undefined, limit: resolvedArgs.limit as number | undefined, max_chars: resolvedArgs.max_chars as number | undefined },
+          {
+            offset: resolvedArgs.offset as number | undefined,
+            limit: resolvedArgs.limit as number | undefined,
+            max_chars: resolvedArgs.max_chars as number | undefined,
+            mode: resolvedArgs.mode as DiagnosticsMode | undefined,
+            include: resolvedArgs.include as 'new' | 'all' | undefined,
+            severity: resolvedArgs.severity as 'error' | 'warning' | 'all' | undefined,
+            report_id: resolvedArgs.report_id as string | undefined,
+            allowProjectExecution: !this.readOnly,
+            resolveAffected,
+            signal,
+          },
         )
+      }
       case 'fetch_page':
         return fetchPage(resolvedArgs.url as string, {
           section: resolvedArgs.section as string | undefined,

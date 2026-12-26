@@ -29,6 +29,7 @@ function parseSbt(output: string): DiagnosticEntry[] {
 
 export const scalaProvider: DiagnosticProvider = {
   name: 'scala',
+  executesProjectCode: true,
 
   detect(dir) {
     return hasAnyMarker(dir, ['build.sbt', 'build.sc']) || existsSync(join(dir, 'project', 'build.properties'))

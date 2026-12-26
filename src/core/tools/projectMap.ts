@@ -25,11 +25,15 @@ import type { CodeMapNode, CodeMapEdge, CodeMapSemanticHit, CodeMapSemanticResul
 export interface ProjectMapArgs {
   action: 'search' | 'semantic' | 'callers' | 'callees' | 'file' | 'overview'
     | 'god' | 'communities' | 'path' | 'explain' | 'affected' | 'subsystem'
+    /** Внутреннее действие для get_diagnostics — не публикуется в схеме тула. */
+    | 'affected_files'
   query?: string
   /** Второй узел для action=path. */
   to?: string
   path?: string
   nodeId?: string
+  /** Входные файлы для внутреннего action=affected_files. */
+  paths?: string[]
   limit?: number
   /** Глубина обхода для path/affected. */
   depth?: number
@@ -43,6 +47,30 @@ const DEFAULT_BUDGET_TOKENS = 900
 const MAX_BUDGET_TOKENS = 4000
 const ANALYTICS_ACTIONS = new Set<ProjectMapArgs['action']>(['overview', 'god', 'communities', 'path', 'explain', 'affected', 'subsystem'])
 const CHARS_PER_TOKEN = 3
+
+/** Транзитивное замыкание зависимых файлов (BFS по импортам/вызовам/ссылкам). */
+function affectedFileClosure(projectId: string, seeds: string[], maxDepth: number): string[] {
+  const seen = new Set<string>(seeds)
+  const result = new Set<string>()
+  let frontier = [...seeds]
+  const depthLimit = Math.max(1, Math.min(4, maxDepth))
+  for (let depth = 0; depth < depthLimit && frontier.length; depth++) {
+    const next: string[] = []
+    for (const file of frontier) {
+      let dependents: string[] = []
+      try { dependents = store.getDependentFilePaths(projectId, file) } catch { dependents = [] }
+      for (const dep of dependents) {
+        if (seen.has(dep)) continue
+        seen.add(dep)
+        result.add(dep)
+        next.push(dep)
+        if (result.size >= 400) return [...result]
+      }
+    }
+    frontier = next
+  }
+  return [...result]
+}
 
 /**
  * Диапазон строк узла как координаты для чтения: `:520-701` (обе границы
@@ -636,6 +664,15 @@ async function runAction(
           for (const e of fileDependents) lines.push('  ' + fmtEdge(e, store.getNode(projectId, e.fromNode), 'from'))
         }
         return { success: true, output: lines.join('\n') }
+      }
+
+      case 'affected_files': {
+        // Внутренний запрос get_diagnostics: транзитивное замыкание по
+        // зависимым файлам в виде JSON, без форматирования для человека.
+        const seeds = (args.paths ?? []).map(p => p.replace(/\\/g, '/').replace(/^\.\//, ''))
+        if (!seeds.length) return { success: false, output: '', error: 'affected_files requires "paths".' }
+        const files = affectedFileClosure(projectId, seeds, args.depth ?? 2)
+        return { success: true, output: JSON.stringify({ files }) }
       }
 
       case 'affected': {

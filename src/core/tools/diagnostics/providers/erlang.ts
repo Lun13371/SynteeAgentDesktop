@@ -27,6 +27,7 @@ function parseErlang(output: string, source: string): DiagnosticEntry[] {
 
 export const erlangProvider: DiagnosticProvider = {
   name: 'erlang',
+  executesProjectCode: true,
 
   detect(dir) {
     return hasAnyMarker(dir, ['rebar.config', 'erlang.mk']) ||

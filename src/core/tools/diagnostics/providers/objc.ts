@@ -29,6 +29,7 @@ function parseGccFormat(output: string, source: string): DiagnosticEntry[] {
 
 export const objcProvider: DiagnosticProvider = {
   name: 'objc',
+  executesProjectCode: true,
 
   detect(dir) {
     // Исключаем Swift-проекты (Package.swift → это Swift, не ObjC)

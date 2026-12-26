@@ -30,6 +30,7 @@ function parseCrystal(output: string): DiagnosticEntry[] {
 
 export const crystalProvider: DiagnosticProvider = {
   name: 'crystal',
+  executesProjectCode: true,
 
   detect(dir) {
     return existsSync(join(dir, 'shard.yml'))

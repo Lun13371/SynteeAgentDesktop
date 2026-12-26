@@ -19,7 +19,10 @@ function load(file) {
   const req = (id) => {
     if (id === '../runner') return {
       isCommandAvailable: async () => mocks.available,
-      runDiagnosticCommand: async (command) => { mocks.commands.push(command); return mocks.result }
+      runDiagnosticCommand: async (command) => { mocks.commands.push(command); return mocks.result },
+      noteFilteredEntries: (n) => { mocks.filteredOut = (mocks.filteredOut || 0) + n },
+      toolCommand: (tool, args) => `npx --no-install ${tool} ${args}`,
+      localBin: () => undefined,
     }
     if (id === 'typescript') return require('typescript')
     if (['path', 'fs', 'fs/promises', 'os', 'async_hooks', 'child_process', 'util'].includes(id)) return require(id)
@@ -74,7 +77,9 @@ function load(file) {
     const typescript = load(path.join(root, 'providers/typescript.ts')).typescriptProvider
     const project = path.join(temp, 'ts-project')
     fs.mkdirSync(path.join(project, 'packages', 'lib'), { recursive: true })
-    fs.writeFileSync(path.join(project, 'tsconfig.json'), '{"references":[{"path":"./packages/lib"}]}')
+    fs.mkdirSync(path.join(project, 'src'), { recursive: true })
+    fs.writeFileSync(path.join(project, 'src', 'test.ts'), 'export const x = 1\n')
+    fs.writeFileSync(path.join(project, 'tsconfig.json'), '{"include":["src"],"references":[{"path":"./packages/lib"}]}')
     fs.writeFileSync(path.join(project, 'packages/lib/tsconfig.json'), '{"compilerOptions":{"composite":true},"files":[]}')
     fs.writeFileSync(path.join(project, 'tsconfig.updates-check.json'), '{"files":[]}')
     mocks.commands.length = 0
@@ -84,10 +89,22 @@ function load(file) {
     assert(mocks.commands.some((command) => command.includes('packages/lib/tsconfig.json')))
     assert(!mocks.commands.some((command) => command.includes('tsconfig.updates-check.json')))
     assert.equal(tsResult.failed, undefined)
+    mocks.commands.length = 0
     mocks.result = { stdout: 'src/test.ts(2,3): error TS2322: bad type\r\nerror TS5023: invalid option\r\n', stderr: '', exitCode: 2, failed: false }
     const crlfResult = await typescript.run(project, ['src/test.ts'])
+    assert.equal(mocks.commands.length, 1, 'only the config that includes the requested file runs')
     assert(crlfResult.entries.some(e => e.line === 2), 'Windows CRLF diagnostics must parse')
     assert(crlfResult.entries.some(e => e.file === ''), 'global config errors must survive the files filter')
+    assert.equal(crlfResult.entries.find(e => e.line === 2).code, 'TS2322', 'tsc code is kept for grouping')
+    assert(crlfResult.checkedFiles.some(f => f.endsWith('test.ts')), 'checked files are reported for coverage')
+
+    // Файл вне любого tsconfig не должен считаться проверенным.
+    fs.writeFileSync(path.join(project, 'outside.ts'), 'export const y = 2\n')
+    mocks.commands.length = 0
+    const outside = await typescript.run(project, ['outside.ts'])
+    assert.equal(mocks.commands.length, 0, 'no config includes the file, so nothing is run')
+    assert.equal(outside.checkedFiles.length, 0)
+    assert.match(outside.skippedFiles[0].reason, /not part of any tsconfig/)
 
     const yaml = load(path.join(root, 'providers/yaml.ts')).yamlProvider
     mocks.result = { stdout: 'test.yml:3:2: [error] bad indent (indentation)\r\n', stderr: '', exitCode: 1, failed: false }

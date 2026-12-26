@@ -48,6 +48,7 @@ function parseGolangciJson(stdout: string): DiagnosticEntry[] {
 
 export const goProvider: DiagnosticProvider = {
   name: 'go',
+  executesProjectCode: true,
 
   detect(dir) {
     return existsSync(join(dir, 'go.mod'))

@@ -42,6 +42,8 @@ export interface AgentStep {
   janitorArchiveId?: string
   /** type:'janitor' — все действия одного скана (одна карточка на скан). */
   janitorActions?: Array<{ kind: string; description: string; tokensSaved: number; archiveId?: string }>
+  /** Структурированный итог get_diagnostics: статус, покрытие, delta. */
+  diagnostic?: import('../../shared/types/diagnostics').DiagnosticReportMeta
 }
 
 export interface ContextCountedInfo {
@@ -238,11 +240,15 @@ export interface AgentCallbacks {
   onProjectMap?: (args: {
     action: 'search' | 'semantic' | 'callers' | 'callees' | 'file' | 'overview'
       | 'god' | 'communities' | 'path' | 'explain' | 'affected' | 'subsystem'
+      /** Внутреннее действие get_diagnostics: зависимые файлы для mode=affected. */
+      | 'affected_files'
     query?: string
     /** Второй узел для action=path. */
     to?: string
     path?: string
     nodeId?: string
+    /** Входные файлы для action=affected_files. */
+    paths?: string[]
     limit?: number
     /** Макс. глубина для path/affected. */
     depth?: number

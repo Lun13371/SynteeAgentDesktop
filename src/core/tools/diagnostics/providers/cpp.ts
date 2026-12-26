@@ -48,6 +48,7 @@ function parseCppcheck(output: string): DiagnosticEntry[] {
 
 export const cppProvider: DiagnosticProvider = {
   name: 'cpp',
+  executesProjectCode: true,
 
   detect(dir) {
     return existsSync(join(dir, 'CMakeLists.txt')) ||

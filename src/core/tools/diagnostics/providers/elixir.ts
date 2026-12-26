@@ -62,6 +62,7 @@ function parseCredoJson(stdout: string): DiagnosticEntry[] {
 
 export const elixirProvider: DiagnosticProvider = {
   name: 'elixir',
+  executesProjectCode: true,
 
   detect(dir) {
     return existsSync(join(dir, 'mix.exs'))

@@ -53,27 +53,31 @@ export const shellProvider: DiagnosticProvider = {
     }
 
     const entries: DiagnosticEntry[] = []
+    let ranSomething = false
 
     // 1. shellcheck
     if (await isCommandAvailable('shellcheck --version')) {
+      ranSomething = true
       const cmd = `shellcheck --format json ${targets.map((f) => `"${f}"`).join(' ')}`
       const res = await runDiagnosticCommand(cmd, dir, 60_000)
       const parsed = parseShellcheckJson(res.stdout)
       const failure = commandFailure(res, 'shellcheck', parsed.length)
-      if (failure) return { entries, failed: failure }
+      if (failure) return { entries, failed: failure, checkedFiles: [] }
       entries.push(...parsed)
     }
 
     // 2. shfmt (formatting check)
     if (await isCommandAvailable('shfmt --version')) {
+      ranSomething = true
       for (const f of targets) {
         const res = await runDiagnosticCommand(`shfmt -d "${f}"`, dir, 30_000)
         const failure = commandFailure(res, `shfmt (${f})`, res.stdout.trim() ? 1 : 0)
-        if (failure) return { entries, failed: failure }
+        if (failure) return { entries, failed: failure, checkedFiles: [] }
         if (res.stdout.trim() || (res.stderr && res.stderr.includes('differences'))) {
           entries.push({
             file: f,
             line: 1,
+            col: undefined,
             severity: 'warning',
             message: 'file is not shfmt-compliant',
             source: 'shfmt',
@@ -82,10 +86,13 @@ export const shellProvider: DiagnosticProvider = {
       }
     }
 
-    if (entries.length === 0) {
-      return { entries: [], note: 'shellcheck not installed — Shell diagnostics skipped. Install: apt install shellcheck' }
+    // Чистый прогон с установленным shellcheck больше не выдаёт ложное
+    // «shellcheck not installed»: раньше это гарантировало PARTIAL на каждом
+    // чистом проекте.
+    if (!ranSomething) {
+      return { entries: [], unavailable: true, note: 'shellcheck/shfmt not installed — Shell diagnostics skipped. Install: apt install shellcheck' }
     }
 
-    return { entries }
+    return { entries, checkedFiles: targets }
   },
 }

@@ -33,6 +33,7 @@ function parseCargoJson(stdout: string, source: string): DiagnosticEntry[] {
 
 export const rustProvider: DiagnosticProvider = {
   name: 'rust',
+  executesProjectCode: true,
 
   detect(dir) {
     return existsSync(join(dir, 'Cargo.toml'))

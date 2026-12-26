@@ -71,6 +71,7 @@ function parseKtlintJson(stdout: string): DiagnosticEntry[] {
 
 export const kotlinProvider: DiagnosticProvider = {
   name: 'kotlin',
+  executesProjectCode: true,
 
   detect(dir) {
     return hasFileMatching(dir, ['.kt']) ||

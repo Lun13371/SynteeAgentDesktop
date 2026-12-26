@@ -1876,6 +1876,9 @@ export class Agent {
             return
           }
           const schemaNameSet = new Set(dispatchSchemas.map(s => s.function.name))
+          // Read-only ран (Ask/Planning, read-only роли): get_diagnostics не должен
+          // запускать проверки, исполняющие сборку проекта (dotnet build, gradle, load-file).
+          this.toolDispatcher.readOnly = !schemaNameSet.has('run_command')
           if (!schemaNameSet.has(fn.name)) {
             const allowed = [...schemaNameSet].join(', ')
             // В planning-режиме даём явное напоминание вместо generic-блока —
@@ -2320,6 +2323,10 @@ export class Agent {
             || fn.name === 'spawn_agent'
             || fn.name === 'manage_chats' // Own bounded output + offset pagination; preserve valid JSON.
             || fn.name === 'recall_context' || fn.name === READ_MCP_RESULT // Keep paginated payloads and offsets intact.
+            // get_diagnostics сам ограничивает вывод бюджетом max_chars и отдаёт
+            // report_id для пагинации: повторная обрезка здесь резала записи,
+            // которые тул считал показанными.
+            || fn.name === 'get_diagnostics'
             || mcpDiscovery.isDiscovery(fn.name) // Bounded JSON pages retain exact names and next_offset.
             || fn.name === 'fetch_page'  // своя обрезка по maxChars (default 50000) с сообщением
             // Плагинные и MCP-тулы — НЕ обрезаем вообще: автор тула сам
@@ -2420,6 +2427,7 @@ export class Agent {
             callId,
             hidden: isHiddenTool || !!(result as { hidden?: boolean }).hidden,
             serverName: extractMcpServerName(fn.name),
+            ...(result.diagnostic ? { diagnostic: result.diagnostic } : {}),
             ...(fn.name === 'execute_code' ? { codeMode: { code: String(args.code ?? ''), trace: codeTrace ?? [] } } : {}),
           })
 

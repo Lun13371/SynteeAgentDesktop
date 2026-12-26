@@ -22,12 +22,32 @@ export const COMMAND_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'get_diagnostics',
-      description: 'Run the project type-checker and linter for the detected stack (42 stacks supported) and report errors as file:line. Without "files" the result is sorted with changed files first. Use after edits to verify nothing broke.',
+      description:
+        'Run the project type-checker and linter for the detected stack and report errors as file:line. ' +
+        'The result is a structured verdict: a status line (CLEAN / FINDINGS / PARTIAL / UNSUPPORTED / UNAVAILABLE), ' +
+        'per-check results, coverage of the requested files, and a delta of new vs pre-existing findings since the previous pass. ' +
+        'Treat PARTIAL/UNSUPPORTED/UNAVAILABLE as "not verified" — never report those as clean. ' +
+        'Without "files" the whole project is checked and only findings NEW since the last pass are shown; pre-existing ones are counted and hidden ' +
+        '(use mode:"project" or include:"all" to list them). ' +
+        'mode:"changed" focuses on files changed in the worktree, mode:"affected" also adds files that depend on them (code graph), ' +
+        'mode:"delta" shows only new/resolved, mode:"baseline" pins the current state as the comparison point for later passes. ' +
+        'Long output is paged with report_id + offset instead of re-running the checks.',
       parameters: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: 'Project directory (defaults to the chat working directory)' },
-          files: { type: 'array', items: { type: 'string' }, description: 'Check only these files.' },
+          path: { type: 'string', description: 'Project directory (defaults to the chat working directory).' },
+          files: { type: 'array', items: { type: 'string' }, description: 'Check only these files (all findings in them are shown, not just new ones).' },
+          mode: {
+            type: 'string',
+            enum: ['auto', 'files', 'changed', 'affected', 'project', 'delta', 'baseline', 'all'],
+            description: 'Check scope/diff mode. Default "auto": files → files scope, otherwise project scope with delta.',
+          },
+          include: { type: 'string', enum: ['new', 'all'], description: 'Show only findings new since the previous pass, or everything.' },
+          severity: { type: 'string', enum: ['error', 'warning', 'all'], description: 'Filter by severity (default all).' },
+          offset: { type: 'number', description: 'Record offset for paging (use with report_id).' },
+          limit: { type: 'number', description: 'Max records to show (use with report_id).' },
+          max_chars: { type: 'number', description: 'Response budget in characters (default 8000).' },
+          report_id: { type: 'string', description: 'Page an existing report instead of running the checks again.' },
         },
       },
     },

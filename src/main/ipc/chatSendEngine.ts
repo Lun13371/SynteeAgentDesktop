@@ -74,7 +74,7 @@ import { getPluginManager } from '../../core/plugins/pluginManager'
 
 import { resolveActive } from '../services/protectedVarsStore'
 import { secretPlaceholder } from '../../core/prompts/sections/secretsSection'
-import { classifyDiagnosticOutcome, isExplicitTaskContinuation, isVerificationCommand } from '../../shared/types/taskSummary'
+import { classifyDiagnosticOutcome, diagnosticCheckFromMeta, isExplicitTaskContinuation, isVerificationCommand } from '../../shared/types/taskSummary'
 import { DEFAULT_AGENT_SETTINGS } from '../../shared/types'
 import type { Message, AgentSettings, ChatMode, QueueItemMeta, Attachment, AttachmentProcessingResult, ReplyTarget, Dot, DotConfig, Provider } from '../../shared/types'
 import type { OrchestrationModel, OrchestrationProgress, OrchestrationRun, OrchestrationSelection } from '../../shared/orchestration'
@@ -1415,11 +1415,30 @@ async function runChatSendScoped(
               const output = rawStep.content.slice(0, 4000)
               const toolName=String(rawStep.toolName||'')
               if (toolName === 'get_diagnostics') {
-                const unknown = /DIAGNOSTICS_UNKNOWN|check DID NOT run completely|не удалось определить/i.test(output)
-                const errorCount = output.match(/Found\s+(\d+)\s+errors?/i)?.[1]
-                const hasErrors = (errorCount !== undefined && Number(errorCount) > 0) || /\[.+\] ERROR /i.test(output)
-                const status = classifyDiagnosticOutcome({ supported: !unknown, completed: rawStep.success === true && !unknown, executionFailed: unknown, findingsFailed: hasErrors })
-                task.checks.unshift({ id: uuid(), title: 'Диагностика', status, detail: output.replace(/DIAGNOSTICS_UNKNOWN:\s*/g, '').slice(0, 6000), messageId: assistantMsgId })
+                // Структурированный итог тула: статус больше не восстанавливается
+                // регулярками по тексту (новый формат PARTIAL/Counts не совпадал с
+                // старыми шаблонами, и сводка могла показать «пройдено» при сбое).
+                const meta = rawStep.diagnostic as import('../../shared/types/diagnostics').DiagnosticReportMeta | undefined
+                let status: 'passed' | 'failed' | 'unknown'
+                let detail: string
+                if (meta && typeof meta.status === 'string') {
+                  const parsed = diagnosticCheckFromMeta(meta)
+                  status = parsed.status
+                  detail = `${parsed.summary}\n${output}`.slice(0, 6000)
+                } else {
+                  const incomplete = /DIAGNOSTICS_UNKNOWN|UNSUPPORTED|UNAVAILABLE|PARTIAL|check DID NOT run completely|не удалось определить/i.test(output)
+                  const counts = output.match(/Counts:\s*(\d+)\s+error|Found\s+(\d+)\s+errors?/i)
+                  const parsedErrors = counts ? Number(counts[1] ?? counts[2]) : undefined
+                  const hasErrors = (parsedErrors !== undefined && parsedErrors > 0) || /\[.+\] ERROR /i.test(output)
+                  status = classifyDiagnosticOutcome({
+                    supported: !/DIAGNOSTICS_UNKNOWN|UNSUPPORTED/i.test(output),
+                    completed: rawStep.success === true && !incomplete,
+                    executionFailed: incomplete,
+                    findingsFailed: hasErrors,
+                  })
+                  detail = output.replace(/DIAGNOSTICS_UNKNOWN:\s*/g, '').slice(0, 6000)
+                }
+                task.checks.unshift({ id: uuid(), title: 'Диагностика', status, detail, messageId: assistantMsgId })
               }
               if (toolName === 'run_command') {
                 const args = run.toolCallArgsCache.get(String(rawStep.callId || ''))?.args
@@ -2401,13 +2420,14 @@ async function runChatSendScoped(
                 {
                   action: msg.action as
                     | 'search' | 'semantic' | 'callers' | 'callees' | 'file' | 'overview'
-                    | 'god' | 'communities' | 'path' | 'explain' | 'affected',
+                    | 'god' | 'communities' | 'path' | 'explain' | 'affected' | 'affected_files',
                   query: msg.query as string | undefined,
                   // Второй узел для action=path + обход/бюджет. Без этих полей
                   // `path` всегда отвечал «requires query and to», хотя агент их присылал.
                   to: msg.to as string | undefined,
                   path: msg.path as string | undefined,
                   nodeId: msg.nodeId as string | undefined,
+                  paths: msg.paths as string[] | undefined,
                   limit: msg.limit as number | undefined,
                   depth: msg.depth as number | undefined,
                   relations: msg.relations as Array<'calls' | 'references' | 'imports'> | undefined,

@@ -8,7 +8,7 @@ import ts from 'typescript'
 import * as summaryHelpers from '../src/shared/types/taskSummary.ts'
 
 const require = createRequire(import.meta.url)
-import { ensureTaskSummaryStateRow, isExplicitTaskContinuation, classifyDiagnosticOutcome, isVerificationCommand } from '../src/shared/types/taskSummary.ts'
+import { ensureTaskSummaryStateRow, isExplicitTaskContinuation, classifyDiagnosticOutcome, diagnosticCheckFromMeta, isVerificationCommand } from '../src/shared/types/taskSummary.ts'
 
 test('persisted task API survives updates, retains pins and recovers interrupted work', () => {
   const db = new Database(':memory:')
@@ -107,4 +107,31 @@ test('diagnostic status never passes unsupported, incomplete or failed checks', 
   assert.equal(classifyDiagnosticOutcome({ supported: true, completed: true, executionFailed: true }), 'unknown')
   assert.equal(classifyDiagnosticOutcome({ supported: true, completed: true, findingsFailed: true }), 'failed')
   assert.equal(classifyDiagnosticOutcome({ supported: true, completed: true }), 'passed')
+  // Найденные ошибки важнее неполного покрытия: агент должен их исправить.
+  assert.equal(classifyDiagnosticOutcome({ supported: true, completed: false, findingsFailed: true }), 'failed')
+})
+
+test('structured diagnostics meta drives the task-summary check instead of text regexes', () => {
+  const base = {
+    reportId: 'diag_x', scope: 'project', newCount: 0, resolvedCount: 0, existingCount: 0,
+    requestedFiles: 0, checkedFiles: 0, failedChecks: 0, complete: true, baseline: false,
+    errors: 0, warnings: 0, status: 'clean',
+  }
+  assert.equal(diagnosticCheckFromMeta(base).status, 'passed')
+  assert.match(diagnosticCheckFromMeta(base).summary, /CLEAN · project scope/)
+
+  // PARTIAL больше не выглядит как пройденная проверка (раньше regex её не узнавал).
+  const partial = diagnosticCheckFromMeta({ ...base, status: 'partial', complete: false, failedChecks: 1 })
+  assert.equal(partial.status, 'unknown')
+  assert.match(partial.summary, /PARTIAL/)
+
+  const findings = diagnosticCheckFromMeta({ ...base, status: 'findings', errors: 3, newCount: 2 })
+  assert.equal(findings.status, 'failed')
+  assert.match(findings.summary, /3 error\(s\), 2 new/)
+
+  assert.equal(diagnosticCheckFromMeta({ ...base, status: 'unsupported', complete: false }).status, 'unknown')
+  assert.equal(diagnosticCheckFromMeta({ ...base, status: 'unavailable', complete: false }).status, 'unknown')
+
+  const files = diagnosticCheckFromMeta({ ...base, status: 'clean', requestedFiles: 4, checkedFiles: 4 })
+  assert.match(files.summary, /coverage 4\/4 files/)
 })

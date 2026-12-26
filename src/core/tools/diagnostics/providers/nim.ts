@@ -30,6 +30,7 @@ function parseNim(output: string): DiagnosticEntry[] {
 
 export const nimProvider: DiagnosticProvider = {
   name: 'nim',
+  executesProjectCode: true,
 
   detect(dir) {
     return hasAnyMarker(dir, ['nim.cfg']) || hasFileMatching(dir, ['.nimble', '.nim'])
