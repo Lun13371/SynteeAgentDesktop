@@ -164,3 +164,62 @@ test('compactOps: отмена отличима от сбоя модели', () 
   assert.equal(ops.isCompactAbortError('string'), false)
   assert.equal(new ops.CompactAbortedError().code, ops.COMPACT_ABORT_CODE)
 })
+
+// ── raceCompactAbort: отмена обязана освобождать чат сразу ──────────────────
+// Баг: «Отменить» ничего не меняла — ожидание стрима/подсчёта токенов
+// продолжалось до таймаута провайдера, слот чата оставался занятым.
+
+test('compactOps: raceCompactAbort отдаёт результат, если отмены не было', async () => {
+  const op = ops.createCompactOperation('chat-race', 'manual', 0)
+  const value = await ops.raceCompactAbort(Promise.resolve('summary'), op.controller.signal)
+  assert.equal(value, 'summary')
+})
+
+test('compactOps: raceCompactAbort отклоняется сразу по отмене, не дожидаясь работы', async () => {
+  const op = ops.createCompactOperation('chat-race', 'manual', 0)
+  let finishWork
+  const work = new Promise(resolve => { finishWork = resolve })
+  const raced = ops.raceCompactAbort(work, op.controller.signal)
+  const startedAt = Date.now()
+  assert.equal(ops.abortCompactOperation(op), true)
+  await assert.rejects(raced, e => ops.isCompactAbortError(e))
+  assert.ok(Date.now() - startedAt < 200, 'ожидание не должно тянуться до конца работы')
+  // Покинутая работа завершилась позже — результат уже никому не нужен.
+  finishWork('late summary')
+  await new Promise(r => globalThis.setTimeout(r, 10))
+})
+
+test('compactOps: raceCompactAbort на уже отменённом сигнале не ждёт работу', async () => {
+  const op = ops.createCompactOperation('chat-race', 'manual', 0)
+  ops.abortCompactOperation(op)
+  const never = new Promise(() => {})
+  await assert.rejects(ops.raceCompactAbort(never, op.controller.signal), e => ops.isCompactAbortError(e))
+})
+
+test('compactOps: отказ покинутой работы после отмены не всплывает как unhandledRejection', async () => {
+  const op = ops.createCompactOperation('chat-race', 'manual', 0)
+  const unhandled = []
+  const onUnhandled = (e) => unhandled.push(e)
+  const nodeProcess = globalThis.process
+  nodeProcess.on('unhandledRejection', onUnhandled)
+  try {
+    let failWork
+    const work = new Promise((_, reject) => { failWork = reject })
+    const raced = ops.raceCompactAbort(work, op.controller.signal)
+    ops.abortCompactOperation(op)
+    await assert.rejects(raced, e => ops.isCompactAbortError(e))
+    failWork(new Error('orphan failure'))
+    await new Promise(r => globalThis.setTimeout(r, 20))
+  } finally {
+    nodeProcess.off('unhandledRejection', onUnhandled)
+  }
+  assert.equal(unhandled.length, 0)
+})
+
+test('compactOps: ошибка работы до отмены пробрасывается как есть (не маскируется отменой)', async () => {
+  const op = ops.createCompactOperation('chat-race', 'manual', 0)
+  await assert.rejects(
+    ops.raceCompactAbort(Promise.reject(new Error('boom')), op.controller.signal),
+    e => e.message === 'boom',
+  )
+})

@@ -782,6 +782,13 @@ export class AIClient {
     const deadlineMs = Date.now() + OVERALL_TIMEOUT_MS
 
     while (attempt <= this.maxRetries) {
+      // Отмена могла прийти, пока ждали backoff: новый запрос (ретрай после
+      // 429/сети) после abort не отправляем — иначе отменённая операция
+      // продолжала бы висеть на свежем сетевом запросе.
+      if (signal?.aborted) {
+        callbacks.onDone(fullText)
+        return
+      }
       try {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         callbacks.onWaiting?.()
@@ -895,14 +902,17 @@ export class AIClient {
           callbacks.onThinkingDone?.(Date.now() - thinkingStartMs)
         }
 
-        // Фоллбэк: стрим дал 0 токенов
-        if (!fullText) {
+        // Фоллбэк: стрим дал 0 токенов. После отмены его не запускаем: SDK
+        // гасит оборванный по abort стрим молча (`fullText` пуст), и раньше
+        // здесь уходил НОВЫЙ нестриминговый запрос вообще без signal — отмена
+        // превращалась в ещё один полный запрос к модели.
+        if (!fullText && !signal?.aborted) {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const res = await (client.chat.completions.create as any)({
             model, messages: allMessages, stream: false,
-          temperature: temperatureOverride ?? DEFAULT_TEMPERATURE,
+            temperature: temperatureOverride ?? DEFAULT_TEMPERATURE,
             max_tokens: DEFAULT_MAX_TOKENS,
-          })
+          }, { signal })
           fullText = res.choices[0]?.message?.content || ''
           if (fullText) callbacks.onToken(fullText)
           const u = res.usage as { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | undefined

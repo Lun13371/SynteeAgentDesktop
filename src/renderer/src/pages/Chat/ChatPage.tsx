@@ -1998,7 +1998,10 @@ const chatId = compactingCurrentChatIdRef.current
       if (res && res.cancelled === false && res.reason === 'saving') {
         toast('Сжатие уже сохраняется — отмена невозможна', 'info')
       }
-    }).catch(() => {})
+    }).catch((e: unknown) => {
+      // Раньше ошибка IPC глушилась молча — клик выглядел «мёртвым».
+      toast('Не удалось отменить сжатие: ' + String((e as Error)?.message ?? e), 'error')
+    })
   }, [currentChatId, toast])
 
   const handleSend = useCallback(async (text: string, override?: { orchestration?: OrchestrationSelection | null; orchestrationResume?: OrchestrationResume | null }) => {

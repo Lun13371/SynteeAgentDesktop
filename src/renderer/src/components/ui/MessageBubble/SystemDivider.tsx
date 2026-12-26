@@ -10,6 +10,7 @@ import AppIcon from '../AppIcon/AppIcon'
 import { useChatRemeasure } from './remeasure'
 import { useSettingsStore } from '../../../store/settings.store'
 import { readCompactPrefs } from '../../../utils/compactThresholds'
+import { useToast } from '../Toast/Toast'
 
 // Module-level кэш redo-статуса. Виртуализатор монтирует/демонтирует
 // разделители при скролле — без кэша каждый remount дёргал IPC canRedo.
@@ -136,10 +137,36 @@ export function SystemDivider({ message, isRewind, isCompact, isCompacting, time
   // Отмена сжатия прямо из индикатора — не надо искать Stop в инпут-баре,
   // и работает независимо от того, какой чат открыт сейчас (chatId из
   // сообщения, а не из текущего выделения).
+  //
+  // cancelling — локальная обратная связь: клик обязан быть видимым сразу.
+  // Раньше он не менял ничего (ответ IPC игнорировался), и пользователь жал
+  // «Отменить» десятки раз подряд, пока операция не завершится сама.
+  const [cancelling, setCancelling] = useState(false)
+  const cancelTimerRef = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (cancelTimerRef.current) window.clearTimeout(cancelTimerRef.current)
+  }, [])
   const handleCancelCompact = useCallback(() => {
-    if (!message.chatId) return
-    window.syntee.chat.compactCancel(message.chatId).catch(() => {})
-  }, [message.chatId])
+    if (!message.chatId || cancelling) return
+    setCancelling(true)
+    // Страховка: если операция почему-то не завершилась, кнопка снова станет
+    // активной — повторная попытка отмены остаётся возможной.
+    cancelTimerRef.current = window.setTimeout(() => setCancelling(false), 3000)
+    window.syntee.chat.compactCancel(message.chatId)
+      .then((res: { cancelled?: boolean; reason?: string } | undefined) => {
+        if (!res || res.cancelled !== false) return // отмена принята — индикатор уйдёт сам
+        if (cancelTimerRef.current) window.clearTimeout(cancelTimerRef.current)
+        setCancelling(false)
+        if (res.reason === 'saving') {
+          useToast.getState().add('Сжатие уже сохраняется — отмена невозможна', 'info')
+        }
+      })
+      .catch((e: unknown) => {
+        if (cancelTimerRef.current) window.clearTimeout(cancelTimerRef.current)
+        setCancelling(false)
+        useToast.getState().add('Не удалось отменить сжатие: ' + String((e as Error)?.message ?? e), 'error')
+      })
+  }, [message.chatId, cancelling])
 
   // ── Откат сжатия ────────────────────────────────────────────────────────
   // Сообщения при сжатии не удаляются, поэтому «Вернуть контекст» возвращает
@@ -239,10 +266,13 @@ export function SystemDivider({ message, isRewind, isCompact, isCompacting, time
           <button
             className="message-system-divider__cancel"
             onClick={handleCancelCompact}
-            title="Отменить сжатие — контекст останется без изменений"
+            disabled={cancelling}
+            title={cancelling
+              ? 'Отмена сжатия…'
+              : 'Отменить сжатие — контекст останется без изменений'}
           >
             <AppIcon name="x" size="xs" />
-            <span>Отменить</span>
+            <span>{cancelling ? 'Отменяю…' : 'Отменить'}</span>
           </button>
         )}
         {isCompact && message.compactSummary && (

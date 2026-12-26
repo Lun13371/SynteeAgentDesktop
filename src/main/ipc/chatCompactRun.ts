@@ -69,7 +69,7 @@ import { adaptiveMinSavingsTokens } from '../../core/context/lightCompaction'
 import { readContextStore, measureChatContext } from './chatContextMeasure'
 import {
   abortCompactOperation, acquireCompactSlot, compactRuns, CompactAbortedError,
-  createCompactOperation, emitOperationState, isCompactAbortError,
+  createCompactOperation, emitOperationState, isCompactAbortError, raceCompactAbort,
   releaseCompactSlot, setCompactPhase,
 } from './compactOps'
 import { IPC_EVENTS } from '../../shared/constants'
@@ -145,7 +145,10 @@ export async function runChatCompact(opts: ChatCompactOptions): Promise<ChatComp
     op = slot.op
     const operation = op
 
-    const measured = opts.measured ?? await measureChatContext(store, chatId)
+    // Замер (системный промпт + схемы + подсчёт токенов) на большом чате
+    // тоже небыстрый: отмена не должна ждать его конца.
+    const measured = opts.measured
+      ?? await raceCompactAbort(measureChatContext(store, chatId), operation.controller.signal)
     if (measured.rawHistory.length === 0) {
       return { error: 'Чат пуст — нечего сжимать.' }
     }
@@ -190,9 +193,16 @@ export async function runChatCompact(opts: ChatCompactOptions): Promise<ChatComp
 
     let result: Awaited<ReturnType<typeof applyRollingWindowAsync>>
     try {
-      result = await applyRollingWindowAsync(
-        measured.rawHistory, rollingSettings, summaryFn, storedSummary || undefined,
-        true, compactMode, focus || undefined,
+      // Отмена обязана освобождать чат сразу: и подсчёт токенов, и стрим
+      // резюме после abort() доживают в фоне, а ждать их (до таймаута
+      // провайдера) нельзя — индикатор и слот чата держались бы до конца.
+      // Покинутый результат не коммитится: guard'ы signal.aborted ниже.
+      result = await raceCompactAbort(
+        applyRollingWindowAsync(
+          measured.rawHistory, rollingSettings, summaryFn, storedSummary || undefined,
+          true, compactMode, focus || undefined,
+        ),
+        operation.controller.signal,
       )
     } catch (e) {
       if (isCompactAbortError(e)) {
@@ -492,6 +502,10 @@ function createSummaryFn(ctx: {
       [{ role: 'user', content: userContent }],
       {
         onToken: (t: string) => {
+          // Отмена уже запрошена: операция покинута (слот освобождён), и
+          // поздние токены покинутого стрима не должны ни слать чанки в
+          // индикатор, ни эмитить active:true с уже закрытым runId.
+          if (operation.controller.signal.aborted) return
           if (!started) {
             started = true
             // Реальная фаза: первый токен резюме — суммаризатор работает.

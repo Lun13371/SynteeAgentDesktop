@@ -156,3 +156,36 @@ export function abortCompactOperation(op: CompactOperation): boolean {
   op.controller.abort(new CompactAbortedError())
   return true
 }
+
+/**
+ * Ждёт результат работы, но НЕ ждёт его после отмены.
+ *
+ * Сетевой стрим модели и подсчёт токенов не умеют останавливаться мгновенно:
+ * abort() для них — лишь просьба. Раньше отмена ждала, пока `streamChat()`
+ * вернётся сам (до таймаута провайдера), и всё это время слот чата оставался
+ * занятым: индикатор крутился, «Отменить» ничего не меняла, повторный запуск
+ * получал «сжатие уже идёт».
+ *
+ * Поэтому ожидание сводится мгновенно: по сигналу промис отклоняется
+ * CompactAbortedError, а покинутая работа доживает в фоне. Её результат уже
+ * никому не нужен, но и её отказ не должен всплыть как unhandledRejection.
+ * Коммитить покинутый результат нельзя — это гарантируют guard'ы
+ * `signal.aborted` перед транзакцией в runChatCompact.
+ */
+export function raceCompactAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    work.catch(() => undefined)
+    return Promise.reject(new CompactAbortedError())
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      work.catch(() => undefined)
+      reject(new CompactAbortedError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    work.then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      (e: unknown) => { signal.removeEventListener('abort', onAbort); reject(e) },
+    )
+  })
+}
