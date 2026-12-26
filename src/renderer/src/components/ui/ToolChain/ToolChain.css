@@ -190,6 +190,10 @@
   position: relative;
   align-items: flex-start;
 }
+/* Новый смысловой этап (другой вид действия / группа / текст) получает
+   больше воздуха, чем соседние строки одного этапа: у ленты появляется ритм
+   и этапы читаются группами, а не сплошняком. */
+.tc2-iter--stage { margin-top: 8px; }
 
 /* Иконка действия слева — без кружка и фона. Завершённая приглушена,
    активная светится цветом действия. */
@@ -247,6 +251,22 @@
   text-align: left;
   transition: background 0.12s ease;
 }
+/* Стрелка раскрытия нужна только там, где она значит «это раскрывается»:
+   у групп, у раскрытой строки, у строки с ошибкой и при наведении/фокусе.
+   У обычных завершённых действий она молчит — меньше шума в правой колонке. */
+.tc2-iter-header > .app-icon:last-child {
+  opacity: 0;
+  transition: opacity 0.14s ease;
+  flex-shrink: 0;
+}
+.tc2-iter-header:hover > .app-icon:last-child,
+.tc2-iter-header:focus-visible > .app-icon:last-child,
+.tc2-iter-header--open > .app-icon:last-child,
+.tc2-iter--group .tc2-iter-header > .app-icon:last-child,
+.tc2-iter--think .tc2-iter-header > .app-icon:last-child,
+.tc2-iter--fail .tc2-iter-header > .app-icon:last-child {
+  opacity: 1;
+}
 .tc2-iter-header:hover,
 .tc2-iter-header--open {
   background: var(--overlay-2);
@@ -257,11 +277,33 @@
 }
 
 .tc2-iter-verb {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
   color: var(--tc2-text);
   flex-shrink: 0;
   white-space: nowrap;
+}
+/* Глагол живёт в обёртке с кроссфейдом: старый и новый текст лежат в одной
+   ячейке сетки, поэтому строка не прыгает по высоте при смене глагола. */
+.tc2-verb-swap {
+  display: inline-grid;
+  align-items: center;
+  justify-items: start;
+}
+.tc2-verb-swap > span {
+  grid-area: 1 / 1;
+  white-space: nowrap;
+}
+/* Старый глагол гаснет поверх нового; узел снимается по animationend
+   (см. VerbSwap), поэтому таймеров и накопления узлов нет. */
+.tc2-verb-old {
+  opacity: 0;
+  animation: tc2-verb-out 0.22s ease-out both;
+  pointer-events: none;
+}
+@keyframes tc2-verb-out {
+  from { opacity: 1; }
+  to   { opacity: 0; }
 }
 /* Активное действие — единственная «яркая» строка ленты. */
 .tc2-iter--run .tc2-iter-verb {
@@ -310,8 +352,9 @@
 }
 .tc2-iter-spacer { flex: 1 1 0; min-width: 4px; }
 
-/* Плашка файла в строке: сжимается, счётчики не уезжают. */
-.tc2-iter-header .file-chip { min-width: 0; }
+/* Плашка файла в строке: сжимается, счётчики не уезжают. Имя файла — тем
+   же кеглем, что глагол: в свёрнутой строке FileChip (11.5px) выглядел мелко. */
+.tc2-iter-header .file-chip { min-width: 0; font-size: 12.5px; }
 .tc2-iter-header .file-chip-name { max-width: 260px; }
 .tc2-iter-files-more {
   font-size: 10.5px;
@@ -402,6 +445,35 @@
 
 /* ── Рассуждение внутри ленты ───────────────────────────────────────── */
 .tc2-thinking-embed { margin: 0 0 2px 23px; }
+/* Раскрытые размышления: хронологический список текстов под строкой-сводкой.
+   Тот же приглушённый цвет и кегль, что у ленты: это фон, а не ответ. */
+.tc2-think-list {
+  padding: 4px 0 2px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tc2-think-item {
+  border-left: 1px solid var(--overlay-3);
+  padding-left: 10px;
+  max-height: 260px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.tc2-think-ms {
+  display: block;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+.tc2-think-text {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .tc2-thinking-embed .tb { margin: 0; }
 .tc2-thinking-embed--live { margin-top: 2px; }
 .tc2-thinking-embed .tb-body-inner { max-height: 260px; }
@@ -472,19 +544,58 @@
 /* Свернувшаяся лента после прогона: строки сразу в конечном состоянии. */
 .tc2--collapsed .tc2-iters { transition: none; }
 
+/* ── Спокойные акценты строки ───────────────────────────────────────────
+   Движется ровно то, на что пользователь должен посмотреть: активная строка
+   (перелив глагола) и смена глагола «Выполняю» → «Выполнил» (настоящий
+   кроссфейд). Никаких бегущих полос, вспышек фона, подскоков иконок и тряски
+   при ошибке — они добавляли движения, но не информации. В истории строки
+   не двигаются вообще. */
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes tc2-verb-in {
+    from { opacity: 0; translate: 0 2px; }
+    to   { opacity: 1; translate: 0 0; }
+  }
+  .tc2--running .tc2-iter-verb > .tc2-verb-cur {
+    animation: tc2-verb-in 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  /* Перелив активного глагола — тот же, что у живого заголовка, но медленнее. */
+  .tc2--running .tc2-iter--run:not(.tc2-iter--fail) .tc2-iter-verb > .tc2-verb-cur {
+    background: linear-gradient(
+      100deg,
+      var(--text-secondary) 0%,
+      var(--text-primary) 42%,
+      var(--text-secondary) 84%
+    );
+    background-size: 200% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation:
+      tc2-verb-in 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+      tc2-verb-shine 2.4s linear infinite;
+  }
+  /* Строка вложенного вызова execute_code тоже въезжает. */
+  .tc2--running .tc2-trace-row {
+    animation: tc2-verb-in 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tc2--running .tc2-iter,
   .tc2--running .tc2-note,
   .tc2--running .tc2-live-action,
   .tc2--running .tc2-think-row,
   .tc2-rail--run svg,
-  .tc2-live-verb {
+  .tc2-live-verb,
+  .tc2--running .tc2-trace-row {
     animation: none;
   }
   .tc2-live-verb {
     -webkit-text-fill-color: var(--text-primary);
     color: var(--text-primary);
   }
+  /* Без анимации старый глагол просто не нужен — иначе он останется в DOM. */
+  .tc2-verb-old { display: none; }
 }
 
 /* ── Кнопка догрузки («Показать ещё») ───────────────────────────────── */

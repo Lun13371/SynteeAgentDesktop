@@ -195,12 +195,53 @@ export interface ToolChainSection {
 const NO_GROUP_TOOLS = new Set(['spawn_agent', 'ask_user', 'update_todo'])
 
 type ChainEntry =
-  | { kind: 'thinking'; key: string; text: string; ms?: number; si: number }
   | { kind: 'text'; key: string; text: string; si: number }
-  | { kind: 'single'; key: string; iter: Iteration; si: number }
-  | { kind: 'group'; key: string; group: GroupSummary; iters: Iteration[]; si: number }
+  | { kind: 'single'; key: string; iter: Iteration; si: number; stage?: boolean }
+  | { kind: 'group'; key: string; group: GroupSummary; iters: Iteration[]; si: number; stage?: boolean }
+  /** Все рассуждения хода работы одной раскрываемой строкой («Размышления · 48с»).
+   *  Раньше на каждое рассуждение рисовалась своя строка «Размышление · 248мс»,
+   *  и лента выглядела как лог: каждая вторая строка — размышление. */
+  | { kind: 'thinking'; key: string; items: Array<{ text: string; ms?: number }>; ms: number }
   | { kind: 'steer'; key: string; step: ToolStep; si: number }
   | { kind: 'assistant'; key: string; step: ToolStep; si: number }
+
+/**
+ * execute_code — служебная обёртка: пользователю важно, ЧТО изменилось, а не
+ * каким механизмом это вызвано. Если внутри скрипта были обычные действия и
+ * ни одно не упало — показываем эти действия обычными строками ленты, а
+ * обёртку прячем (они ещё и группируются: «Изменил 3 файла +108 −7»).
+ * Скрипт с ошибкой или без внутренних вызовов остаётся отдельной строкой:
+ * там важен сам скрипт и его вывод.
+ */
+function unwrapCodeExec(iter: Iteration): Iteration[] | null {
+  if (iter.call.toolName !== 'execute_code') return null
+  if (iter.result?.success === false) return null
+  const trace = (iter.result?.codeMode ?? iter.call.codeMode)?.trace
+  if (!trace || trace.length === 0) return null
+  if (trace.some(t => t.status === 'failure' || t.status === 'running')) return null
+  return trace.map((t, index) => ({
+    id: `${iter.id}~${index}`,
+    call: {
+      id: `${iter.id}~${index}·call`,
+      type: 'tool_call' as const,
+      toolName: t.name,
+      toolArgs: asArgsObject(t.args),
+      content: t.name,
+      timestamp: iter.call.timestamp,
+    },
+    result: {
+      id: `${iter.id}~${index}·res`,
+      type: 'tool_result' as const,
+      toolName: t.name,
+      content: t.result ?? '',
+      success: true,
+      // 0 = время вызова внутри скрипта неизвестно: строка не показывает
+      // выдуманную длительность.
+      timestamp: 0,
+      diff: t.diff,
+    },
+  }))
+}
 
 /**
  * §steer — шаги итерации в ХРОНОЛОГИЧЕСКОМ порядке: обычные тулы группируются
@@ -236,12 +277,17 @@ function buildSectionItems(
 function buildChain(
   sectionIters: Iteration[][],
   sections: Array<{ thinking?: string; thinkingMs?: number; text?: string; steps?: ToolStep[] }>,
-  isRunning: boolean,
+  liveMode: boolean,
 ): ChainEntry[] {
   const flat: ChainEntry[] = []
+  const thinkings: Array<{ text: string; ms?: number }> = []
+
   sectionIters.forEach((iters, si) => {
     const sec = sections[si] ?? {}
-    if (sec.thinking) flat.push({ kind: 'thinking', key: `th-${si}`, text: sec.thinking, ms: sec.thinkingMs, si })
+    // Рассуждения больше не занимают по строке: они копятся и показываются
+    // одной раскрываемой строкой в конце хода работы. Во время прогона
+    // текущее рассуждение идёт отдельным live-блоком (liveThinking).
+    if (sec.thinking) thinkings.push({ text: sec.thinking, ms: sec.thinkingMs })
     if (sec.text) flat.push({ kind: 'text', key: `tx-${si}`, text: sec.text, si })
     // §steer: идём по raw-steps секции, чтобы карточка реплики встала на своё
     // место в ленте. Для секций без steer результат идентичен iters.
@@ -249,52 +295,91 @@ function buildChain(
     for (const item of items) {
       if (item.kind === 'steer') flat.push({ kind: 'steer', key: `steer-${item.step.id}`, step: item.step, si })
       else if (item.kind === 'assistant') flat.push({ kind: 'assistant', key: `asst-${item.step.id}`, step: item.step, si })
-      else flat.push({ kind: 'single', key: item.iter.id, iter: item.iter, si })
-    }
-  })
-  if (isRunning) return flat
-
-  const out: ChainEntry[] = []
-  let i = 0
-  while (i < flat.length) {
-    const entry = flat[i]
-    if (entry.kind !== 'single') { out.push(entry); i++; continue }
-    const name = entry.iter.call.toolName
-    const descriptor = describeActivity(name, entry.iter.call.toolArgs)
-    const explore = isExplorationKind(descriptor.kind)
-    const noGroup = !name || NO_GROUP_TOOLS.has(name)
-    let j = i + 1
-    if (!noGroup) {
-      // Рассуждение/текст разрывает серию: внутри группы их не спрятать.
-      while (j < flat.length && flat[j].kind === 'single') {
-        const nextIter = (flat[j] as { kind: 'single'; iter: Iteration }).iter
-        // Исследование группируется ПО СМЫСЛУ: чтение, поиск и интернет —
-        // «Изучил 6 файлов · 2 поиска». Правки и команды — только серии
-        // одного и того же действия: каждая правка важна сама по себе.
-        if (explore) {
-          if (!isExplorationKind(describeActivity(nextIter.call.toolName, nextIter.call.toolArgs).kind)) break
-        } else if (nextIter.call.toolName !== name) break
-        j++
+      else {
+        const inner = liveMode ? null : unwrapCodeExec(item.iter)
+        if (inner) {
+          for (const it of inner) flat.push({ kind: 'single', key: it.id, iter: it, si })
+        } else {
+          flat.push({ kind: 'single', key: item.iter.id, iter: item.iter, si })
+        }
       }
     }
-    const runLength = j - i
-    const minGroup = explore ? 3 : 4
-    if (!noGroup && runLength >= minGroup) {
-      const slice = flat.slice(i, j) as Array<{ kind: 'single'; iter: Iteration; si: number }>
-      out.push({
-        kind: 'group',
-        key: `group-${entry.iter.id}`,
-        group: summarizeGroup(slice.map(s => ({
-          toolName: s.iter.call.toolName,
-          failed: s.iter.result?.success === false,
-        }))),
-        iters: slice.map(s => s.iter),
-        si: entry.si,
-      })
-    } else {
-      for (let k = i; k < j; k++) out.push(flat[k])
+  })
+
+  const out: ChainEntry[] = []
+  if (liveMode) {
+    out.push(...flat)
+  } else {
+    // Вид каждого действия считается один раз на всю ленту.
+    const kinds = flat.map(e => (e.kind === 'single'
+      ? describeActivity(e.iter.call.toolName, e.iter.call.toolArgs).kind
+      : null))
+    let i = 0
+    while (i < flat.length) {
+      const entry = flat[i]
+      if (entry.kind !== 'single' || !kinds[i]) { out.push(entry); i++; continue }
+      const kind = kinds[i] as ReturnType<typeof describeActivity>['kind']
+      const name = entry.iter.call.toolName
+      const explore = isExplorationKind(kind)
+      // Правки и создание группируются ПО СМЫСЛУ: «Изменил 3 файла +108 −7».
+      // Раньше требовалось точное совпадение имени тула, и edit_file рядом с
+      // write_file уже не собирались в одну строку.
+      const kindGroup = kind === 'edit' || kind === 'create'
+      const noGroup = !name || NO_GROUP_TOOLS.has(name)
+      let j = i + 1
+      if (!noGroup) {
+        // Текст модели и карточки реплик разрывают серию: их внутри группы
+        // не спрятать. Рассуждения серию больше не рвут — они вынесены.
+        while (j < flat.length && flat[j].kind === 'single') {
+          const nextKind = kinds[j]
+          if (!nextKind) break
+          if (explore) {
+            if (!isExplorationKind(nextKind)) break
+          } else if (kindGroup) {
+            if (nextKind !== kind) break
+          } else {
+            const nextIter = (flat[j] as { kind: 'single'; iter: Iteration }).iter
+            if (nextIter.call.toolName !== name) break
+          }
+          j++
+        }
+      }
+      const runLength = j - i
+      const minGroup = explore || kindGroup ? 3 : 4
+      if (!noGroup && runLength >= minGroup) {
+        const slice = flat.slice(i, j) as Array<{ kind: 'single'; iter: Iteration; si: number }>
+        out.push({
+          kind: 'group',
+          key: `group-${entry.iter.id}`,
+          group: summarizeGroup(slice.map(s => ({
+            toolName: s.iter.call.toolName,
+            failed: s.iter.result?.success === false,
+          }))),
+          iters: slice.map(s => s.iter),
+          si: entry.si,
+        })
+      } else {
+        for (let k = i; k < j; k++) out.push(flat[k])
+      }
+      i = j
     }
-    i = j
+  }
+
+  // Ритм: новый смысловой этап (другой вид действия / группа / текст) получает
+  // чуть больше воздуха, чем соседние строки одного этапа. Без этого лента
+  // выглядит однородной массой, где всё одинаково важно.
+  let prevSig = ''
+  for (const e of out) {
+    const sig = e.kind === 'single'
+      ? describeActivity(e.iter.call.toolName, e.iter.call.toolArgs).kind
+      : e.kind
+    if (prevSig && sig !== prevSig && (e.kind === 'single' || e.kind === 'group')) e.stage = true
+    prevSig = sig
+  }
+
+  if (!liveMode && thinkings.length > 0) {
+    const ms = thinkings.reduce((sum, t) => sum + (t.ms ?? 0), 0)
+    out.push({ kind: 'thinking', key: 'thinking-all', items: thinkings, ms })
   }
   return out
 }
@@ -547,12 +632,13 @@ const TraceRow = memo(function TraceRow({ entry }: { entry: TraceEntry }) {
   // (папка без расширения / файл с расширением).
   const pathIsDir = entry.name === 'list_directory' || entry.name === 'find_files'
   const status = entry.status === 'success' ? '✓' : entry.status === 'running' ? '●' : '✗'
+  const verb = entry.status === 'running' ? descriptor.present : descriptor.verb
   return (
     <span className={`tc2-trace-row${entry.status === 'failure' ? ' tc2-trace-row--fail' : ''}${entry.status === 'running' ? ' tc2-trace-row--run' : ''}`}>
       <span className="tc2-trace-icon" style={{ color: descriptor.color }}>
         <AppIcon name={descriptor.icon as 'zap'} size="xs" />
       </span>
-      <span className="tc2-trace-label">{descriptor.verb}</span>
+      <span key={verb} className="tc2-trace-label">{verb}</span>
       <span className="tc2-trace-preview" title={argsText}>
         {path
           ? <FileChip path={path} showDir={false} isDir={pathIsDir || undefined} added={stat ? stat.adds : undefined} deleted={stat ? stat.dels : undefined} />
@@ -864,13 +950,40 @@ const DiffBlock = memo(function DiffBlock({ diff, path, isFail }: {
   )
 }, (prev, next) => prev.diff === next.diff && prev.path === next.path && prev.isFail === next.isFail)
 
+/**
+ * Глагол строки с мягкой сменой текста: «Выполняю команду» → «Выполнил команду».
+ * Старое значение остаётся в DOM до конца анимации и гаснет поверх нового —
+ * настоящий кроссфейд, а не рывок. Таймеров нет: старый узел снимается по
+ * onAnimationEnd, поэтому DOM не растёт.
+ */
+const VerbSwap = memo(function VerbSwap({ text, className }: { text: string; className?: string }) {
+  const [prev, setPrev] = useState<string | null>(null)
+  const [shown, setShown] = useState(text)
+  if (text !== shown) {
+    setPrev(shown)
+    setShown(text)
+  }
+  return (
+    <span className={className ? `tc2-verb-swap ${className}` : 'tc2-verb-swap'}>
+      {prev !== null && (
+        <span className="tc2-verb-old" aria-hidden="true" onAnimationEnd={() => setPrev(null)}>
+          {prev}
+        </span>
+      )}
+      <span key={text} className="tc2-verb-cur">{text}</span>
+    </span>
+  )
+})
+
 // Один блок итерации
 const IterationBlock = memo(function IterationBlock({
-  iter, isRunning, mode, liveSessionId, chatId, workdir,
+  iter, isRunning, mode, liveSessionId, chatId, workdir, stage,
 }: {
   iter: Iteration
   isRunning: boolean
   mode: ToolOutputMode
+  /** Начало нового смыслового этапа — чуть больше воздуха сверху. */
+  stage?: boolean
   liveSessionId?: string
   /** §stop-tool — chatId для остановки выполняющегося run_command. */
   chatId?: string
@@ -990,9 +1103,19 @@ const IterationBlock = memo(function IterationBlock({
   )
   const errLine = failed ? firstErrorLine(iter.result?.content) : ''
 
+  // Глагол по состоянию: пока инструмент работает — «Выполняю команду»,
+  // после результата — «Выполнил команду». Это и есть ответ на вопрос
+  // «а он сейчас точно что-то делает?» без спиннера и лишних бейджей.
+  const verbText = (running || pending || analyzing) ? descriptor.present : descriptor.verb
+
+  // Длительность строки: считается один раз, показывается только от 2 с.
+  const durMs = iter.result && iter.call.timestamp && iter.result.timestamp
+    ? iter.result.timestamp - iter.call.timestamp
+    : null
+
   return (
     <div
-      className={`tc2-iter${failed ? ' tc2-iter--fail' : ''}${(running || pending || analyzing) ? ' tc2-iter--run' : ''}`}
+      className={`tc2-iter${failed ? ' tc2-iter--fail' : ''}${(running || pending || analyzing) ? ' tc2-iter--run' : ''}${stage ? ' tc2-iter--stage' : ''}`}
       data-tc-step={iter.id}
     >
       {/* Одна иконка действия слева. Никаких кружков, галочек и «гирлянды»:
@@ -1009,9 +1132,9 @@ const IterationBlock = memo(function IterationBlock({
         <button
           className={`tc2-iter-header ${open ? 'tc2-iter-header--open' : ''} ${failed ? 'tc2-iter-header--fail' : ''} ${(running || pending || analyzing) ? 'tc2-iter-header--running' : ''}`}
           onClick={toggleOpen}
-          title={descriptor.label}
+          title={durMs != null ? `${descriptor.label} · ${formatDuration(durMs)}` : descriptor.label}
         >
-          <span className="tc2-iter-verb">{descriptor.verb}</span>
+          <VerbSwap className="tc2-iter-verb" text={verbText} />
 
           {descriptor.service && <span className="tc2-iter-service">{descriptor.service}</span>}
 
@@ -1060,12 +1183,13 @@ const IterationBlock = memo(function IterationBlock({
             <span className="tc2-iter-hint">{hint}</span>
           )}
 
-          {iter.result && iter.call.timestamp && iter.result.timestamp && (
-            <span className="tc2-iter-duration">{formatDuration(iter.result.timestamp - iter.call.timestamp)}</span>
+          {/* Миллисекунды — шум: показываем время только у заметных операций
+              (от 2 с). Мелкие длительности остаются в подписи (title). */}
+          {durMs != null && durMs >= 2000 && (
+            <span className="tc2-iter-duration">{formatDuration(durMs)}</span>
           )}
 
           {pending && <span className="tc2-iter-state">готовится</span>}
-          {running && <span className="tc2-iter-state tc2-iter-state--run">выполняется</span>}
           {failed && (
             <span className="tc2-iter-state tc2-iter-state--fail">
               {exitCodeBadge ? `exit ${exitCodeBadge}` : 'ошибка'}
@@ -1326,16 +1450,73 @@ const LiveTimer = memo(function LiveTimer({ startTime }: { startTime?: number })
   return <span className="tc2-elapsed tc2-elapsed--live">{elapsedStr}</span>
 })
 
+// ── Размышления одной строкой ─────────────────────────────────────────
+// Десяток строк «Размышление · 248мс» вперемешку с действиями превращал ленту
+// в лог выполнения программы. Теперь все рассуждения хода работы — одна
+// раскрываемая строка с суммарным временем; содержимое доступно в
+// хронологическом порядке, ничего не теряется.
+const ThinkingSummary = memo(function ThinkingSummary({ items, ms }: {
+  items: Array<{ text: string; ms?: number }>
+  ms: number
+}) {
+  const [open, setOpen] = useState(false)
+  const remeasure = useChatRemeasure()
+  return (
+    <div className="tc2-iter tc2-iter--think">
+      <div className="tc2-rail" style={{ '--row-color': '#a78bfa' } as React.CSSProperties} aria-hidden="true">
+        <AppIcon name="sparkles" size="xs" />
+      </div>
+      <div className="tc2-iter-body">
+        <button
+          className={`tc2-iter-header${open ? ' tc2-iter-header--open' : ''}`}
+          onClick={() => setOpen(v => !v)}
+          title="Рассуждения агента"
+        >
+          <span className="tc2-iter-verb">Размышления</span>
+          {ms > 0 && <span className="tc2-iter-hint">{formatDoneDuration(ms)}</span>}
+          <span className="tc2-iter-spacer" />
+          <AppIcon name={open ? 'chevronUp' : 'chevronDown'} size="xs" />
+        </button>
+        <AnimatePresence initial={false}>
+          {open && (
+            <motion.div
+              className="tc2-think-list"
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: 'auto', opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{
+                height: { duration: 0.26, ease: [0.22, 1, 0.36, 1] },
+                opacity: { duration: 0.16, ease: 'easeOut' },
+              }}
+              style={{ overflow: 'hidden' }}
+              onAnimationComplete={() => remeasure?.()}
+            >
+              {items.map((item, i) => (
+                <div key={i} className="tc2-think-item">
+                  {item.ms ? <span className="tc2-think-ms">{formatDoneDuration(item.ms)}</span> : null}
+                  <div className="tc2-think-text">{item.text}</div>
+                </div>
+              ))}
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+    </div>
+  )
+})
+
 // ── Группа связанных действий ───────────────────────────────────────
 // Схлопывает серию исследовательских действий («6 файлов · 2 поиска») или
 // длинную серию одинаковых вызовов в одну раскрывающуюся строку. Во время
 // прогона группировка не применяется (см. buildChain) — дезориентировала бы.
 const GroupBlock = memo(function GroupBlock({
-  group, mode, workdir,
+  group, mode, workdir, stage,
 }: {
   group: { type: 'group'; summary: GroupSummary; iters: Iteration[] }
   mode: ToolOutputMode
   workdir?: string
+  /** Начало нового смыслового этапа — чуть больше воздуха сверху. */
+  stage?: boolean
 }) {
   const [open, setOpen] = useState(false)
   const remeasure = useChatRemeasure()
@@ -1346,9 +1527,22 @@ const GroupBlock = memo(function GroupBlock({
       return sum + (i.result.timestamp - i.call.timestamp)
     return sum
   }, 0)
+  // Итог правок по всей группе: «Изменил 3 файла +108 −7» — одна цифра вместо
+  // счётчиков на каждой строке (они остаются в раскрытом списке).
+  const diffTotals = useMemo(() => {
+    let adds = 0
+    let dels = 0
+    for (const i of iters) {
+      if (!i.result?.diff) continue
+      const c = countDiffLines(i.result.diff)
+      adds += c.adds
+      dels += c.dels
+    }
+    return adds || dels ? { adds, dels } : null
+  }, [iters])
 
   return (
-    <div className={`tc2-iter tc2-iter--group${hasFailed ? ' tc2-iter--fail' : ''}`}>
+    <div className={`tc2-iter tc2-iter--group${hasFailed ? ' tc2-iter--fail' : ''}${stage ? ' tc2-iter--stage' : ''}`}>
       <div
         className="tc2-rail"
         style={{ '--row-color': summary.color } as React.CSSProperties}
@@ -1364,9 +1558,15 @@ const GroupBlock = memo(function GroupBlock({
         >
           <span className="tc2-iter-verb">{summary.verb}</span>
           <span className="tc2-iter-preview">{summary.text}</span>
+          {diffTotals && (
+            <span className="tc2-iter-diffstat" title="Строк добавлено / удалено">
+              {diffTotals.adds > 0 && <span className="tc2-diff-stat-add">+{diffTotals.adds}</span>}
+              {diffTotals.dels > 0 && <span className="tc2-diff-stat-del">−{diffTotals.dels}</span>}
+            </span>
+          )}
           <span className="tc2-iter-spacer" />
           {hasFailed && <span className="tc2-iter-state tc2-iter-state--fail">ошибка</span>}
-          {totalDur > 0 && <span className="tc2-iter-duration">{formatDuration(totalDur)}</span>}
+          {totalDur >= 2000 && <span className="tc2-iter-duration">{formatDuration(totalDur)}</span>}
           <span className="tc2-group-count">{iters.length}</span>
           <AppIcon name={open ? 'chevronUp' : 'chevronDown'} size="xs" />
         </button>
@@ -1556,10 +1756,6 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   // стоял ДО 4 useMemo → нарушение Rules of Hooks → React может бросить
   // исключение при смене iters.length с 0 на >0. Теперь все хуки до return.
 
-  // Сводка шапки: сколько действий всего. Раньше здесь агрегировались
-  // цветные мини-чипы по типам тулов — «гирлянда» дублировала ленту.
-  const actionCount = iters.length
-
   // Текущее действие для живой шапки — последний iter без результата.
   const currentRunningIter = useMemo(() => {
     if (!isRunning) return null
@@ -1602,7 +1798,17 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   const chain = useMemo(
     () => buildChain(sectionIters, allSections, liveMode),
     [sectionIters, allSections, liveMode],
-  )  // Обрезаем по окну — сколько тул-итераций уже «спрятано» в начале ленты.
+  )
+  // Сводка шапки: сколько действий реально показано строками ленты (с учётом
+  // раскрытых execute_code) — цифра должна совпадать с тем, что видно глазу.
+  const actionCount = useMemo(() => {
+    let n = 0
+    for (const e of chain) {
+      if (e.kind === 'single') n++
+      else if (e.kind === 'group') n += e.iters.length
+    }
+    return n
+  }, [chain])  // Обрезаем по окну — сколько тул-итераций уже «спрятано» в начале ленты.
   const visibleChain = useMemo(() => {
     if (hiddenCount <= 0) return chain
     let skip = hiddenCount
@@ -1702,7 +1908,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                   <span className="tc2-spinner" />
                   {headerAction && headerIter ? (
                     <span key={headerIter.id} className="tc2-live-action">
-                      <span className="tc2-live-verb">{headerAction.verb}</span>
+                      <span className="tc2-live-verb">{headerAction.present}</span>
                       {headerAction.file && (
                         <FileChip path={headerAction.file} showDir={false} isDir={headerAction.fileIsDir || undefined} />
                       )}
@@ -1717,7 +1923,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                 </>
               : (() => {
                   // Итог одной фразой: «Работал 48 с · 16 действий».
-                  const n = totalDone || actionCount
+                  const n = actionCount || totalDone
                   return (
                     <span className="tc2-header-title tc2-header-title--done">
                       {elapsedMs != null ? `Работал ${formatDoneDuration(elapsedMs)}` : 'Работа'}
@@ -1764,11 +1970,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
             {visibleChain.map((entry) => {
               // Рассуждение — строкой ленты (Think внутри окна хода работы).
               if (entry.kind === 'thinking') {
-                return (
-                  <div key={entry.key} className="tc2-thinking-embed">
-                    <ThinkingBlock text={entry.text} thinkingMs={entry.ms} />
-                  </div>
-                )
+                return <ThinkingSummary key={entry.key} items={entry.items} ms={entry.ms} />
               }
               // Обычный текст модели перед тулами — тоже внутри ленты, чтобы
               // при сворачивании хода работы он уходил вместе с ним, а не
@@ -1811,6 +2013,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                     group={{ type: 'group', summary: entry.group, iters: entry.iters }}
                     mode={mode}
                     workdir={workdir}
+                    stage={entry.stage}
                   />
                 )
               }
@@ -1829,6 +2032,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                     iter={iter}
                     isRunning={!!isRunning}
                     mode={mode}
+                    stage={entry.stage}
                     liveSessionId={runCmdActive && iter.call.toolName === 'run_command' && !iter.result ? runCmdSessionId : undefined}
                     chatId={chatId}
                     workdir={workdir}
