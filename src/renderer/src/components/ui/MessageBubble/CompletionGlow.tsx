@@ -51,20 +51,26 @@ float fbm3(vec2 p){
 
 // s = 0 на стартовом краю сообщения, 1 на финальном.
 // crest — яркий бегущий фронт, trail — затухающий шлейф позади него.
-float envelope(float s, out float crest, out float trail){
-  float front = mix(-0.16, 1.16, u_progress);
+// burst — короткая вспышка на старте; eased — взрывной старт с плавным
+// замедлением после середины (ease-out, а не равномерное скольжение).
+float waveFront(){
+  float progress = clamp(u_progress, 0.0, 1.0);
+  float eased = 1.0 - pow(1.0 - progress, 2.7);
+  return mix(-0.045, 1.07, eased);
+}
+
+float envelope(float s, out float crest, out float trail, out float burst){
+  float progress = clamp(u_progress, 0.0, 1.0);
+  float front = waveFront();
   float d = s - front;
-  crest = exp(-d * d * 160.0);
-  trail = exp(d * 5.0) * (1.0 - smoothstep(-0.03, 0.03, d));
-  return smoothstep(0.0, 0.08, u_progress) * (1.0 - smoothstep(0.86, 1.0, u_progress));
+  crest = exp(-d * d * 150.0);
+  trail = exp(d * 4.8) * (1.0 - smoothstep(-0.035, 0.035, d));
+  burst = exp(-progress * 9.0);
+  return 1.0 - smoothstep(0.90, 1.0, progress);
 }
 
 vec3 iridescence(float phase){
   return 0.5 + 0.5 * cos(6.28318 * (phase + vec3(0.0, 0.33, 0.67)));
-}
-
-float edgeFade(float x){
-  return smoothstep(0.0, 0.055, x) * (1.0 - smoothstep(0.945, 1.0, x));
 }
 `
 
@@ -78,8 +84,8 @@ void main(){
   float t = u_time * 0.55 + u_seed * 13.0;
   float s = u_direction > 0.0 ? uv.y : 1.0 - uv.y;
 
-  float crest, trail;
-  float fade = envelope(s, crest, trail);
+  float crest, trail, burst;
+  float fade = envelope(s, crest, trail, burst);
   if(fade < 0.001){ fragColor = vec4(0.0); return; }
 
   // Двухслойный domain warp: жидкость закручивается и перетекает.
@@ -106,20 +112,25 @@ void main(){
   col += iri * ridge * 0.85;
   col += vec3(0.78, 1.0, 1.0) * caustic * 0.60;
 
+  // Взрывная вспышка на стартовом краю: резкий удар света, потом волна.
+  float flash = burst * exp(-s * 8.0);
+  col += iri * burst * 0.55 + vec3(1.0) * flash * 0.30;
+
   // Живые гребни волн, бегущие вместе с фронтом.
   float wave = sin((s * 11.0 + f * 4.5 + t * 2.4) * 3.14159);
   float waveLine = pow(clamp(0.5 + 0.5 * wave, 0.0, 1.0), 8.0);
   col += mix(iri, vec3(1.0), 0.35) * waveLine * 0.48;
 
-  // Искры-пена на кромке фронта.
+  // Искры-пена на кромке фронта; на старте они разлетаются от края.
   vec2 cell = floor(vec2(uv.x * 90.0, s * 120.0));
-  float spark = step(0.975, hash21(cell + floor(t * 6.0))) * (0.4 + 0.6 * hash21(cell + 3.1));
-  spark *= exp(-abs(s - mix(-0.16, 1.16, u_progress)) * 18.0);
+  float spark = step(0.975 - burst * 0.035, hash21(cell + floor(t * 6.0))) * (0.4 + 0.6 * hash21(cell + 3.1));
+  spark *= exp(-abs(s - waveFront()) * 18.0) + burst * exp(-s * 9.0);
   col += vec3(1.0, 0.98, 1.0) * spark * 1.5;
 
   float body = smoothstep(0.18, 0.85, f) * 0.55 + ridge * 0.35 + caustic * 0.35;
-  float alpha = (crest * (0.38 + body * 0.62) + trail * body * 0.42) * fade * edgeFade(uv.x) * u_intensity;
-  alpha = clamp(alpha, 0.0, 0.92);
+  float alpha = (crest * (0.38 + body * 0.62) + trail * body * 0.42
+    + flash * (0.30 + body * 0.35) + burst * 0.10) * fade * u_intensity;
+  alpha = clamp(alpha, 0.0, 0.96);
   fragColor = vec4(clamp(col, 0.0, 1.5) * alpha, alpha);
 }`
 
@@ -133,8 +144,8 @@ void main(){
   float t = u_time * 0.42 + u_seed * 11.0;
   float s = u_direction > 0.0 ? uv.y : 1.0 - uv.y;
 
-  float crest, trail;
-  float fade = envelope(s, crest, trail);
+  float crest, trail, burst;
+  float fade = envelope(s, crest, trail, burst);
   if(fade < 0.001){ fragColor = vec4(0.0); return; }
 
   // Лёгкое дыхание полотна: два слоя шума искажают координаты.
@@ -162,15 +173,20 @@ void main(){
   col += vec3(0.9, 1.0, 1.0) * fold * 0.72;
   col += iri * curtain2 * 0.58;
 
+  // Взрывной старт: занавес вспыхивает от стартового края и летит вперёд.
+  float flash = burst * exp(-s * 8.0);
+  col += iri * burst * 0.50 + vec3(1.0) * flash * 0.25;
+
   // Звёздная пыль в потоке.
   vec2 cell = floor(vec2(uv.x * 110.0, s * 150.0));
-  float star = step(0.982, hash21(cell + floor(t * 4.0))) * (0.35 + 0.65 * hash21(cell + 7.3));
-  star *= exp(-abs(s - mix(-0.16, 1.16, u_progress)) * 20.0);
+  float star = step(0.982 - burst * 0.030, hash21(cell + floor(t * 4.0))) * (0.35 + 0.65 * hash21(cell + 7.3));
+  star *= exp(-abs(s - waveFront()) * 20.0) + burst * exp(-s * 9.0);
   col += vec3(0.9, 1.0, 1.0) * star * 1.25;
 
   float body = curtain * 0.55 + curtain2 * 0.35 + smoothstep(0.3, 0.8, f) * 0.35;
-  float alpha = (crest * (0.32 + body * 0.60) + trail * body * 0.45) * fade * edgeFade(uv.x) * u_intensity;
-  alpha = clamp(alpha, 0.0, 0.90);
+  float alpha = (crest * (0.32 + body * 0.60) + trail * body * 0.45
+    + flash * (0.28 + body * 0.35) + burst * 0.08) * fade * u_intensity;
+  alpha = clamp(alpha, 0.0, 0.94);
   fragColor = vec4(clamp(col, 0.0, 1.5) * alpha, alpha);
 }`
 
