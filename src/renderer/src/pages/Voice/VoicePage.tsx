@@ -114,7 +114,7 @@ export default function VoicePage() {
           : (pageState ?? 'idle')
 
   const isAnimating = state === 'listening' || state === 'speaking'
-  const displayText = voice.partialText || queryText || streamText || responseText
+  const displayText = voice.transcript || queryText || streamText || responseText
   const errorMsg = voice.error || ''
 
   return (
@@ -202,8 +202,8 @@ export default function VoicePage() {
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0 }}
             >
-              {voice.partialText ? (
-                <p className="voice-text--interim">{voice.partialText}</p>
+              {voice.transcript ? (
+                <p className="voice-text--interim">{voice.transcript}</p>
               ) : queryText && !responseText && !streamText ? (
                 <p className="voice-text--query">&ldquo;{queryText}&rdquo;</p>
               ) : (

@@ -278,9 +278,9 @@ export function ChatInputStatusRow({
               <>
                 <span className="chat-input-voice-badge-dot" />
                 <span>Запись {voice.recordingSec}с</span>
-                {voice.partialText && (
-                  <span className="chat-input-voice-badge-preview" title={voice.partialText}>
-                    {voice.partialText}
+                {voice.transcript && (
+                  <span className="chat-input-voice-badge-preview" title={voice.transcript}>
+                    {voice.transcript}
                   </span>
                 )}
               </>

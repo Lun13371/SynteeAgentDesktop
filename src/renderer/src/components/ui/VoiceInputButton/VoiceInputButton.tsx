@@ -47,8 +47,8 @@ export function VoiceInputButton({
   const timerVisible = showTimer ?? variant === 'wide'
 
   useEffect(() => {
-    onPartial?.(voice.partialText)
-  }, [voice.partialText, onPartial])
+    onPartial?.(voice.transcript)
+  }, [voice.transcript, onPartial])
 
   const handleClick = useCallback(() => {
     if (disabled) return
@@ -133,7 +133,7 @@ export function VoiceInputButton({
           {recording && timerVisible && (
             <span className="voice-input-btn__meta">
               {voice.recordingSec}с
-              {voice.partialText ? ` · ${voice.partialText}` : ''}
+              {voice.transcript ? ` · ${voice.transcript}` : ''}
             </span>
           )}
           {!recording && voice.modelLoading && (

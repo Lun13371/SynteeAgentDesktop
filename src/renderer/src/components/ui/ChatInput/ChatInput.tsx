@@ -751,6 +751,10 @@ function ChatInput({
     const cleanText = stripAttachTokens(liveText).trim()
     if (!cleanText && attachments.length === 0) return
     if (disabled && !isGenerating) return
+    // Пока идёт запись/подготовка голоса, отправлять нечего: распознанный
+    // текст ещё не пришёл, а отправка вычистила бы поле прямо посреди
+    // диктовки (итог потом вставился бы в пустое поле).
+    if (voiceActive) return
     // Оркестрация без исполнителя: ни Enter, ни кнопка ничего не отправляют.
     if (orchestrationBlocked) return
     // One-turn оркестрация: НЕ чистим поле оптимистично. Черновик и вложения
@@ -792,6 +796,7 @@ function ChatInput({
     const cleanText = stripAttachTokens(liveText).trim()
     if (!cleanText && !hasAttachments) return
     if (disabled && !isGenerating) return
+    if (voiceActive) return
     const payload = liveText.trim()
     historyIdxRef.current = null
     pluginAutoReqRef.current++

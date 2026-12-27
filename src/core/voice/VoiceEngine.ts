@@ -355,6 +355,12 @@ export class VoiceEngine {
       live: settings.live,
       allowPartial: settings.provider === 'local' && settings.live,
       textMode: settings.textMode,
+      // Окно предпросмотра и минимальный кусок речи подобраны так, чтобы
+      // живой текст появлялся через ~1 c и воркер не отвлекался надолго:
+      // длинная речь фиксируется блоками, а не пересчитывается целиком.
+      partialIntervalMs: 700,
+      minPartialMs: 600,
+      maxPartialSec: 6,
       transcribe: async (pcm) => (await this.transcribe(pcm, { silent: true })).text,
     })
   }

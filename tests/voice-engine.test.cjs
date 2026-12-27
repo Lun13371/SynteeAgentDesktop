@@ -55,6 +55,7 @@ const textMod = loadTs('src/shared/voiceText.ts')
 const audioMod = loadTs('src/core/voice/audio.ts')
 const vadMod = loadTs('src/core/voice/vad.ts')
 const streamMod = loadTs('src/core/voice/VoiceStreamSession.ts')
+const partialMod = loadTs('src/shared/voicePartial.ts')
 const settingsMod = loadTs('src/core/voice/settings.ts')
 const apiMod = loadTs('src/core/voice/providers/apiProvider.ts')
 const catalogMod = loadTs('src/core/voice/modelCatalog.ts')
@@ -318,6 +319,145 @@ test('VoiceStreamSession: ошибка распознавания отдаётс
   assert.equal(n, 1)
   assert.ok(events.some(e => e.type === 'error' && e.message === 'сервер недоступен'))
 })
+
+// ── Инкрементальный предпросмотр длинной речи ───────────────────────────────
+// Раньше каждый partial пересчитывал до 12 с сегмента целиком: начало фразы
+// выпадало, а тяжёлый инференс тормозил финалы. Теперь длинный сегмент
+// режется на зафиксированные куски, и текст только растёт.
+test('VoiceStreamSession: длинная речь инкрементальна — начало не пересчитывается и не теряется', async () => {
+  const { VoiceStreamSession } = streamMod
+  const events = []
+  const partialCalls = []
+  let wordSeq = 0
+  const fakeVad = { async process() { return 0.95 } } // непрерывная речь
+  const session = new VoiceStreamSession({
+    vad: fakeVad,
+    emit: e => events.push(e),
+    live: true,
+    allowPartial: true,
+    partialIntervalMs: 0,
+    maxPartialSec: 2, // окно хвоста 2 с
+    minPartialMs: 300,
+    transcribe: async (pcm, kind) => {
+      if (kind === 'partial') partialCalls.push(pcm.length)
+      // Реалистичный мок: текст пропорционален длине поданного фрагмента
+      // (уникальные слова — чтобы не сработала чистка повторов).
+      const words = Math.max(1, Math.round(pcm.length / 16000))
+      return Array.from({ length: words }, (_, i) => `w${wordSeq++}${i}`).join(' ')
+    },
+  })
+
+  // 14 секунд непрерывной речи: сегмент длиннее окна хвоста.
+  const audio = makeAudio(14)
+  for (let i = 0; i < audio.length; i += 2048) {
+    session.push(audio.subarray(i, Math.min(i + 2048, audio.length)))
+    await new Promise(r => setTimeout(r, 0))
+  }
+  await new Promise(r => setTimeout(r, 60))
+
+  const shown = events.filter(e => e.type === 'partial' && e.text).map(e => e.text)
+  assert.ok(shown.length >= 2, 'должно быть несколько предпросмотров')
+  // Текст предпросмотра только растёт: зафиксированные куски не пересчитываются,
+  // поэтому длина (в словах) не уменьшается от обновления к обновлению.
+  let prevWords = 0
+  for (const text of shown) {
+    const words = text.split(/\s+/).filter(Boolean).length
+    assert.ok(
+      words >= prevWords,
+      `предпросмотр не должен укорачиваться: "${shown.join(' → ')}"`,
+    )
+    prevWords = words
+  }
+  // Инкрементальность по объёму: один вызов предпросмотра никогда не получает
+  // сегмент целиком — только зафиксированный блок (≤ половины окна) или хвост
+  // (≤ полного окна). Раньше на длинной речи сюда уходило до 12 с аудио.
+  const maxCall = Math.max(...partialCalls)
+  assert.ok(
+    maxCall <= (2 + 1 + 0.1) * 16000,
+    `один вызов предпросмотра не должен считать весь сегмент: максимум ${(maxCall / 16000).toFixed(1)} с`,
+  )
+  await session.stop()
+})
+
+test('VoiceStreamSession: закрытый сегмент не перетирается устаревшим partial', async () => {
+  const { VoiceStreamSession } = streamMod
+  const events = []
+  const frameProbs = []
+  const pushFrames = (n, p) => { for (let i = 0; i < n; i++) frameProbs.push(p) }
+  pushFrames(20, 0.02)
+  pushFrames(40, 0.95) // речь
+  pushFrames(25, 0.02) // пауза → speech-end
+  pushFrames(40, 0.95) // новая фраза
+  pushFrames(20, 0.02)
+  let frameIndex = 0
+  const fakeVad = { async process() { return frameProbs[frameIndex++] ?? 0.02 } }
+
+  let releaseSlow
+  const slowPartial = new Promise(resolve => { releaseSlow = resolve })
+  const session = new VoiceStreamSession({
+    vad: fakeVad,
+    emit: e => events.push(e),
+    live: true,
+    allowPartial: true,
+    partialIntervalMs: 0,
+    minPartialMs: 300,
+    transcribe: async (pcm, kind) => {
+      if (kind === 'partial') { await slowPartial; return 'устаревший кусок' }
+      return 'финал'
+    },
+  })
+
+  const audio = makeAudio(5)
+  for (let i = 0; i < audio.length; i += 2048) {
+    session.push(audio.subarray(i, Math.min(i + 2048, audio.length)))
+    await new Promise(r => setTimeout(r, 0))
+  }
+  releaseSlow() // медленный partial вернулся уже после закрытия сегмента
+  await new Promise(r => setTimeout(r, 40))
+
+  const partialTexts = events.filter(e => e.type === 'partial' && e.text).map(e => e.text)
+  assert.ok(
+    !partialTexts.includes('устаревший кусок'),
+    'результат partial, вернувшийся после закрытия сегмента, не должен попадать в UI',
+  )
+  await session.stop()
+})
+
+// ── Стабилизация предпросмотра ──────────────────────────────────────────────
+// Правила PartialStabilizer: рост фразы и уточнение хвоста видны сразу,
+// «откат» назад игнорируется, радикально другая строка принимается только
+// после подтверждения повтором — иначе в поле мелькала каша.
+test('PartialStabilizer: рост и уточнение хвоста принимаются сразу', () => {
+  const { PartialStabilizer } = partialMod
+  const s = new PartialStabilizer()
+  assert.equal(s.push('я хочу'), 'я хочу')
+  assert.equal(s.push('я хочу сделать'), 'я хочу сделать')
+  assert.equal(s.push('я хочу сделать голосовой ввод'), 'я хочу сделать голосовой ввод')
+  // Тот же звук, распознанный иначе в середине: меняется только один хвостовой
+  // сегмент, фраза целиком не переписывается скачком назад.
+  assert.equal(s.push('я хочу сделать голосовой ввод.'), 'я хочу сделать голосовой ввод.')
+})
+
+test('PartialStabilizer: откат назад и пустая строка не стирают текст', () => {
+  const { PartialStabilizer } = partialMod
+  const s = new PartialStabilizer()
+  s.push('я хочу сделать голосовой ввод')
+  assert.equal(s.push('я хочу'), 'я хочу сделать голосовой ввод')
+  assert.equal(s.push(''), 'я хочу сделать голосовой ввод')
+  assert.equal(s.push('   '), 'я хочу сделать голосовой ввод')
+})
+
+test('PartialStabilizer: радикально другая строка ждёт подтверждения', () => {
+  const { PartialStabilizer } = partialMod
+  const s = new PartialStabilizer()
+  s.push('я хочу сделать голосовой ввод')
+  const other = 'совсем другой текст без совпадений'
+  assert.equal(s.push(other), 'я хочу сделать голосовой ввод')
+  assert.equal(s.push(other), other)
+  s.reset()
+  assert.equal(s.text, '')
+})
+
 
 // ── Настройки ───────────────────────────────────────────────────────────────
 // ── Прогресс → индикаторы (регрессия «висящего бейджа») ───────────────────

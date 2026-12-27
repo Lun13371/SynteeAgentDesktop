@@ -149,6 +149,11 @@ export function ChatInputActionButton({
       onPointerUp={clearHold}
       onPointerLeave={clearHold}
       onPointerCancel={clearHold}
+      // Заблокированная отправка не должна получать клики (раньше кнопка
+      // оставалась кликабельной и молча игнорировала нажатие — выглядело как
+      // «голосовой ввод не работает»). Стоп генерации и микрофон при этом
+      // остаются доступны: blockedSend учитывает только режим отправки.
+      disabled={blockedSend}
       whileTap={blockedSend ? undefined : { scale: 0.88 }}
       whileHover={blockedSend ? undefined : { scale: 1.08 }}
       transition={{ type: 'spring', stiffness: 400, damping: 25 }}
