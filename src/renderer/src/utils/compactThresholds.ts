@@ -22,6 +22,12 @@ export const CONTEXT_PROFILE_LABELS: Record<ContextProfile, string> = {
   maximum: 'Максимальный контекст',
 }
 
+export const CONTEXT_PROFILE_HINTS: Record<ContextProfile, string> = {
+  economy: 'Раньше готовит и сжимает историю, держит меньший рабочий бюджет — меньше расходов и лишних токенов в запросе.',
+  balanced: 'Оптимальный баланс места для текущей задачи и расходов. Сжатие идёт само, без постоянных вопросов. По умолчанию.',
+  maximum: 'Дольше сохраняет историю дословно и откладывает сжатие — для больших задач, ценой большего числа токенов.',
+}
+
 export function isContextProfile(value: unknown): value is ContextProfile {
   return value === 'economy' || value === 'balanced' || value === 'maximum'
 }

@@ -5,7 +5,13 @@ import Toggle from '../../ui/Toggle/Toggle'
 import ResetButton from '../../ui/ResetButton/ResetButton'
 import SegmentedControl from '../../ui/SegmentedControl/SegmentedControl'
 import { SectionTitle, Group, Field } from '../SettingsPrimitives'
-import { CONTEXT_PROFILE_LABELS, DEFAULT_CONTEXT_PROFILE, isContextProfile, type ContextProfile } from '../../../utils/compactThresholds'
+import {
+  CONTEXT_PROFILE_HINTS,
+  CONTEXT_PROFILE_LABELS,
+  DEFAULT_CONTEXT_PROFILE,
+  isContextProfile,
+  type ContextProfile,
+} from '../../../utils/compactThresholds'
 import './ContextSettingsTab.css'
 
 // ── Умное сжатие контекста ───────────────────────────────────────────
@@ -30,12 +36,6 @@ const PROFILE_DEFAULTS = {
   contextProfile: DEFAULT_CONTEXT_PROFILE,
   contextShadow: false,
 } as const
-
-const PROFILE_HINTS: Record<ContextProfile, string> = {
-  economy: 'Раньше готовит и сжимает историю, держит меньший рабочий бюджет — меньше расходов и лишних токенов в запросе.',
-  balanced: 'Оптимальный баланс места для текущей задачи и расходов. Сжатие идёт само, без постоянных вопросов. По умолчанию.',
-  maximum: 'Дольше сохраняет историю дословно и откладывает сжатие — для больших задач, ценой большего числа токенов.',
-}
 
 const OPT_DEFAULTS: Omit<CompactOptimization, 'contextProfile' | 'contextShadow'> = {
   smartAutoCompact: true,
@@ -214,7 +214,7 @@ export default function ContextSettingsTab() {
                 ]}
               />
             </div>
-            <span className="ctx-hint ctx-hint--inline">{PROFILE_HINTS[s.contextProfile]}</span>
+            <span className="ctx-hint ctx-hint--inline">{CONTEXT_PROFILE_HINTS[s.contextProfile]}</span>
           </div>
         </div>
         <Field

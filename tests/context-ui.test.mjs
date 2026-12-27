@@ -156,7 +156,7 @@ test('ContextRing показывает профиль, активный бюдж
   const { renderToStaticMarkup } = require('react-dom/server')
   const compactState = load('src/shared/compactState.ts', {})
   let stateIndex = 0
-  const states = [true, null, null, { bottom: 0, left: 0, maxHeight: 320 }, null, false, false, false]
+  const states = [true, null, null, { bottom: 0, left: 0, maxHeight: 320 }, null, false, false, false, true]
   const { default: ContextRing } = load('src/renderer/src/components/ui/ContextRing/ContextRing.tsx', {
     react: {
       useState: initial => [states[stateIndex++] ?? initial, () => {}],
@@ -172,6 +172,8 @@ test('ContextRing показывает профиль, активный бюдж
     '../ContextManager/ContextManager': { default: () => null, __esModule: true },
     '../../../utils/popupAnchor': {},
     '../../../utils/compactThresholds': {
+      CONTEXT_PROFILE_LABELS: thresholds.CONTEXT_PROFILE_LABELS,
+      CONTEXT_PROFILE_HINTS: thresholds.CONTEXT_PROFILE_HINTS,
       readCompactPrefs: () => ({
         smartAutoCompact: true,
         compactReminders: false,
@@ -213,6 +215,13 @@ test('ContextRing показывает профиль, активный бюдж
   assert.match(markup, /Максимальный контекст/)
   assert.match(markup, /Бюджет 300(?:\.0)?k tok/)
   assert.match(markup, /теневой расчёт/)
+  assert.match(markup, /ctx-profile-switch is-open/)
+  assert.match(markup, /aria-expanded="true"/)
+  assert.match(markup, />Эконом<\/button>/)
+  assert.match(markup, />Баланс<\/button>/)
+  assert.match(markup, />Максимум<\/button>/)
+  assert.match(markup, /class="ctx-profile-option is-active"[^>]*title="Максимальный контекст"/)
+  assert.match(markup, /Дольше сохраняет историю дословно/)
   assert.match(markup, /Кэш 24%/)
   assert.match(markup, /↓ 12(?:\.0)?k/)
   assert.match(markup, /↑ 3(?:\.0)?k/)

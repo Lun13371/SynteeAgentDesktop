@@ -194,6 +194,79 @@
   color: var(--text-secondary);
   opacity: 0.85;
 }
+.ctx-profile-block {
+  display: flex;
+  flex-direction: column;
+}
+.ctx-profile-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+  cursor: pointer;
+}
+.ctx-profile-toggle:hover .ctx-profile-name { color: var(--accent); }
+.ctx-profile-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ctx-profile-switch {
+  max-height: 0;
+  overflow: hidden;
+  opacity: 0;
+  transition: max-height 0.2s ease, opacity 0.16s ease;
+}
+.ctx-profile-switch.is-open { max-height: 120px; opacity: 1; }
+.ctx-profile-switch-inner {
+  display: grid;
+  gap: 5px;
+  margin-top: 5px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.ctx-profile-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+.ctx-profile-option {
+  min-width: 0;
+  padding: 5px 6px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--overlay-2);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 10px;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+.ctx-profile-option:hover {
+  background: var(--overlay-3);
+  color: var(--text-primary);
+}
+.ctx-profile-option.is-active {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.ctx-profile-option:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ctx-profile-hint {
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 1.35;
+}
 
 /* Прокручиваемая часть панели */
 .ctx-scroll {

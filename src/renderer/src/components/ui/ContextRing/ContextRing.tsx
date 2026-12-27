@@ -6,7 +6,14 @@ import AppIcon from '../AppIcon/AppIcon'
 import ContextManager from '../ContextManager/ContextManager'
 import { chatColumnRight } from '../../../utils/popupAnchor'
 import { useSettingsStore } from '../../../store/settings.store'
-import { getCompactThresholds, readCompactPrefs, suggestCompact } from '../../../utils/compactThresholds'
+import {
+  CONTEXT_PROFILE_HINTS,
+  CONTEXT_PROFILE_LABELS,
+  getCompactThresholds,
+  readCompactPrefs,
+  suggestCompact,
+  type ContextProfile,
+} from '../../../utils/compactThresholds'
 import type { ContextBudgetView } from '../../../utils/contextBudget'
 import { COMPACT_PHASE_LABELS } from '../../../../../shared/compactState'
 import './ContextRing.css'
@@ -55,11 +62,11 @@ const PANEL_GAP = 8
 const PANEL_EDGE = 16
 const TOOLTIP_HALF_MAX = 160
 
-const PROFILE_LABELS: Record<string, string> = {
-  economy: 'Экономный',
-  balanced: 'Сбалансированный',
-  maximum: 'Максимальный контекст',
-}
+const PROFILE_OPTIONS: Array<{ id: ContextProfile; label: string }> = [
+  { id: 'economy', label: 'Эконом' },
+  { id: 'balanced', label: 'Баланс' },
+  { id: 'maximum', label: 'Максимум' },
+]
 
 export default function ContextRing({
   info, contextBudget, compactSessionStats, cleanupPreview, chatId, goal, onCompact,
@@ -76,6 +83,7 @@ export default function ContextRing({
   // порядок useState — часть контракта для тестовой заглушки хуков.
   const [costDetailsOpen, setCostDetailsOpen] = useState(false)
   const [goalOpen, setGoalOpen] = useState(false)
+  const [profileOpen, setProfileOpen] = useState(false)
   const lastAccountFetch = useRef(0)
 
   // Настройки сжатия — единственный источник порогов рекомендации/авто.
@@ -95,8 +103,9 @@ export default function ContextRing({
 
   // Профиль и активный бюджет (из core/context/contextGovernor через ChatInput).
   // Значения не выдумываем: null означает «окно модели ещё не известно».
-  const profile = typeof compactPrefs.contextProfile === 'string' ? compactPrefs.contextProfile : 'balanced'
-  const profileLabel = PROFILE_LABELS[profile] ?? PROFILE_LABELS.balanced
+  const profile = compactPrefs.contextProfile
+  const profileLabel = CONTEXT_PROFILE_LABELS[profile]
+  const profileHint = CONTEXT_PROFILE_HINTS[profile]
   const budget = contextBudget && contextBudget.target > 0 ? contextBudget : null
   const budgetTarget = budget?.target ?? 0
   // В авторежиме без явного opt-in панель не должна подталкивать вручную:
@@ -143,12 +152,19 @@ export default function ContextRing({
   // переполнении полоса остаётся в пределах дорожки.
   const barDenom = Math.max(info?.limit ?? 0, barSum, 1)
 
-  const enableAutoCompact = () => {
+  const updateContextSettings = (patch: Record<string, unknown>) => {
     const store = useSettingsStore.getState()
     const raw = (store.settings.contextSettings && typeof store.settings.contextSettings === 'object')
       ? store.settings.contextSettings as Record<string, unknown>
       : {}
-    void store.set('contextSettings', { ...raw, smartAutoCompact: true })
+    void store.set('contextSettings', { ...raw, ...patch })
+  }
+
+  const enableAutoCompact = () => updateContextSettings({ smartAutoCompact: true })
+
+  const changeProfile = (next: ContextProfile) => {
+    if (next === profile) return
+    updateContextSettings({ contextProfile: next })
   }
 
   useEffect(() => {
@@ -196,6 +212,7 @@ export default function ContextRing({
     // не уходим за левый край
     if (left < PANEL_GAP) left = PANEL_GAP
     setPanelPos({ bottom, left, maxHeight })
+    setProfileOpen(false)
     setPanelOpen(true)
   }
 
@@ -333,34 +350,64 @@ export default function ContextRing({
                     />
                   ))}
                 </div>
-                <div className="ctx-profile-line">
-                  <span
-                    className="ctx-profile-name"
-                    title={`Профиль автоконтекста: ${profileLabel}. Влияет на то, когда агент готовит и сжимает историю.`}
+                <div className="ctx-profile-block">
+                  <div className="ctx-profile-line">
+                    <button
+                      type="button"
+                      className="ctx-profile-toggle"
+                      aria-expanded={profileOpen}
+                      aria-controls="ctx-profile-switch"
+                      onClick={() => setProfileOpen(v => !v)}
+                      title={`Профиль автоконтекста: ${profileLabel}. Нажмите, чтобы сменить режим.`}
+                    >
+                      <span className="ctx-profile-name">{profileLabel}</span>
+                      <AppIcon name={profileOpen ? 'chevronDown' : 'chevronRight'} size="xs" tone="muted" />
+                    </button>
+                    {budget && budgetTarget > 0 && (
+                      <span
+                        className="ctx-profile-budget"
+                        title={[
+                          `Активный рабочий бюджет профиля: ${formatNum(budget.target)} tok`,
+                          `использовано ${Math.round((totalTokens / budgetTarget) * 100)}%`,
+                          budget.hard > 0 ? `жёсткий предел: ${formatNum(budget.hard)} tok` : '',
+                          budget.tail > 0 ? `свежий хвост: ${formatNum(budget.tail)} tok` : '',
+                        ].filter(Boolean).join(' · ')}
+                      >
+                        Бюджет {formatNum(budget.target)} tok
+                      </span>
+                    )}
+                    {compactPrefs.contextShadow && (
+                      <span
+                        className="ctx-profile-shadow"
+                        title="Расширенный теневой расчёт включён: оставлены прежние пороги сжатия и прежний хвост (режим сравнения/отката)"
+                      >
+                        теневой расчёт
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    id="ctx-profile-switch"
+                    className={`ctx-profile-switch${profileOpen ? ' is-open' : ''}`}
                   >
-                    {profileLabel}
-                  </span>
-                  {budget && budgetTarget > 0 && (
-                    <span
-                      className="ctx-profile-budget"
-                      title={[
-                        `Активный рабочий бюджет профиля: ${formatNum(budget.target)} tok`,
-                        `использовано ${Math.round((totalTokens / budgetTarget) * 100)}%`,
-                        budget.hard > 0 ? `жёсткий предел: ${formatNum(budget.hard)} tok` : '',
-                        budget.tail > 0 ? `свежий хвост: ${formatNum(budget.tail)} tok` : '',
-                      ].filter(Boolean).join(' · ')}
-                    >
-                      Бюджет {formatNum(budget.target)} tok
-                    </span>
-                  )}
-                  {compactPrefs.contextShadow && (
-                    <span
-                      className="ctx-profile-shadow"
-                      title="Расширенный теневой расчёт включён: оставлены прежние пороги сжатия и прежний хвост (режим сравнения/отката)"
-                    >
-                      теневой расчёт
-                    </span>
-                  )}
+                    <div className="ctx-profile-switch-inner">
+                      <div className="ctx-profile-options" role="radiogroup" aria-label="Режим автоконтекста">
+                        {PROFILE_OPTIONS.map(option => (
+                          <button
+                            key={option.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={profile === option.id}
+                            className={`ctx-profile-option${profile === option.id ? ' is-active' : ''}`}
+                            onClick={() => changeProfile(option.id)}
+                            title={CONTEXT_PROFILE_LABELS[option.id]}
+                          >
+                            {option.label}
+                          </button>
+                        ))}
+                      </div>
+                      <span className="ctx-profile-hint">{profileHint}</span>
+                    </div>
+                  </div>
                 </div>
               </div>
 
