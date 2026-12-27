@@ -224,8 +224,11 @@ const OPS = {
       }
     }
     targets.sort((a, b) => b.start - a.start)
-    for (const t of targets) ctx.docXml = X.cut(ctx.docXml, t.start, t.end)
-    ctx.dirty = true
+    // через setDoc: он сбрасывает кэш разбора, иначе следующая операция в
+    // том же вызове работала бы со старыми смещениями и портила XML
+    let next = ctx.docXml
+    for (const t of targets) next = X.cut(next, t.start, t.end)
+    ctx.setDoc(next)
     // Word не любит документ, заканчивающийся таблицей
     const scan = ctx.getScan()
     const last = scan.blocks[scan.blocks.length - 1]
@@ -386,16 +389,48 @@ const OPS = {
     if (!op.text) throw new Error('watermark: text обязателен')
     const scan = ctx.getScan()
     const { watermarkXml } = require('./media')
-    const hf = O.ensureHeaderFooterPart(ctx.pkg, scan.sectPr ? scan.sectPr.xml : '', 'header')
+    let sectXml = scan.sectPr ? scan.sectPr.xml : ''
     const wmXml = watermarkXml(String(op.text), { color: op.color, opacity: op.opacity, diagonal: op.diagonal })
-    const openEnd = hf.xml.indexOf('>') + 1
-    ctx.pkg.set(hf.part, X.splice(hf.xml, openEnd, openEnd, wmXml))
-    ctx.pkgDirty = true
-    if (hf.newSectXml) {
-      const at = scan.sectPr || { start: scan.bodyEnd, end: scan.bodyEnd }
-      ctx.setDoc(X.splice(ctx.docXml, at.start, at.end, hf.newSectXml))
+
+    // Водяной знак — во ВСЕ варианты колонтитулов, которые использует секция
+    // (default / first / even): иначе титульная страница остаётся без знака.
+    const flagOn = (xml, tag) => {
+      const m = new RegExp('<' + tag + '\\b[^>]*>').exec(xml || '')
+      if (!m) return false
+      return !/w:val="(?:false|0|off|none)"/i.test(m[0])
     }
-    ctx.applied.push('watermark: "' + op.text + '" → ' + hf.part)
+    const titlePg = flagOn(sectXml, 'w:titlePg')
+    const evenOdd = (() => {
+      try {
+        const settings = ctx.pkg.text('word/settings.xml') || ''
+        return flagOn(settings, 'w:evenAndOddHeaders')
+      } catch { return false }
+    })()
+    const wantTypes = ['default']
+    if (titlePg) wantTypes.push('first')
+    if (evenOdd) wantTypes.push('even')
+    const targets = O.headerPartsOfSection(ctx.pkg, sectXml, 'header')
+    let newSect = null
+    for (const type of wantTypes) {
+      if (targets.some(t => t.type === type)) continue
+      const created = O.ensureHeaderFooterPart(ctx.pkg, sectXml, 'header', type)
+      if (created.newSectXml) { sectXml = created.newSectXml; newSect = created.newSectXml }
+      targets.push({ type, part: created.part, xml: created.xml })
+    }
+    const parts = []
+    for (const t of targets) {
+      // xml берём актуальный (первый watermark мог уже изменить часть)
+      const xml = ctx.pkg.text(t.part) || t.xml
+      const openEnd = xml.indexOf('>') + 1
+      ctx.pkg.set(t.part, X.splice(xml, openEnd, openEnd, wmXml))
+      parts.push(t.part)
+    }
+    ctx.pkgDirty = true
+    if (newSect) {
+      const at = scan.sectPr || { start: scan.bodyEnd, end: scan.bodyEnd }
+      ctx.setDoc(X.splice(ctx.docXml, at.start, at.end, newSect))
+    }
+    ctx.applied.push('watermark: "' + op.text + '" → ' + parts.join(', '))
   },
 
   remove_watermark(ctx, op) {
@@ -428,13 +463,40 @@ const OPS = {
       const cm = (v === 'off' || v === false) ? 0 : (v === 'on' || v === true || v === 'auto') ? 1.25 : Number(v)
       if (!Number.isFinite(cm)) throw new Error('typography: firstLineIndent — число (см), "on" (1.25 см) или "off"')
       const twips = Math.round(cm * 567)
-      const targets = scan.blocks.filter(b => b.type === 'paragraph' && !b.hasMath && !b.images)
+      // targets — точечно по id (так делает office_check): иначе операция
+      // «красная строка» проходила по ВСЕМ абзацам документа, включая титул
+      // и подписи к рисункам.
+      const explicit = Array.isArray(op.targets) && op.targets.length
+      const byId = new Map(scan.blocks.map(b => [b.id, b]))
+      const targets = explicit
+        ? op.targets.map(id => {
+            const direct = byId.get(String(id))
+            if (direct) return direct
+            try { return resolveTarget(ctx, id) } catch { return null }
+          }).filter(Boolean)
+        : scan.blocks.filter(b => b.type === 'paragraph' && !b.hasMath && !b.images)
+      let skipped = 0
       for (const b of targets.slice().sort((a, c) => c.start - a.start)) {
+        if (b.type !== 'paragraph') { skipped++; continue }
+        if (b.hasMath || b.images) { skipped++; continue }
         const slice = ctx.docXml.slice(b.start, b.end)
-        if (/<w:numPr>/.test(slice)) continue // списки не трогаем
+        if (/<w:numPr>/.test(slice)) { skipped++; continue } // списки не трогаем
+        if (/<w:vanish\b/.test(slice)) { skipped++; continue } // служебные абзацы
+        if (/<w:(fldChar|instrText|fldSimple)\b/.test(slice)) { skipped++; continue } // внутри поля (TOC и т.п.)
+        const pPrEl = X.elements(slice, 'w:pPr')[0]
+        const pPrXml = pPrEl ? pPrEl.xml : ''
+        const jcEl = X.elements(pPrXml, 'w:jc')[0]
+        const jc = jcEl ? (X.getAttr(jcEl.xml, 'w:val') || '') : ''
+        if (/^(center|right|end|distribute)$/.test(jc)) { skipped++; continue } // титул/подписи по центру
+        const indEl = X.elements(pPrXml, 'w:ind')[0]
+        if (indEl) {
+          const hang = Number(X.getAttr(indEl.xml, 'w:hanging') || 0) + Number(X.getAttr(indEl.xml, 'w:hangingChars') || 0)
+          if (hang > 0) { skipped++; continue } // висячий отступ: firstLine не действует
+        }
         const next = O.applyParagraphProps(slice, { indent: { firstLine: twips } })
         if (next !== slice) { ctx.setDoc(X.splice(ctx.docXml, b.start, b.end, next)); changed++ }
       }
+      if (explicit && skipped) ctx.warn('typography: пропущено ' + skipped + ' абзац(ев) (центр/право, висячий отступ, список, поле или не абзац)')
     }
     // заголовки не отрываются от текста; строки таблиц не рвутся между страницами
     if (op.smartBreaks !== undefined) {
@@ -526,6 +588,11 @@ async function applyOps(path, ops, opts) {
     if (ctx.docXml !== xmlBefore) updateAliases(ctx, before, O.scanBody(ctx.docXml).blocks)
   }
 
+  // Word склеивает две таблицы, стоящие вплотную (например после удаления
+  // абзаца между ними) — вставляем служебный невидимый абзац-разделитель.
+  const sepXml = O.separateTables(ctx.docXml)
+  if (sepXml !== ctx.docXml) ctx.setDoc(sepXml)
+
   const changed = ctx.dirty || ctx.pkgDirty
   const report = {
     changed,
@@ -550,7 +617,29 @@ async function applyOps(path, ops, opts) {
     report.dryRun = true
     return report
   }
+  // Гонка с пользователем: пока собирали правку, файл могли сохранить в Word.
+  // Пишем только если на диске всё та же версия, что мы прочитали.
+  const nowVersion = safefile.versionOf(fs.readFileSync(path))
+  if (nowVersion !== version) {
+    throw new Error('Файл изменился во время правки (версия ' + version + ' → ' + nowVersion + '). Перечитай документ через word_read и повтори правки.')
+  }
+  // Проверка результата ДО записи: невалидный enum/битый XML/дубль id —
+  // Word такой документ не откроет, значит и писать его нельзя.
+  let vWarnings = []
+  try {
+    const { validateWordBuffer } = require('./validate')
+    const bv = validateWordBuffer(out, { mode: 'edit' })
+    if (bv.errors.length) {
+      const list = bv.errors.slice(0, 10).map(e => '  • ' + (e.part ? e.part + ': ' : '') + e.message).join('\n')
+      throw new Error('Результат правки не прошёл проверку, файл не изменён:\n' + list)
+    }
+    vWarnings = bv.warnings.map(w => (w.part ? w.part + ': ' : '') + w.message)
+  } catch (e) {
+    if (/не прошёл проверку/.test(e.message)) throw e
+    ctx.warn('проверка результата после правки недоступна: ' + e.message)
+  }
   const committed = safefile.commit(path, out, { keepVersions: opts.keepVersions, historyRoot: opts.historyRoot, requireBackup: opts.requireBackup })
+  for (const w of vWarnings) ctx.warn('проверка результата: ' + w)
   const aliases = {}
   for (const [k, v] of ctx.aliases) aliases[k] = v
   await docstate.record(path, committed.version, { kind: 'word', aliases })

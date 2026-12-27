@@ -92,6 +92,16 @@ async function buildDocument(spec, ctx) {
   if (!spec || typeof spec !== 'object') throw new Error('spec (объект документа) обязателен')
   if (!Array.isArray(spec.content)) throw new Error('spec.content (массив блоков) обязателен')
 
+  // 1. Проверка спеки ДО сборки: понятные пути ошибок вместо «Файл повреждён»
+  //    в Word (например HEX в highlight или незакрытая формула).
+  const { validateWordSpec, validateWordBuffer } = require('./validate')
+  const sv = validateWordSpec(spec)
+  if (sv.errors.length) {
+    const list = sv.errors.slice(0, 15).map((e) => '  • ' + e.path + ': ' + e.message).join('\n')
+    throw new Error('Спека документа содержит ошибки (' + sv.errors.length + '), файл не создан:\n' + list)
+  }
+  const specWarnings = sv.warnings.slice()
+
   ctx = ctx || {}
   const defaults = ctx.defaults || {}
   const page = spec.page || {}
@@ -130,14 +140,28 @@ async function buildDocument(spec, ctx) {
     section.properties.column = { count: Math.min(4, Math.round(cols)), space: 708 }
   }
   // Колонтитулы: старый формат { blocks } = default; новый — default/first/even.
-  // Watermark инъектируется в default header (VML-шейп первым элементом).
+  // Водяной знак — во ВСЕ используемые варианты колонтитулов: раньше он
+  // попадал только в default, и при differentFirstPage титульная страница
+  // оставалась без знака.
   const wm = page.watermark && page.watermark.text ? page.watermark : null
+  const wmScope = String((wm && wm.scope) || 'all').toLowerCase()
+  const wmTypes = wmScope === 'first' ? ['first']
+    : wmScope === 'even' ? ['even']
+      : (wmScope === 'exceptfirst' || wmScope === 'except-first') ? ['default', 'even']
+        : ['default', 'first', 'even']
   const hNorm = normalizeHF(spec.header, !!wm)
   if (hNorm) {
+    if (wm) {
+      for (const t of wmTypes) {
+        if (t === 'first' && page.differentFirstPage && !hNorm.first) hNorm.first = { blocks: [] }
+        if (t === 'even' && page.evenAndOdd && !hNorm.even) hNorm.even = { blocks: [] }
+      }
+    }
     section.headers = {}
     for (const k of Object.keys(hNorm)) {
+      const withWm = wm && wmTypes.includes(k) ? wm : null
       section.headers[k] = await buildHeaderFooter(hNorm[k], 'header', ctx, spec.numbering || {}, {
-        watermark: k === 'default' ? wm : null,
+        watermark: withWm,
       })
     }
   }
@@ -159,7 +183,51 @@ async function buildDocument(spec, ctx) {
   })
 
   const buffer = await Packer.toBuffer(doc)
-  return { buffer, stats: builder.stats, outline: builder.outline }
+  // Сквозная нумерация wp:docPr по всему пакету (document + колонтитулы):
+  // DrawingML требует уникальных id, а docx каждому ImageRun выдаёт id=1.
+  const normalized = normalizeDocPrIds(buffer)
+
+  // 2. Проверка ГОТОВОГО пакета: невалидные enum, дубли id, битый XML/связи.
+  //    Такой документ Word не откроет — лучше не записывать его на диск.
+  const bv = validateWordBuffer(normalized, { mode: 'create' })
+  if (bv.errors.length) {
+    const list = bv.errors.slice(0, 15).map((e) => '  • ' + (e.part ? e.part + ': ' : '') + e.message).join('\n')
+    throw new Error('Собранный документ не прошёл проверку (' + bv.errors.length + '), файл не записан:\n' + list)
+  }
+  const warnings = specWarnings.concat(bv.warnings.map((w) => (w.part ? w.part + ': ' : '') + w.message))
+  return { buffer: normalized, stats: builder.stats, outline: builder.outline, warnings }
 }
 
-module.exports = { buildDocument, buildPageSetup, normalizeHF, cyrillicRatio, PAGE_SIZES }
+/**
+ * Перенумеровать wp:docPr id=1..N по всем частям пакета и подписать
+ * безымянные рисунки. Возвращает новый Buffer (или исходный, если менять
+ * нечего).
+ */
+function normalizeDocPrIds(buffer) {
+  const { Package } = require('../core/ooxml')
+  let pkg
+  try { pkg = Package.fromBuffer(buffer) } catch { return buffer }
+  const parts = pkg.names().filter((n) => /^word\/(document\d*|header\d*|footer\d*|footnotes|endnotes)\.xml$/.test(n))
+  let counter = 0
+  let changed = false
+  for (const name of parts) {
+    const xml = pkg.text(name)
+    if (!xml || xml.indexOf('<wp:docPr') < 0) continue
+    const next = xml.replace(/<wp:docPr\b[^>]*>/g, (tag) => {
+      counter++
+      let out = /\sid="[^"]*"/.test(tag)
+        ? tag.replace(/\sid="[^"]*"/, ' id="' + counter + '"')
+        : tag.replace('<wp:docPr', '<wp:docPr id="' + counter + '"')
+      if (/\sname=""/.test(out) || !/\sname="/.test(out)) {
+        out = /\sname="[^"]*"/.test(out)
+          ? out.replace(/\sname="[^"]*"/, ' name="Рисунок ' + counter + '"')
+          : out.replace('<wp:docPr', '<wp:docPr name="Рисунок ' + counter + '"')
+      }
+      return out
+    })
+    if (next !== xml) { pkg.set(name, next); changed = true }
+  }
+  return changed ? pkg.toBuffer() : buffer
+}
+
+module.exports = { buildDocument, buildPageSetup, normalizeHF, cyrillicRatio, PAGE_SIZES, normalizeDocPrIds }

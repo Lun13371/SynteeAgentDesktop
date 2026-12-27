@@ -27,6 +27,15 @@ function verify(buffer, kind) {
     const need = KIND_PARTS[kind]
     if (need && !pkg.has(need)) return { ok: false, error: 'в архиве нет части ' + need }
     if (!pkg.has('[Content_Types].xml')) return { ok: false, error: 'в архиве нет [Content_Types].xml' }
+    // Целостность пакета: XML-части синтаксически корректны, связи ведут на
+    // существующие части, все части описаны в [Content_Types].xml. Без этого
+    // ZIP «целый», а Office говорит «Файл повреждён».
+    const { validatePackage } = require('./validate')
+    const bad = validatePackage(pkg).errors
+    if (bad.length) {
+      const e = bad[0]
+      return { ok: false, error: e.message + (e.part ? ' (' + e.part + ')' : '') }
+    }
     return { ok: true }
   } catch (e) {
     return { ok: false, error: e.message }

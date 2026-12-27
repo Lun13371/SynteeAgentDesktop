@@ -122,9 +122,12 @@ async function main() {
   check('3 ошибочных вызова бросили исключения', threw === 3, threw)
 
   console.log('[7] устаревшие id: файл изменился после чтения')
+  // Чтение теперь фиксирует версию (touch), поэтому id берём ДО записи
+  // «чужой» версии — имитация правки файла в Word после нашего чтения.
+  const staleTargetId = (await blocksOf(EDIT_DOCX))[0].id
   await docstate.record(EDIT_DOCX, 'deadbeef0000')
   let staleErr = null
-  try { await applyOps(EDIT_DOCX, [{ op: 'set_text', target: (await blocksOf(EDIT_DOCX))[0].id, text: 'x' }]) } catch (e) { staleErr = e.message }
+  try { await applyOps(EDIT_DOCX, [{ op: 'set_text', target: staleTargetId, text: 'x' }]) } catch (e) { staleErr = e.message }
   check('правка остановлена с понятной ошибкой', !!staleErr && /изменён после последнего чтения/.test(staleErr), staleErr)
   await docstate.forget(EDIT_DOCX)
 

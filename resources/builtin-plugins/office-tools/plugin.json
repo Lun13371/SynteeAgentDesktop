@@ -1,7 +1,7 @@
 {
   "id": "office-tools",
   "name": "Office Tools",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "SynteeHelper",
   "description": "Работа с офисными документами Word (.docx), Excel (.xlsx) и PowerPoint (.pptx): создание с нуля и точечная правка существующих файлов без пересборки — оформление, стили, формулы, колонтитулы, диаграммы и макеты сохраняются. Адресуемые id блоков (p12-3f9a, tbl3-77c1, s3-2-ab12), история версий с откатом, атомарное сохранение, проверки вёрстки и оформления. Word: создание (стили, таблицы, LaTeX-формулы, TOC, колонтитулы, сноски), чтение с id, замена текста, вставка блоков, формат, таблицы, вёрстка. Excel: создание (формулы, стили, проверка данных, условное форматирование), чтение, правка ячеек и формата прямо в XML, структурные операции с защитой от потери диаграмм, пересчёт через Excel. PowerPoint: создание (темы, мастера, нативные диаграммы, транзишены), чтение слайдов с id объектов, правка текста/слайдов/объектов, шаблоны. Конвертация, экспорт PDF, COM-операции. Правая панель: текущий документ, проверка, история версий, настройки.",
   "promptDescription": "Word/Excel/PowerPoint documents (Office Tools 2.0). Core tools are always on: office_help (reference: overview, word_spec, word_blocks, excel_spec, ppt_spec, word_edit, excel_edit, ppt_edit, checks, history, engine), office_tools (load tool groups on demand), word_read/excel_read/ppt_read (existing files; return addressable block ids + file version), word_create/excel_create/ppt_create (new files from a JSON spec), office_check (layout/format checks + safe auto-fix), office_history/office_restore (version history, diff, rollback). Editing an existing file: read ids first, then office_tools {load:[\"word_edit\"]} (or excel_edit/ppt_edit/convert/templates/check) and patch surgically — word_replace, word_insert, word_delete, word_format, word_style_text, word_table, word_layout; excel_cells, excel_format, excel_structure; ppt_slide, ppt_text, ppt_object. Edits never rebuild the document: untouched formatting, formulas, images, headers and diagrams stay intact, and a no-op edit does not rewrite the file. Style rules by document type (Word GOST margins/indent, Excel formulas, PPT design) are in office_help.",
@@ -19,5 +19,11 @@
     "chat",
     "net"
   ],
-  "dependencies": ["docx", "mammoth", "exceljs", "adm-zip", "pptxgenjs"]
+  "dependencies": [
+    "docx",
+    "mammoth",
+    "exceljs",
+    "adm-zip",
+    "pptxgenjs"
+  ]
 }

@@ -176,6 +176,7 @@ function upsertElement(container, tag, spec, order) {
   let xml = container
   if (/^<[a-zA-Z:]+[^>]*\/>$/.test(xml)) xml = xml.replace(/\s*\/>$/, '></' + tagOf(xml) + '>')
   const found = X.elements(xml, tag)[0]
+  if (spec === null) return found ? X.splice(xml, found.start, found.end, '') : xml
   if (found) {
     if (typeof spec === 'string') return X.splice(xml, found.start, found.end, spec)
     let el = found.xml
@@ -323,6 +324,7 @@ function applyParagraphProps(pXml, props) {
 function runPropChildren(style) {
   const out = []
   if (!style || typeof style !== 'object') return out
+  const { parseTextColor, highlightProps } = require('./textcol')
   const onOff = (tag, v) => out.push([tag, v ? '<' + tag + '/>' : '<' + tag + ' w:val="0"/>'])
   if (style.bold !== undefined) onOff('w:b', !!style.bold)
   if (style.italic !== undefined) onOff('w:i', !!style.italic)
@@ -344,9 +346,13 @@ function runPropChildren(style) {
     out.push(['w:szCs', '<w:szCs w:val="' + half + '"/>'])
   }
   if (style.color && style.color !== 'auto') {
-    out.push(['w:color', '<w:color w:val="' + X.escAttr(String(style.color).replace('#', '').toUpperCase()) + '"/>'])
+    out.push(['w:color', '<w:color w:val="' + X.escAttr(parseTextColor(style.color)) + '"/>'])
   }
-  if (style.highlight) out.push(['w:highlight', '<w:highlight w:val="' + X.escAttr(String(style.highlight).toLowerCase()) + '"/>'])
+  if (style.highlight) {
+    // именованный цвет → w:highlight(+Cs), HEX → w:shd (ST_Highlight не
+    // принимает HEX — Word считал документ повреждённым)
+    for (const pair of highlightProps(style.highlight)) out.push(pair)
+  }
   if (style.allCaps) out.push(['w:caps', '<w:caps/>'])
   if (style.caps) out.push(['w:smallCaps', '<w:smallCaps/>'])
   return out
@@ -644,16 +650,37 @@ function applyPageProps(sectXml, page) {
 const HEADER_CT = 'application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml'
 const FOOTER_CT = 'application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml'
 
+/** Вставить ссылку на колонтитул в sectPr с соблюдением порядка схемы. */
+function insertSectRef(sectXml, refXml, kind) {
+  let body = sectXml && sectXml.length ? sectXml : '<w:sectPr></w:sectPr>'
+  const openEnd = body.indexOf('>') + 1
+  let at = openEnd
+  if (kind === 'header') {
+    const hrefs = X.elements(body, 'w:headerReference')
+    if (hrefs.length) at = hrefs[hrefs.length - 1].end
+  } else {
+    const frefs = X.elements(body, 'w:footerReference')
+    const hrefs = X.elements(body, 'w:headerReference')
+    if (frefs.length) at = frefs[frefs.length - 1].end
+    else if (hrefs.length) at = hrefs[hrefs.length - 1].end
+  }
+  return X.splice(body, at, at, refXml)
+}
+
 /**
  * Часть колонтитула (header/footer) для секции; создаёт её при отсутствии.
+ * type: 'default' (по умолчанию) | 'first' | 'even'.
  * @returns {{ part: string, xml: string, created: boolean, newSectXml: string|null }}
  */
-function ensureHeaderFooterPart(pkg, sectXml, kind) {
+function ensureHeaderFooterPart(pkg, sectXml, kind, type) {
   const refTag = kind === 'header' ? 'w:headerReference' : 'w:footerReference'
   const refs = X.elements(sectXml || '', refTag)
-  const def = refs.find(r => X.getAttr(r.xml, 'w:type') === 'default') || refs[0]
-  if (def) {
-    const rId = X.getAttr(def.xml, 'r:id')
+  const wanted = type || 'default'
+  const pick = wanted === 'default'
+    ? (refs.find(r => (X.getAttr(r.xml, 'w:type') || 'default') === 'default') || refs[0])
+    : refs.find(r => X.getAttr(r.xml, 'w:type') === wanted)
+  if (pick) {
+    const rId = X.getAttr(pick.xml, 'r:id')
     const rel = pkg.rels('word/document.xml').find(r => r.id === rId)
     if (rel) {
       const part = require('../core/ooxml').Package.resolveTarget('word/document.xml', rel.target)
@@ -672,12 +699,40 @@ function ensureHeaderFooterPart(pkg, sectXml, kind) {
     type: 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/' + kind,
     target: part.replace(/^word\//, ''),
   })
-  const refXml = '<' + refTag + ' w:type="default" r:id="' + rId + '"/>'
-  // ссылки идут первыми детьми sectPr
-  let newSectXml = sectXml || '<w:sectPr></w:sectPr>'
-  const openEnd = newSectXml.indexOf('>') + 1
-  newSectXml = X.splice(newSectXml, openEnd, openEnd, refXml)
-  return { part, xml, created: true, newSectXml }
+  const refXml = '<' + refTag + ' w:type="' + wanted + '" r:id="' + rId + '"/>'
+  return { part, xml, created: true, newSectXml: insertSectRef(sectXml || '', refXml, kind) }
+}
+
+/** Все части колонтитулов, на которые ссылается секция: [{ type, part, xml }]. */
+function headerPartsOfSection(pkg, sectXml, kind) {
+  const refTag = kind === 'footer' ? 'w:footerReference' : 'w:headerReference'
+  const out = []
+  const seen = new Set()
+  for (const r of X.elements(sectXml || '', refTag)) {
+    const type = X.getAttr(r.xml, 'w:type') || 'default'
+    const rId = X.getAttr(r.xml, 'r:id')
+    const rel = pkg.rels('word/document.xml').find(x => x.id === rId)
+    if (!rel) continue
+    const part = require('../core/ooxml').Package.resolveTarget('word/document.xml', rel.target)
+    if (seen.has(part)) continue
+    const xml = pkg.text(part)
+    if (!xml) continue
+    seen.add(part)
+    out.push({ type, part, xml })
+  }
+  return out
+}
+
+// Служебный абзац-разделитель таблиц (Word склеивает стоящие вплотную w:tbl).
+// Пробел невидимый (w:vanish), строка 1pt — визуально ничего не меняется.
+const TABLE_SEPARATOR_XML = '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr>'
+  + '<w:r><w:rPr><w:vanish/></w:rPr><w:t xml:space="preserve"> </w:t></w:r></w:p>'
+
+/** Разлепить идущие вплотную </w:tbl><w:tbl>: вставить абзац-разделитель. */
+function separateTables(docXml) {
+  return String(docXml || '').replace(/(<\/w:tbl>)(\s*)(<w:tbl[\s>])/g, (m, close, ws, open) => {
+    return close + TABLE_SEPARATOR_XML + ws + open
+  })
 }
 
 const PAGE_FIELD = '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
@@ -716,6 +771,7 @@ module.exports = {
   replaceInParagraph, setParagraphText,
   applyParagraphProps, applyRunProps, styleAllRuns, styleRuns, runPropChildren,
   cellTextAt, addTableRow, deleteTableRow, mergeCells,
-  readPageProps, applyPageProps, ensureHeaderFooterPart, setPartText, addPageNumberField,
-  PAGE_SIZES, cmToTwips, twipsToCm, PPR_ORDER, RPR_ORDER,
+  readPageProps, applyPageProps, ensureHeaderFooterPart, headerPartsOfSection, insertSectRef,
+  setPartText, addPageNumberField, separateTables, TABLE_SEPARATOR_XML,
+  PAGE_SIZES, cmToTwips, twipsToCm, PPR_ORDER, RPR_ORDER, ALIGN_MAP,
 }

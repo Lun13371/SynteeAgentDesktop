@@ -13,7 +13,9 @@ Document spec (argument "spec"):
     "orientation": "portrait"|"landscape",     // default portrait
     "margins": { "top": 2, "right": 1.5, "bottom": 2, "left": 3 },  // cm; omit → plugin default (GOST)
     "columns": 1,
-    "watermark": { "text": "ЧЕРНОВИК", "color": "C0C0C0", "opacity": 0.5, "diagonal": true, "size": 1 },
+    "watermark": { "text": "ЧЕРНОВИК", "color": "C0C0C0", "opacity": 0.5, "diagonal": true, "size": 1,
+                   // "scope": "all"|"exceptFirst"|"first"|"even"  — default all (all header variants of the section)
+                 },
     "differentFirstPage": true,   // separate first-page header/footer (titlePage)
     "evenAndOdd": true,           // different even/odd headers/footers
     "firstLineIndent": "auto"|"on"|"off",  // 1.25cm first-line indent for body paragraphs; auto = only for Cyrillic text
@@ -59,7 +61,10 @@ Document spec (argument "spec"):
   //        "fill": "DEEBF7", "color": "333333", "colspan": 2, "rowspan": 2, "verticalAlign": "center",
   //        "borders": { … } }
 { "type": "image", "path": "C:/abs/pic.png", "width": 400, "height": 300,   // px; omit both → natural size
-  "alignment": "left"|"center"|"right" }
+  "alignment": "left"|"center"|"right",
+  "alt": "Диаграмма продаж за 2025", "name": "Рисунок 1", "title": "Продажи" }
+  // "alt" → wp:docPr descr (доступность; office_check предупреждает, если пусто).
+  // id docPr и имя «Рисунок N» назначаются сквозной уникальной нумерацией.
   // image can also use "data" (base64) + "ext" instead of "path" — but avoid large base64
   // in YOUR specs. NOTE: word_read mode "full" returns images ONLY as "path" (extracted
   // to files, listed in res.images) — never as base64, to keep the AI context clean.
@@ -85,6 +90,8 @@ Document spec (argument "spec"):
 { "type": "ref", "bookmark": "intro", "text": "см. введение" }          // internal link to bookmark
 { "type": "pageBreak" }
 { "type": "toc", "title": "Содержание", "levels": 3 }   // TOC (needs field update in Word: Ctrl+A F9)
+  // "title" — заголовок оглавления стилем TOCHeading (визуально как H1, но не
+  // глава: не попадает в собственное оглавление и в outline).
 { "type": "hr" }                                        // horizontal rule
 
 ## Runs (inline styled text)
@@ -93,6 +100,10 @@ Document spec (argument "spec"):
   "strike": true, "subscript": true, "superscript": true,
   "font": "Times New Roman", "size": 24,          // half-points: 24 → 12pt
   "color": "FF0000", "highlight": "yellow",       // highlight: named or hex
+  // highlight: именованный цвет Word (yellow, green, cyan, magenta, blue, red, darkBlue,
+  // darkCyan, darkGreen, darkMagenta, darkRed, darkYellow, darkGray, lightGray, black, white,
+  // none) → w:highlight; HEX (D9E2F3) → заливка w:shd (в w:highlight HEX писать НЕЛЬЗЯ —
+  // Word считает файл повреждённым). color — HEX или "auto".
   "allCaps": true, "caps": true,
   "footnote": "текст сноски" },                   // footnote reference right after this run
   { "math": "E = mc^2" } ]                        // INLINE math formula (LaTeX, same syntax as math block)

@@ -15,7 +15,7 @@ const {
   Math: MathElement, MathRun, MathFraction, MathRadical, MathSum, MathIntegral,
   MathSuperScript, MathSubScript, MathSubSuperScript, MathFunction,
   MathRoundBrackets, MathSquareBrackets, MathCurlyBrackets, MathAngledBrackets,
-  MathLimitLower, MathLimitUpper, XmlComponent,
+  MathLimitLower, MathLimitUpper, XmlComponent, BuilderElement,
   createMathNAryProperties, createMathBase, createMathSubScriptElement,
   createMathSuperScriptElement, createMathAccentCharacter,
 } = docx
@@ -103,6 +103,8 @@ const REL_CMDS = new Set([
 
 // символы, разбивающие MathRun (операторы — Word рендерит их с мат. отступами)
 const OP_SPLIT = new Set(['=', '+', '-', '<', '>', '/', '|', '!', '(', ')', '[', ']', '{', '}', '±', '×', '÷', '⋅', '≤', '≥', '≠', '≈', '≡', '→', '∈', '∪', '∩', '∞', '⋅'])
+// пунктуация/пробел, на которой обрывается односимвольный аргумент (^2, _i.)
+const ARG_STOP = new Set([',', ';', ':', '.', '&', ' '])
 
 // ---------- обратные карты (Unicode → LaTeX) ----------
 
@@ -159,6 +161,23 @@ function mathMatrix(rows) {
   return new XmlEl('m:m', rows.map((row) => new XmlEl('m:mr',
     row.map((cells) => createMathBase({ children: cells || [] })),
   )))
+}
+
+/**
+ * Скобки с явными разделителями (m:d + m:begChr/m:endChr). Пустая строка —
+ * символа с этой стороны нет (так устроен cases: только левая фигурная).
+ * Публичный API docx умеет лишь парные скобки, а для cases парная скобка
+ * даёт лишний символ в конце строки.
+ */
+function mathDelim(beg, end, bodyChildren) {
+  const pr = new BuilderElement({
+    name: 'm:dPr',
+    children: [
+      new BuilderElement({ name: 'm:begChr', attributes: { val: { key: 'm:val', value: String(beg) } } }),
+      new BuilderElement({ name: 'm:endChr', attributes: { val: { key: 'm:val', value: String(end) } } }),
+    ],
+  })
+  return new BuilderElement({ name: 'm:d', children: [pr, createMathBase({ children: bodyChildren })] })
 }
 
 // ---------- токенизатор ----------
@@ -218,7 +237,10 @@ class LatexParser {
         let text = t.v
         while (!this.eof() && this.peek().t === 'ch') {
           const nxt = this.peek().v
+          // разделители пунктуации не должны уезжать в степень/индекс:
+          // x^2, → sup 2 и запятая в строке, а не «2,» над строкой
           if (OP_SPLIT.has(nxt) || OP_SPLIT.has(text[text.length - 1])) break
+          if (ARG_STOP.has(nxt) || ARG_STOP.has(text[text.length - 1])) break
           text += this.next().v
         }
         return [new MathRun(text)]
@@ -493,6 +515,12 @@ class LatexParser {
       const env = this.readRawGroup().trim()
       return this.parseMatrix(env)
     }
+    if (name === 'end') {
+      // \end без открытого окружения (лишний или битый LaTeX): не печатаем
+      // имя как текст «endpmatrix»
+      this.readRawGroup()
+      return new MathRun('')
+    }
 
     // --- текстовые режимы ---
     if (name === 'text' || name === 'mathrm' || name === 'operatorname' || name === 'textrm' || name === 'mbox') {
@@ -543,17 +571,28 @@ class LatexParser {
 
   /** Обёртка \left X body \right Y → соответствующий класс скобок. */
   wrapDelimiters(open, close, body) {
-    const o = open === '.' ? '' : open
-    const c = close === '.' ? '' : close
+    const norm = (d) => {
+      if (d == null || d === '.') return ''
+      if (d === '\\{') return '{'
+      if (d === '\\}') return '}'
+      if (d === '\\|') return '‖'
+      if (d === '\\langle') return '⟨'
+      if (d === '\\rangle') return '⟩'
+      return d
+    }
+    const o = norm(open)
+    const c = norm(close)
     if (o === '(' && c === ')') return new MathRoundBrackets({ children: body })
     if (o === '[' && c === ']') return new MathSquareBrackets({ children: body })
-    if ((o === '{' || o === '\\{') && (c === '}' || c === '\\}')) return new MathCurlyBrackets({ children: body })
+    if (o === '{' && c === '}') return new MathCurlyBrackets({ children: body })
     if (o === '⟨' && c === '⟩') return new MathAngledBrackets({ children: body })
     if (o === '|' && c === '|') return [new MathRun('|'), ...body, new MathRun('|')]
     if (o === '‖' && c === '‖') return [new MathRun('‖'), ...body, new MathRun('‖')]
     if (!o && !c) return body
-    // смешанные/нестандартные — как круглые
-    return new MathRoundBrackets({ children: body })
+    // Смешанные и односторонние разделители (например \left\{ … \right.)
+    // раньше молча становились круглыми скобками — теперь m:d с явными
+    // begChr/endChr.
+    return mathDelim(o, c, body)
   }
 
   /** Матрица/окружение: ячейки через &, строки через \\. */
@@ -561,6 +600,12 @@ class LatexParser {
     if (env === 'array') this.readRawGroup() // спецификация колонок {cc|c} — пропускаем
     const rows = [[]]
     while (!this.eof()) {
+      // Пробелы пропускаем ДО распознавания разделителей: иначе «a & b» и
+      // «a \\ b» (пробел перед & и \\) уходили в parseItem, который съедал
+      // разделитель как пробел — получалась одна строка/одна колонка, а
+      // \end{...} превращался в текст «endpmatrix».
+      this.skipSp()
+      if (this.eof()) break
       const tk = this.peek()
       if (tk.t === 'cmd' && tk.v === 'end') {
         this.next()
@@ -572,27 +617,35 @@ class LatexParser {
       if (tk.t === '}') { this.next(); continue }
       const cell = []
       while (!this.eof()) {
+        this.skipSp()
+        if (this.eof()) break
         const t2 = this.peek()
         if (t2.t === '&' || t2.t === 'nl') break
         if (t2.t === 'cmd' && t2.v === 'end') break
         if (t2.t === '}') break
+        const at = this.pos
         const it = this.parseItem()
         if (it) {
           if (Array.isArray(it)) cell.push(...it)
           else cell.push(it)
+        } else if (this.pos === at) {
+          this.next() // защита от бесконечного цикла на неожиданном токене
         }
       }
       rows[rows.length - 1].push(cell)
       if (!this.eof() && this.peek().t === '&') this.next()
     }
-    if (rows.length > 1 && !rows[rows.length - 1].length) rows.pop()
+    // пустые хвостовые строки (типично для «... \\ \end{...}»)
+    while (rows.length > 1 && !rows[rows.length - 1].length) rows.pop()
     const matrix = mathMatrix(rows)
     if (env === 'pmatrix') return new MathRoundBrackets({ children: [matrix] })
     if (env === 'bmatrix') return new MathSquareBrackets({ children: [matrix] })
     if (env === 'Bmatrix') return new MathCurlyBrackets({ children: [matrix] })
     if (env === 'vmatrix') return [new MathRun('|'), matrix, new MathRun('|')]
     if (env === 'Vmatrix') return [new MathRun('‖'), matrix, new MathRun('‖')]
-    if (env === 'cases') return new MathCurlyBrackets({ children: [matrix] })
+    // cases — только левая фигурная скобка (парная MathCurlyBrackets давала
+    // лишний символ после последней строки системы)
+    if (env === 'cases') return mathDelim('{', '', [matrix])
     return matrix // matrix, aligned, align, gather, array...
   }
 }
@@ -688,6 +741,40 @@ function childrenToLatex(nodes) {
   return out
 }
 
+/** Имя LaTeX-окружения матрицы по разделителям m:d (null — обычные скобки). */
+function delimEnv(beg, end) {
+  if (beg === '(' && end === ')') return 'pmatrix'
+  if (beg === '[' && end === ']') return 'bmatrix'
+  if (beg === '{' && end === '}') return 'Bmatrix'
+  if (beg === '|' && end === '|') return 'vmatrix'
+  if (beg === '‖' && end === '‖') return 'Vmatrix'
+  if (beg === '{' && end === '') return 'cases'
+  return null
+}
+
+/** m:m → «\begin{env} … \end{env}»: ячейки через &, строки через \\. */
+function matrixLatex(mm, env) {
+  const rows = childrenByTag(mm, 'm:mr').map((mr) =>
+    childrenByTag(mr, 'm:e').map((e) => childrenToLatex(e.children).trim()))
+  return '\\begin{' + env + '}' + rows.map((r) => r.join(' & ')).join(' \\\\ ') + '\\end{' + env + '}'
+}
+
+/** Единственный содержательный элемент внутри m:d — матрица? Вернуть её узел. */
+function soleMatrix(dNode) {
+  let mm = null
+  let count = 0
+  for (const part of childrenByTag(dNode, 'm:e')) {
+    for (const c of part.children || []) {
+      if (typeof c === 'string') { if (c.trim()) count += 2; continue }
+      if (!c || !c.tag) continue
+      if (/^m:(ctrlPr|argPr)$/.test(c.tag)) continue
+      count++
+      if (c.tag === 'm:m') mm = c
+    }
+  }
+  return count === 1 ? mm : null
+}
+
 function nodeToLatex(n) {
   if (typeof n === 'string') return textToLatex(n)
   if (!n || !n.tag) return ''
@@ -753,6 +840,9 @@ function nodeToLatex(n) {
       const end = pr && childByTag(pr, 'm:endChr')
       const b = beg ? (beg.attrs['m:val'] || '') : '('
       const en = end ? (end.attrs['m:val'] || '') : ')'
+      const env = delimEnv(b, en)
+      const mm = env ? soleMatrix(n) : null
+      if (mm) return matrixLatex(mm, env)
       const body = childrenToLatex(childrenByTag(n, 'm:e').flatMap((x) => x.children))
       return '\\left' + delimToLatex(b) + body + '\\right' + delimToLatex(en)
     }
@@ -778,10 +868,7 @@ function nodeToLatex(n) {
       return '\\overset{' + childrenToLatex(lim && lim.children) + '}{' + childrenToLatex(e && e.children) + '}'
     }
     case 'm:m': {
-      const rows = childrenByTag(n, 'm:mr').map((mr) =>
-        childrenByTag(mr, 'm:e').map((e) => childrenToLatex(e.children).trim()),
-      )
-      return '\\begin{matrix}' + rows.map((r) => r.join(' & ')).join(' \\\\ ') + '\\end{matrix}'
+      return matrixLatex(n, 'matrix')
     }
     case 'm:bar': {
       const pr = childByTag(n, 'm:barPr')

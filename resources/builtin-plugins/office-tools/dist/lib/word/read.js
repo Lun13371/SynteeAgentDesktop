@@ -438,6 +438,20 @@ function extractImages(blocks, docxPath, imageDir) {
 }
 
 /**
+ * Все формулы OMML в куске XML → массив LaTeX-строк (в порядке появления).
+ * Нужно для word_read: разбор OOXML отдаёт лишь «сырой» текст m:t, по
+ * которому невозможно проверить формулу (x=-b±b2-4ac2a).
+ */
+function mathLatexList(xml) {
+  const { ommlToLatex } = require('./math')
+  const out = []
+  const re = /<m:oMath(?:\s[^>]*)?>[\s\S]*?<\/m:oMath>/g
+  let m
+  while ((m = re.exec(String(xml || '')))) out.push(ommlToLatex(m[0]))
+  return out
+}
+
+/**
  * Чтение .docx. Файл читается напрямую через require('fs').
  * Режимы 2.0 (адресуемые id блоков WordprocessingML):
  *   outline — заголовки с id + версия + статистика (по умолчанию);
@@ -458,6 +472,22 @@ async function readDocument(path, mode, opts) {
   }
   const buffer = fs.readFileSync(path)
   const version = require('../core/safefile').versionOf(buffer)
+  let ok = false
+  try {
+    const res = await readInner(path, m, opts, buffer, version)
+    ok = true
+    return res
+  } finally {
+    // Каждое успешное чтение фиксирует версию файла: иначе после внешнего
+    // сохранения (Word/COM) правки навсегда упирались в «документ изменён
+    // после последнего чтения», а повторный word_read не помогал.
+    if (ok) {
+      try { await require('../core/docstate').touch(path, version, { kind: 'word' }) } catch { /* журнал не критичен */ }
+    }
+  }
+}
+
+async function readInner(path, m, opts, buffer, version) {
 
   if (['outline', 'blocks', 'block', 'search'].includes(m)) {
     const O = require('./ooxml')
@@ -490,7 +520,7 @@ async function readDocument(path, mode, opts) {
           ...(b.type === 'heading' ? { level: b.heading } : {}),
           ...(b.type === 'table' ? { rows: b.rows, cols: b.cols } : {}),
           ...(b.images ? { images: b.images } : {}),
-          ...(b.hasMath ? { math: true } : {}),
+          ...(b.hasMath ? { math: true, mathText: mathLatexList(docXml.slice(b.start, b.end)).join(' ; ') } : {}),
           text: b.text.length > 120 ? b.text.slice(0, 120) + '…' : b.text,
         })),
         ...(from + slice.length < scan.blocks.length ? { next_from: from + slice.length } : {}),
@@ -502,9 +532,20 @@ async function readDocument(path, mode, opts) {
       const needle = q.toLowerCase()
       const hits = []
       for (const b of scan.blocks) {
-        const idx = b.text.toLowerCase().indexOf(needle)
+        // Ищем и по видимому тексту, и по LaTeX формул: иначе формулу
+        // («x² − 5x + 6») нельзя найти по её содержимому.
+        const math = b.hasMath ? mathLatexList(docXml.slice(b.start, b.end)).join(' ; ') : ''
+        const hay = (b.text + (math ? ' ' + math : '')).toLowerCase()
+        const idx = hay.indexOf(needle)
         if (idx < 0) continue
-        hits.push({ id: b.id, type: b.type, at: idx, text: b.text.slice(Math.max(0, idx - 40), idx + needle.length + 60) })
+        const hayFull = b.text + (math ? ' ' + math : '')
+        hits.push({
+          id: b.id,
+          type: b.type,
+          at: idx,
+          text: hayFull.slice(Math.max(0, idx - 40), idx + needle.length + 60),
+          ...(math ? { math: true, mathText: math } : {}),
+        })
       }
       return { version, query: q, total: hits.length, matches: hits.slice(0, 50) }
     }
@@ -527,10 +568,20 @@ async function readDocument(path, mode, opts) {
         ...(r.moved ? { note: 'индекс сдвинулся, блок найден по содержимому' } : {}),
       }
     }
-    const runs = X.elements(slice, 'w:r').map(run => ({
-      text: O.paragraphText(run.xml),
-      props: runPropsSummary(run.xml),
-    })).filter(x => x.text)
+    const runs = X.elements(slice, 'w:r').map(run => {
+      const hasMathRun = /<m:oMath\b/.test(run.xml)
+      const mathLatex = hasMathRun ? mathLatexList(run.xml).join(' ; ') : ''
+      return {
+        // формула в run отдаётся LaTeX-ом: «x=-b±b2-4ac2a» из m:t ничего не
+        // говорит о правильности формулы
+        text: hasMathRun ? mathLatex : O.paragraphText(run.xml),
+        props: runPropsSummary(run.xml),
+        ...(hasMathRun ? { math: true } : {}),
+      }
+    }).filter(x => x.text)
+    // Формула может идти без w:r (m:oMath прямо в абзаце) — тогда показываем
+    // её как один math-run, чтобы в ответе не было «просто странного текста»
+    if (!runs.length && b.hasMath) runs.push({ text: mathLatexList(slice).join(' ; '), math: true })
     return {
       version,
       id: b.id,
@@ -540,7 +591,7 @@ async function readDocument(path, mode, opts) {
       text: b.text,
       ...(runs.length ? { runs } : {}),
       ...(b.images ? { images: b.images } : {}),
-      ...(b.hasMath ? { math: true } : {}),
+      ...(b.hasMath ? { math: true, mathText: mathLatexList(slice).join(' ; ') } : {}),
       ...(r.moved ? { note: 'индекс сдвинулся, блок найден по содержимому' } : {}),
     }
   }

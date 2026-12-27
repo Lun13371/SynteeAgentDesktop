@@ -23,11 +23,16 @@ const HELP = {
 id блоков: вида "p12-3f9a" (абзац), "tbl3-77c1" (таблица), "s5-2-ab12" (объект слайда).
 Они привязаны к версии файла. Если файл изменился после чтения (например, пользователь
 поправил его в Word), плагин остановит правку и попросит перечитать — не правь вслепую.
+Любое успешное word_read (в любом режиме) фиксирует версию файла: перечитал → снова можно править.
 
 Безопасность:
 • Перед каждой записью оригинал сохраняется в историю версий. Откат: office_history + office_restore.
 • Если операция ничего не изменила (например, replace не нашёл текст), файл НЕ перезаписывается.
 • Запись атомарная: файл либо заменяется целиком, либо остаётся прежним.
+• Результат проверяется ДО записи (валидация XML/пакета/значений) и ПОСЛЕ: собранный, но
+  непригодный для Word файл (например HEX в w:highlight) не попадёт на диск — придёт понятная
+  ошибка с указанием места в спеке/части пакета.
+• Формулы читаются как LaTeX (word_read: mathText / runs[].math), а не «x=-b±b2-4ac2a».
 
 Группы тулов (подключаются через office_tools {load:[...]}):
 word_edit, excel_edit, ppt_edit, convert, templates, check.
@@ -132,16 +137,28 @@ id объектов берутся из ppt_read (mode slides/full): вид "s3-
 
   checks: `# office_check — проверки перед сдачей
 
-office_check {path, fix?:false} → находки со severity error/warn/info.
-Word: пустые абзацы подряд/в конце, пропущенные уровни заголовков, абзацы без красной строки,
-поля не по ГОСТ (3/1.5/2/2 см), рисунки без alt-текста, заглушки (TODO / ____), нет оглавления
-при ≥5 заголовках.
+office_check {path, fix?:false, dryRun?:false, only?:[ids], probe?:false} → находки со severity error/warn/info.
+Word: пустые абзацы подряд/в конце (не внутри полей TOC/PAGEREF/SEQ и не служебные),
+пропущенные уровни заголовков, абзацы без красной строки (центр/право, висячий отступ,
+списки и подписи-по-центру не считаются дефектом), поля не по ГОСТ (3/1.5/2/2 см),
+рисунки без alt-текста, заглушки (TODO / ____), нет оглавления при ≥5 заголовках.
 Excel: ошибки формул (#REF!/#DIV/0!/#NAME?/#VALUE!/#N/A/#NUM!), именованные диапазоны с #REF!,
 пустые листы.
 PowerPoint: объекты за границей слайда, наложения объектов, переполнение текста (оценка),
 пустые слайды.
-fix:true — безопасные автоисправления (Word: лишние пустые абзацы, красная строка, поля ГОСТ;
-PowerPoint: сдвинуть объекты внутрь слайда). Excel не автоисправляется — только отчёт.`,
+
+fix:true — БЕЗОПАСНЫЕ точечные автоисправления и ПОВТОРНАЯ проверка (в ответе before/after):
+• Word: в каждой серии пустых абзацев удаляются лишние (первый остаётся); абзацы с sectPr,
+  поля, разрывы, рисунки и служебные разделители таблиц не трогаются. Красная строка
+  1.25 см ставится ТОЛЬКО абзацам из находки (центр/право, висячий отступ, списки, поля
+  и абзацы внутри полей пропускаются). Поля страницы → ГОСТ.
+• PowerPoint: объекты за границей сдвигаются И уменьшаются в размер слайда.
+Excel не автоисправляется — только отчёт.
+
+dryRun:true — показать план правок (plan) без изменения файла.
+only:["empty_paragraphs","margins_gost"] — чинить только указанные виды находок.
+probe:true (только .docx) — дополнительно открыть документ реальным Microsoft Word (COM,
+read-only) и подтвердить, что он не повреждён; нужен установленный Office.`,
 
   history: `# История версий
 
@@ -263,9 +280,32 @@ async function officeCheck(args) {
   if (!p) throw new Error('path обязателен')
   if (!fs.existsSync(p)) throw new Error('Файл не найден: ' + p)
   const { checkFile } = require('../lib/checks')
-  const res = await checkFile(p, { fix: args.fix === true })
-  // ответ всегда структурированный: findings: [] означает «замечаний нет»
-  return JSON.stringify({ ...res, ...(res.findings.length ? {} : { note: 'Замечаний нет' }) }, null, 1)
+  const only = Array.isArray(args.only) ? args.only.map(String) : undefined
+  const res = await checkFile(p, {
+    fix: args.fix === true,
+    dryRun: args.dryRun === true,
+    ...(only && only.length ? { only } : {}),
+  })
+  const out = { ...res }
+  if (!out.findings.length) out.note = 'Замечаний нет'
+  // L4-проверка: реально открыть документ в Microsoft Word (COM, read-only).
+  // Опционально — требует установленного Office и лишний Word-процесс.
+  if (args.probe === true && /\.docx$/i.test(String(p))) {
+    try {
+      const com = require('../lib/com/word')
+      await com.probe(p)
+      out.probe = 'Word открыл документ без ошибок (COM, только чтение)'
+    } catch (e) {
+      const item = { error: e.message }
+      out.findings = [...(out.findings || []), {
+        id: 'word_open_failed', severity: 'error', count: 1, items: [item],
+        title: 'Microsoft Word не смог открыть документ',
+      }]
+      out.summary = { ...(out.summary || {}), errors: ((out.summary && out.summary.errors) || 0) + 1, findings: ((out.summary && out.summary.findings) || 0) + 1 }
+      out.probe = 'Word НЕ открыл документ: ' + e.message
+    }
+  }
+  return JSON.stringify(out, null, 1)
 }
 
 // ── Регистрация ───────────────────────────────────────────────────────────
@@ -326,12 +366,15 @@ function registerOfficeTools(syntee) {
     },
     {
       name: 'office_check',
-      description: 'Check document quality/layout: Word (empty paragraphs, skipped heading levels, missing first-line indent, GOST margins, images without alt text, leftover placeholders, missing TOC), Excel (formula errors #REF!/#DIV/0!/#NAME?, broken defined names, empty sheets), PowerPoint (objects off slide, overlapping objects, text overflow, empty slides). fix:true applies safe auto-fixes.',
+      description: 'Check document quality/layout: Word (empty paragraphs, skipped heading levels, missing first-line indent, GOST margins, images without alt text, leftover placeholders, missing TOC), Excel (formula errors #REF!/#DIV/0!/#NAME?, broken defined names, empty sheets), PowerPoint (objects off slide, overlapping objects, text overflow, empty slides). fix:true applies SAFE point fixes (only the reported blocks: extra empty paragraphs per run, first-line indent to body paragraphs only, GOST margins, PPT objects moved/resized inside slide) and re-checks the file, returning before/after summaries. dryRun:true returns the plan without touching the file. only:[finding ids] limits which findings get fixed.',
       parameters: {
         type: 'object',
         properties: {
           path: { type: 'string', description: 'Absolute path to .docx/.xlsx/.pptx' },
-          fix: { type: 'boolean', description: 'Apply safe auto-fixes (Word: extra empty paragraphs, first-line indent, GOST margins; PowerPoint: move objects inside slide)' },
+          fix: { type: 'boolean', description: 'Apply safe point auto-fixes and re-check the result' },
+          dryRun: { type: 'boolean', description: 'Show what fix would change without modifying the file' },
+          only: { type: 'array', items: { type: 'string' }, description: 'Finding ids to fix, e.g. ["empty_paragraphs","margins_gost"]' },
+          probe: { type: 'boolean', description: 'Word only: also try to open the .docx in real Microsoft Word (COM) to be sure it is not corrupted' },
         },
         required: ['path'],
       },

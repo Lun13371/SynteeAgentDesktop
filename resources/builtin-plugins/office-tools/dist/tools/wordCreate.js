@@ -46,12 +46,17 @@ async function createWordFile({ path: p, name, spec, open }) {
   })
 
   let extra = ''
+  // Проверка результата (spec → XML → пакет) прошла до записи; здесь
+  // показываем предупреждения — то, что не ломает документ, но стоит знать.
+  if (built.warnings && built.warnings.length) {
+    extra += '\nПредупреждения проверки:\n' + built.warnings.slice(0, 10).map((w) => '  ⚠ ' + w).join('\n')
+  }
   if (open) {
     try {
       const com = require('../lib/com/word')
       await com.openDoc(target)
     } catch (e) {
-      extra = '\n(Word не открылся: ' + e.message + ')'
+      extra = '\n(Word не открылся: ' + e.message + ')' + extra
     }
   }
 
