@@ -123,12 +123,38 @@
 
 /* ── Раскрывающаяся лента действий ── */
 .agent-c__feed { overflow: hidden; }
+
+/* Лента действий не растёт бесконечно: в карточке видно ~4 последних строки
+   (24px × 4 = 96px), остальное — в скролле. Карточка с двадцатью шагами
+   больше не занимает пол-экрана. */
+.agent-c__feed-scroll {
+  max-height: calc(var(--agent-feed-row, 24px) * 4);
+  overflow-y: auto;
+  overscroll-behavior: contain; /* скролл не утекает в прокрутку чата */
+  padding: 0 10px 2px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--overlay-4, rgba(255, 255, 255, 0.14)) transparent;
+}
+.agent-c__feed-scroll::-webkit-scrollbar { width: 6px; }
+.agent-c__feed-scroll::-webkit-scrollbar-track { background: transparent; }
+.agent-c__feed-scroll::-webkit-scrollbar-thumb {
+  background: var(--overlay-4, rgba(255, 255, 255, 0.14));
+  border-radius: 3px;
+}
+/* Прокручено вниз: верхний край растворяется — видно, что выше есть ещё. */
+.agent-c__feed-scroll--scrolled {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 14px);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 14px);
+}
 .agent-c__feed-inner {
-  padding: 0 10px 8px;
+  padding: 0;
   display: flex;
   flex-direction: column;
   gap: 0;
 }
+/* «Итог» и ошибка — под скроллом, вне его: видны всегда, даже когда лента
+   действий прокручена. */
+.agent-c__feed-foot { padding: 0 10px 8px; }
 
 /* Строка ленты: рельса 16px + тело, шаг 24px — как .tc2-iter. */
 .agent-c__frow {
@@ -150,6 +176,45 @@
 .agent-c__frow--think .agent-c__frail { color: #a78bfa; }
 .agent-c__frow--running .agent-c__frail { color: var(--accent); }
 .agent-c__frow--failed .agent-c__frail { color: #f87171; }
+
+/* Строка размышления: заголовок-кнопка раскрывает полный текст. Метрики те же,
+   что у обычной строки ленты (глагол 13px · мета 10.5px · превью 12px). */
+.agent-c__fthink-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+.agent-c__fthink-head:disabled { cursor: default; }
+.agent-c__fthink-head:focus-visible {
+  outline: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  outline-offset: 1px;
+  border-radius: 5px;
+}
+.agent-c__fthink-head > .app-icon { flex-shrink: 0; opacity: 0.5; }
+/* Раскрытый текст рассуждения — под строкой, с отступом рельсы (16 + 7).
+   Длинные размышления прокручиваются внутри, а не растягивают карточку. */
+.agent-c__fthink-text {
+  padding: 0 0 4px 23px;
+  max-height: 168px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  scrollbar-width: thin;
+  scrollbar-color: var(--overlay-4, rgba(255, 255, 255, 0.14)) transparent;
+}
 
 .agent-c__fbody {
   display: flex;

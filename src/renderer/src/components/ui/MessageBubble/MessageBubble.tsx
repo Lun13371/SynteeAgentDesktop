@@ -184,6 +184,14 @@ function normalizeAgent(raw: Record<string, unknown> & { id: string }): AgentCar
     finishedAt: raw.finishedAt as number | undefined,
     role: raw.role as string | undefined,
     steps,
+    // Ход работы с рассуждениями: в плоский steps они не попадают
+    // (SubagentRunState.normalizeStep отбрасывает thought) — только сюда.
+    iterations: Array.isArray(raw.iterations) && raw.iterations.length > 0
+      ? (raw.iterations as AgentCardData['iterations'])
+      : undefined,
+    thinking: (raw.thinking as string | null) ?? undefined,
+    thinkingMs: (raw.thinkingMs as number | null) ?? undefined,
+    isThinkingLive: raw.isThinkingLive === true ? true : undefined,
   }
 }
 
@@ -215,6 +223,21 @@ function AgentCardLive({ agentId, task }: {
         setAgent(normalized)
       }
     })
+    // Лёгкий стрим-патч: рассуждение/текст идут токенами, полный record на
+    // каждый токен не шлётся. Без этого строка «Размышляет…» появлялась бы
+    // только на границе раунда (thinking_done приходит в agent:update).
+    const offStream = window.syntee.on('agent:stream', (raw: unknown) => {
+      const patch = raw as { id?: string; thinking?: string; thinkingMs?: number; isThinkingLive?: boolean } | undefined
+      if (!patch || patch.id !== agentId) return
+      setAgent(prev => prev
+        ? {
+            ...prev,
+            thinking: patch.thinking ?? prev.thinking,
+            thinkingMs: patch.thinkingMs ?? prev.thinkingMs,
+            isThinkingLive: patch.isThinkingLive ?? prev.isThinkingLive,
+          }
+        : prev)
+    })
     // agent:spawn — main эмитит сразу при регистрации записи (status='pending'),
     // ДО первого step. Без этого карточка рисует 'pending' + '…' пока не придёт
     // первый agent:update с реальной моделью.
@@ -230,7 +253,7 @@ function AgentCardLive({ agentId, task }: {
         setAgent(initial)
       }
     })
-    return () => { off(); offSpawn() }
+    return () => { off(); offSpawn(); offStream() }
   }, [agentId])
 
   const status = (agent?.status ?? 'pending') as 'pending' | 'running' | 'done' | 'error' | 'cancelled'
@@ -251,7 +274,11 @@ function AgentCardLive({ agentId, task }: {
         createdAt: agent?.createdAt ?? Date.now(),
         finishedAt: agent?.finishedAt,
         role: agent?.role,
-        steps: agent?.steps as Array<{ type: string; toolName?: string; toolArgs?: Record<string, unknown>; content: string; success?: boolean; timestamp: number }> | undefined,
+        steps: agent?.steps,
+        iterations: agent?.iterations,
+        thinking: agent?.thinking,
+        thinkingMs: agent?.thinkingMs,
+        isThinkingLive: agent?.isThinkingLive,
       }}
       live={status === 'pending' || status === 'running'}
       onClick={() => {
