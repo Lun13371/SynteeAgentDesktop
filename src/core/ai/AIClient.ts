@@ -144,6 +144,70 @@ function codexHeaders(accountId: string | null): Record<string, string> {
   return headers
 }
 
+/**
+ * §reasoning-passback — нужно ли возвращать `reasoning_content` в chat-истории.
+ *
+ * Строгие thinking-mode провайдеры (GLM/DeepSeek/Qwen через LiteLLM-агрегаторы —
+ * `paramType: 'toggle'` / `'always_on'`) требуют, чтобы assistant-сообщение,
+ * в котором модель выдала reasoning_content, при следующем запросе
+ * возвращалось с этим полем — иначе 400 "reasoning_content in thinking mode
+ * must be passed back".
+ *
+ * OpenAI-совместимые reasoning-модели (gpt-*, o-серия) и Responses-backed
+ * маршруты Chat reasoning в истории НЕ проигрывают: маршрут отвечает
+ * 400 "cannot preserve Chat reasoning or refusal history on this route".
+ * Поэтому им поле не отправляем (для Syntee-Gateway решает сам гейтвей —
+ * маршрут пула reasoning выбрасывает, остальным он не нужен).
+ */
+export function modelNeedsReasoningPassback(
+  model: string,
+  providerId: string | undefined,
+  meta: { reasoning?: { supported: boolean; levels: string[] }; reasoningOptions?: ReasoningOptionSpec[] } | null,
+): boolean {
+  if (providerId === GATEWAY_PROVIDER_ID) {
+    // Gateway сам решает passback по кандидату (reasoning_format=thinking).
+    // GPT/Responses-моделям поле в chat-истории ломает запрос, а GLM/DeepSeek/Qwen
+    // его требуют — для них оставляем как было.
+    return !/^(?:gpt-|o\d|chatgpt-)/i.test(model)
+  }
+  const specs = meta?.reasoningOptions
+  if (!Array.isArray(specs)) return true      // каталог молчит — сохраняем прежнее поведение
+  if (specs.length === 0) return true         // always_on (deepseek-r1 и т.п.)
+  // Приоритет контролов как в configFromSpecs: effort > toggle > budget_tokens.
+  if (specs.some(spec => spec.type === 'effort' && spec.values && spec.values.length > 0)) return false
+  return specs.some(spec => spec.type === 'toggle')
+}
+
+/**
+ * Снимает с assistant-сообщений chat-истории поля, которые маршрут не умеет
+ * проигрывать: `reasoning_content`/`reasoning` (если passback не нужен) и
+ * `refusal` (поле и части content). Исходный массив не мутируется; если
+ * менять нечего — возвращается тот же массив.
+ */
+export function stripNonPortableAssistantFields<T extends { role?: string; content?: unknown }>(
+  messages: T[],
+  keepReasoning: boolean,
+): T[] {
+  const dropped = keepReasoning ? ['refusal'] : ['reasoning_content', 'reasoning', 'refusal']
+  let changed = false
+  const result = messages.map(message => {
+    if (message.role !== 'assistant') return message
+    const raw = message as Record<string, unknown>
+    const parts = Array.isArray(raw.content) ? raw.content as Array<{ type?: string }> : undefined
+    const hasField = dropped.some(key => key in raw)
+    const hasRefusalPart = !!parts?.some(part => part && part.type === 'refusal')
+    if (!hasField && !hasRefusalPart) return message
+    changed = true
+    const clean: Record<string, unknown> = { ...raw }
+    for (const key of dropped) delete clean[key]
+    if (parts && hasRefusalPart) {
+      clean.content = parts.filter(part => !(part && part.type === 'refusal'))
+    }
+    return clean as unknown as T
+  })
+  return changed ? result : messages
+}
+
 export interface StreamCallbacks {
   onToken: (token: string) => void
   onDone: (fullText: string) => void
@@ -1590,6 +1654,19 @@ export class AIClient {
         return viaResponses()
       }
     }
+
+    // §reasoning-passback: chat-история не должна тащить reasoning_content
+    // маршрутам, которые его не проигрывают (иначе 400 "cannot preserve Chat
+    // reasoning or refusal history on this route"). Строгие thinking-mode
+    // провайдеры (GLM/DeepSeek/Qwen) — исключение, им passback обязателен.
+    messages = stripNonPortableAssistantFields(
+      messages,
+      modelNeedsReasoningPassback(
+        model,
+        providerInfo?.provider.id,
+        this.getReasoningMeta(model, resolvedRole, override?.providerId),
+      ),
+    )
 
     let attempt = 0
     let retried401 = false
