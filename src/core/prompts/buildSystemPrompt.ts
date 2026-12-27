@@ -195,7 +195,7 @@ Before finishing, check every requested outcome and report what is incomplete, b
 Never claim a change, test or check succeeded without evidence; separate verified findings from hypotheses.`
 
 const CHANGES_SECTION = `## Changes
-Read a file before editing it. Use edit_file with an exact old_str for targeted changes; use write_file for new files or full rewrites.
+Use edit_file with an exact old_str for targeted changes; use write_file for new files or rewrites. Edit directly when current content is already in context from earlier read/write/edit; call read_file only if text is missing or stale, or old_str fails to match.
 After code changes verify with get_diagnostics and run the relevant tests or build with run_command.`
 
 const RECOVERY_SECTION = `## Recovery

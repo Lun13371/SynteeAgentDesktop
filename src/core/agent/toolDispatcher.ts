@@ -417,13 +417,11 @@ export class ToolDispatcher {
           try { absPath = resolve(this.workdir ?? process.cwd(), editPath) } catch { absPath = editPath }
           const fileExists = existsSync(absPath)
           if (fileExists && !this.filesReadInSession.has(absPath)) {
-            readWarning = `[Warning: this file was not read via read_file in the current session. If old_str is not found, read the file first with read_file.]`
+            readWarning = `[Hint: this file was not read via read_file in this session. If old_str did not match, use read_file to check the current content.]`
           }
         }
         const editResult = await editFile({ ...(resolvedArgs as Parameters<typeof editFile>[0]), dryRun, workdir: this.workdir })
-        if (readWarning && editResult.success) {
-          editResult.output = `${readWarning}\n${editResult.output}`
-        } else if (readWarning && !editResult.success) {
+        if (readWarning && !editResult.success) {
           editResult.error = `${readWarning}\n${editResult.error ?? ''}`
         }
         if (editResult.success && !dryRun) {

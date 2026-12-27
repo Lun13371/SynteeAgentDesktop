@@ -5,12 +5,12 @@ export const EDIT_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'edit_file',
-      description: 'Replace an exact fragment of a file. Read the file with read_file first — old_str must match the real content (whitespace differences are tolerated). If old_str occurs more than once, add surrounding lines to make it unique. Returns a diff.',
+      description: 'Replace an exact fragment of a file. If the current content is already in context from earlier read/write/edit, edit directly without rereading; call read_file first only when the text is missing or may be stale. old_str must match the real content (whitespace differences are tolerated). If old_str occurs more than once, add surrounding lines to make it unique. Returns a diff.',
       parameters: {
         type: 'object',
         properties: {
           path: { type: 'string', description: 'File path' },
-          old_str: { type: 'string', description: 'Exact text to find, copied from read_file output.' },
+          old_str: { type: 'string', description: 'Exact text to find in the current file content.' },
           new_str: { type: 'string', description: 'Replacement text; must differ from old_str. Pass empty string "" to delete old_str.' },
           create_if_not_exists: { type: 'boolean', description: 'Create the file (and its folders) when it does not exist.' },
         },

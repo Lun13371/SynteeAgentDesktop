@@ -104,6 +104,23 @@ test('read-only modes get no editing guidance', () => {
   assert.ok(readOnly.staticPart.includes('Investigate → implement → verify'))
 })
 
+test('editing guidance allows direct edit when content is already in context', () => {
+  const parts = full()
+  assert.doesNotMatch(parts.staticPart, /Read a file before editing it/)
+  assert.match(parts.staticPart, /Edit directly when current content is already in context from earlier read\/write\/edit/)
+
+  const editSchema = load('src/shared/toolSchemas/edit.ts').EDIT_TOOL_SCHEMAS
+    .find(tool => tool.function.name === 'edit_file')
+  assert.ok(editSchema)
+  assert.doesNotMatch(editSchema.function.description, /Read the file with read_file first/)
+  assert.match(editSchema.function.description, /edit directly without rereading/)
+  assert.doesNotMatch(editSchema.function.parameters.properties.old_str.description, /copied from read_file output/)
+
+  const dispatcher = fs.readFileSync(path.join(root, 'src/core/agent/toolDispatcher.ts'), 'utf8')
+  assert.ok(!dispatcher.includes('readWarning && editResult.success'), 'no read warning on a successful edit')
+  assert.match(dispatcher, /if \(readWarning && !editResult\.success\)/)
+})
+
 test('a disabled tool takes its own section and nothing else', () => {
   const noWeb = builder.buildSystemPromptParts({ workdir: root, unavailableTools: ['search_web'] })
   assert.ok(!noWeb.staticPart.includes('## Web research'))
