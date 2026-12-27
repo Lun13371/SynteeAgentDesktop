@@ -23,6 +23,8 @@ uniform vec2  u_res;
 uniform float u_time;
 uniform float u_progress;
 uniform float u_intensity;
+uniform float u_burst;
+uniform float u_ease;
 uniform float u_direction;
 uniform vec3  u_color;
 uniform float u_seed;
@@ -55,7 +57,7 @@ float fbm3(vec2 p){
 // замедлением после середины (ease-out, а не равномерное скольжение).
 float waveFront(){
   float progress = clamp(u_progress, 0.0, 1.0);
-  float eased = 1.0 - pow(1.0 - progress, 2.7);
+  float eased = 1.0 - pow(1.0 - progress, u_ease);
   return mix(-0.045, 1.07, eased);
 }
 
@@ -65,7 +67,7 @@ float envelope(float s, out float crest, out float trail, out float burst){
   float d = s - front;
   crest = exp(-d * d * 150.0);
   trail = exp(d * 4.8) * (1.0 - smoothstep(-0.035, 0.035, d));
-  burst = exp(-progress * 9.0);
+  burst = u_burst;
   return 1.0 - smoothstep(0.90, 1.0, progress);
 }
 
@@ -317,6 +319,8 @@ export function CompletionGlow({ effect, onEnd }: { effect: CompletionEffect; on
       time: gl.getUniformLocation(program, 'u_time'),
       progress: gl.getUniformLocation(program, 'u_progress'),
       intensity: gl.getUniformLocation(program, 'u_intensity'),
+      burst: gl.getUniformLocation(program, 'u_burst'),
+      ease: gl.getUniformLocation(program, 'u_ease'),
       direction: gl.getUniformLocation(program, 'u_direction'),
       color: gl.getUniformLocation(program, 'u_color'),
       seed: gl.getUniformLocation(program, 'u_seed'),
@@ -350,10 +354,12 @@ export function CompletionGlow({ effect, onEnd }: { effect: CompletionEffect; on
       if (lose) window.setTimeout(() => { if (!canvas.isConnected) lose.loseContext() }, 0)
     }
 
+    let cssHeight = 1
     const resize = () => {
       const rect = canvas.getBoundingClientRect()
       const w = Math.max(1, rect.width)
       const h = Math.max(1, rect.height)
+      cssHeight = h
       // Низкое разрешение — эффект мягкий; кап по площади бережёт GPU на длинных ответах.
       const scale = Math.min(1, 360 / w, 540 / h, Math.sqrt(90000 / (w * h)))
       const rw = Math.max(1, Math.round(w * scale))
@@ -370,7 +376,15 @@ export function CompletionGlow({ effect, onEnd }: { effect: CompletionEffect; on
     ro?.observe(canvas)
 
     const start = performance.now()
-    const duration = Math.max(600, effect.duration)
+    const baseDuration = Math.max(600, effect.duration)
+    // Очень длинное сообщение — большая физическая дистанция. На коротких
+    // ответах оставляем взрывной характер, а для высоких рядов растягиваем
+    // проход и смягчаем ease-out, чтобы волна не проскакивала тысячи px
+    // за первые кадры.
+    const heightFactor = Math.min(4, Math.max(1, Math.sqrt(cssHeight / 480)))
+    const duration = baseDuration * heightFactor
+    const easePower = Math.min(2.7, Math.max(1.45, 2.7 * Math.sqrt(480 / cssHeight)))
+    gl.uniform1f(uni.ease, easePower)
     const draw = (now: number) => {
       if (cleaned) return
       const elapsed = now - start
@@ -380,6 +394,7 @@ export function CompletionGlow({ effect, onEnd }: { effect: CompletionEffect; on
       gl.useProgram(program)
       gl.uniform1f(uni.time, elapsed / 1000)
       gl.uniform1f(uni.progress, progress)
+      gl.uniform1f(uni.burst, Math.exp(-elapsed / 240))
       gl.drawArrays(gl.TRIANGLES, 0, 6)
       if (progress >= 1) {
         ro?.disconnect()
