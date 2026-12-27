@@ -24,6 +24,11 @@ import {
 import { searchSemanticSources } from '../semanticIndex'
 import { getActiveProjectTasks } from '../projectTasks'
 import {
+  curatedQueryTerms,
+  selectCuratedRows,
+  selectCuratedTasks,
+} from './curatedSelection'
+import {
   embedText,
   rowToItem,
   type Embedding,
@@ -783,58 +788,27 @@ export interface CuratedSummaryOptions {
   maxChars?: number
 }
 
-// Служебные слова, которые не должны поднимать запись в сводке.
-const CURATED_GENERIC = new Set([
-  'этот', 'эта', 'эти', 'этого', 'этой', 'чтобы', 'теперь', 'нужно', 'можно', 'какой', 'какие',
-  'какая', 'почему', 'когда', 'проект', 'проекта', 'проекте', 'пожалуйста', 'сделай', 'помнишь',
-  'about', 'again', 'that', 'this', 'these', 'those', 'with', 'what', 'when', 'your', 'have',
-])
+// §curated-relevance: термины, совпадения, защищённые записи и отбор строк
+// живут в curatedSelection.ts (чистая логика, тестируется без БД).
+
+const CURATED_STATUS_FILTER = `AND COALESCE(status, 'active') NOT IN ('archived', 'superseded', 'rejected')`
 
 /**
- * Термины запроса для отбора записей сводки: технические токены + слова
- * естественного языка (с лёгким усечением русских окончаний). Раньше сводка
- * «учитывала запрос» только по техническим токенам — обычная русская фраза
- * не влияла на выбор, и в промпт шли самые важные записи вообще, а не
- * относящиеся к текущей задаче.
+ * Строки группы для сводки: SQL-порядок (важность/свежесть) сохраняется,
+ * но при известном запросе записи без совпадений отбрасываются. Защищённые
+ * (pinned/manual/постоянные предпочтения) остаются всегда и идут первыми,
+ * чтобы лимит группы их не вытеснил.
  */
-function curatedQueryTerms(query: string | undefined, techTokens: string[]): string[] {
-  const out = new Set<string>(techTokens)
-  if (!query) return [...out]
-  const lower = query.toLowerCase().replace(/ё/g, 'е')
-  for (const m of lower.matchAll(/[\p{L}\p{N}]+/gu)) {
-    let word = m[0]
-    if (word.length < 4 || CURATED_GENERIC.has(word)) continue
-    if (/^[а-я]+$/.test(word) && word.length >= 6) word = word.slice(0, word.length - 2)
-    out.add(word)
-    if (out.size >= 16) break
-  }
-  return [...out]
-}
-
-function curatedHits(row: Record<string, unknown>, terms: string[]): number {
-  if (!terms.length) return 0
-  const hay = `${row.title ?? ''} ${row.content ?? ''}`.toLowerCase().replace(/ё/g, 'е')
-  let hits = 0
-  for (const term of terms) if (hay.includes(term)) hits++
-  return hits
-}
-
-/** SQL-порядок сохраняется для записей без совпадений: совпадения → важность → свежесть. */
 function curatedRows(
   db: ReturnType<typeof getDB>,
   sql: string,
   params: unknown[],
   terms: string[],
+  hasQuery: boolean,
 ): Record<string, unknown>[] {
   const rows = db.prepare(sql).all(...params) as Record<string, unknown>[]
-  if (!terms.length) return rows
-  return rows
-    .map((row, index) => ({ row, index, hits: curatedHits(row, terms) }))
-    .sort((a, b) => b.hits - a.hits || a.index - b.index)
-    .map(entry => entry.row)
+  return selectCuratedRows(rows, terms, hasQuery)
 }
-
-const CURATED_STATUS_FILTER = `AND COALESCE(status, 'active') NOT IN ('archived', 'superseded', 'rejected')`
 
 /**
  * Компактная сводка памяти для системного промпта (~750 токенов):
@@ -850,6 +824,7 @@ const CURATED_STATUS_FILTER = `AND COALESCE(status, 'active') NOT IN ('archived'
 export function buildCuratedSummary(projectId?: string, options?: CuratedSummaryOptions): string {
   if (!getMemorySettings().enabled) return ''
   const db = getDB()
+  const hasQuery = typeof options?.query === 'string' && options.query.trim().length > 0
   const techTokens = options?.query ? extractTechnicalTokens(options.query) : []
   const terms = curatedQueryTerms(options?.query, techTokens)
   const budget = options?.maxChars ?? CURATED_MEMORY_MAX_CHARS
@@ -857,23 +832,28 @@ export function buildCuratedSummary(projectId?: string, options?: CuratedSummary
   const factLabels: Record<string, string> = {
     personal: 'личное', work: 'работа', preferences: 'предпочтения', projects: 'проекты', facts: 'факты',
   }
+  const curatedColumns = 'title, content, pinned, source, kind, category, metadata'
 
   const userFacts = globalEnabled ? curatedRows(db,
     `SELECT * FROM memory_items
      WHERE scope = 'global' AND kind = 'user_fact' ${CURATED_STATUS_FILTER}
-     ORDER BY importance DESC, confidence DESC, updated_at DESC LIMIT 60`, [], terms) : []
+     ORDER BY importance DESC, confidence DESC, updated_at DESC LIMIT 200`, [], terms, hasQuery) : []
   const withCategory = userFacts.map(row => ({
     ...row,
     title: `${factLabels[String(row.category ?? 'facts')] ?? String(row.category ?? '')}: ${row.title ?? row.content ?? ''}`,
   }))
 
-  // Незавершённая работа проекта — первое, что нужно при продолжении.
+  // Незавершённая работа проекта. При известном запросе берём только задачи,
+  // совпадающие с его темой: короткое «продолжай» не тащит чужие задачи —
+  // актуальную карточку продолжения добавляет chatSystemPrompt.
   let activeTaskRows: Record<string, unknown>[] = []
   if (projectId) {
     try {
-      activeTaskRows = getActiveProjectTasks(projectId, 2).map(task => ({
+      const taskRows = getActiveProjectTasks(projectId, 2).map(task => ({
         title: `${task.title}${task.nextAction ? ` → ${task.nextAction}` : ''} (${task.status})`,
+        nextAction: task.nextAction,
       }))
+      activeTaskRows = selectCuratedTasks(taskRows, terms, hasQuery).map(task => ({ title: task.title }))
     } catch { /* таблица ещё не создана — не блокируем промпт */ }
   }
 
@@ -881,33 +861,33 @@ export function buildCuratedSummary(projectId?: string, options?: CuratedSummary
     { header: '[Активная задача проекта]', rows: activeTaskRows },
     { header: '[Память о пользователе]', rows: withCategory.slice(0, 6) },
     { header: '[Решения проекта]', rows: projectId ? curatedRows(db,
-      `SELECT * FROM memory_items
+      `SELECT ${curatedColumns} FROM memory_items
        WHERE scope = 'project' AND project_id = ? AND kind = 'project_decision' ${CURATED_STATUS_FILTER}
-       ORDER BY importance DESC, updated_at DESC LIMIT 200`, [projectId], terms).slice(0, 5) : [] },
+       ORDER BY importance DESC, updated_at DESC LIMIT 200`, [projectId], terms, hasQuery).slice(0, 5) : [] },
     { header: '[Глобальные конвенции]', rows: globalEnabled ? curatedRows(db,
-      `SELECT title, content FROM memory_items
+      `SELECT ${curatedColumns} FROM memory_items
        WHERE scope = 'global' AND kind = 'convention' ${CURATED_STATUS_FILTER}
-       ORDER BY importance DESC, updated_at DESC LIMIT 60`, [], terms).slice(0, 3) : [] },
+       ORDER BY importance DESC, updated_at DESC LIMIT 200`, [], terms, hasQuery).slice(0, 3) : [] },
     { header: '[Конвенции проекта]', rows: projectId ? curatedRows(db,
-      `SELECT title, content FROM memory_items
+      `SELECT ${curatedColumns} FROM memory_items
        WHERE scope = 'project' AND project_id = ? AND kind = 'convention' ${CURATED_STATUS_FILTER}
-       ORDER BY importance DESC, updated_at DESC LIMIT 200`, [projectId], terms).slice(0, 4) : [] },
+       ORDER BY importance DESC, updated_at DESC LIMIT 200`, [projectId], terms, hasQuery).slice(0, 4) : [] },
     { header: '[Глобальные уроки]', rows: globalEnabled ? curatedRows(db,
-      `SELECT title, content FROM memory_items
+      `SELECT ${curatedColumns} FROM memory_items
        WHERE scope = 'global' AND kind = 'agent_outcome' ${CURATED_STATUS_FILTER}
-       ORDER BY importance DESC, updated_at DESC LIMIT 60`, [], terms).slice(0, 3) : [] },
+       ORDER BY importance DESC, updated_at DESC LIMIT 200`, [], terms, hasQuery).slice(0, 3) : [] },
     { header: '[Уроки проекта]', rows: projectId ? curatedRows(db,
-      `SELECT title, content FROM memory_items
+      `SELECT ${curatedColumns} FROM memory_items
        WHERE scope = 'project' AND project_id = ? AND kind = 'agent_outcome' ${CURATED_STATUS_FILTER}
-       ORDER BY importance DESC, updated_at DESC LIMIT 200`, [projectId], terms).slice(0, 2) : [] },
+       ORDER BY importance DESC, updated_at DESC LIMIT 200`, [projectId], terms, hasQuery).slice(0, 2) : [] },
     { header: '[Итоги диалогов]', rows: projectId ? curatedRows(db,
-      `SELECT title, content FROM memory_items
+      `SELECT ${curatedColumns} FROM memory_items
        WHERE scope = 'project' AND project_id = ? AND kind = 'conversation' ${CURATED_STATUS_FILTER}
-       ORDER BY updated_at DESC LIMIT 60`, [projectId], terms).slice(0, 2) : [] },
+       ORDER BY updated_at DESC LIMIT 200`, [projectId], terms, hasQuery).slice(0, 2) : [] },
     { header: '[Глобальные решения]', rows: globalEnabled ? curatedRows(db,
-      `SELECT title, content FROM memory_items
+      `SELECT ${curatedColumns} FROM memory_items
        WHERE scope = 'global' AND kind = 'project_decision' ${CURATED_STATUS_FILTER}
-       ORDER BY importance DESC, updated_at DESC LIMIT 60`, [], terms).slice(0, 2) : [] },
+       ORDER BY importance DESC, updated_at DESC LIMIT 200`, [], terms, hasQuery).slice(0, 2) : [] },
   ]
 
   return composeCuratedSummary(groups, budget)

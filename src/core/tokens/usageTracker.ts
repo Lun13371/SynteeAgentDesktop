@@ -687,10 +687,19 @@ export function getModelPriceInfo(providerId: string, modelId: string, customMod
     const gw = getGatewayModelsCache().find(m => m.id === modelId)
     if (gw && gw.inputPrice != null && gw.outputPrice != null
       && [gw.inputPrice, gw.outputPrice].every(p => Number.isFinite(p) && p >= 0)) {
-      return {
+      // Gateway may return optional cache tariffs; absent/invalid rates stay
+      // unknown so calculateUsageCost falls back to the ordinary input price.
+      const cacheRate = (value: number | undefined): number | undefined =>
+        value != null && Number.isFinite(value) && value >= 0 ? value * 100 : undefined
+      const price: ModelPrice = {
         inputPerM: (gw.inputPrice ?? 0) * 100,
         outputPerM: (gw.outputPrice ?? 0) * 100,
       }
+      const cacheRead = cacheRate(gw.cacheReadPrice)
+      const cacheWrite = cacheRate(gw.cacheWritePrice)
+      if (cacheRead !== undefined) price.cacheReadPerM = cacheRead
+      if (cacheWrite !== undefined) price.cacheWritePerM = cacheWrite
+      return price
     }
     // A similarly named public model is not the gateway's actual tariff.
     return null

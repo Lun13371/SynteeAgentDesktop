@@ -39,6 +39,9 @@ export interface GatewayModel {
   pricing?: {
     input_price: number
     output_price: number
+    /** Опциональные тарифы кэша в тех же единицах, что input_price/output_price. */
+    cache_read_price?: number
+    cache_write_price?: number
     unit: string
   }
   api_type?: string
@@ -87,7 +90,7 @@ export interface ProviderStatusRow {
 }
 
 /** Преобразует GatewayModel в ModelMeta для UI/ModelPicker. */
-function toModelMeta(m: GatewayModel): ModelMeta {
+export function toModelMeta(m: GatewayModel): ModelMeta {
   const caps: ModelMeta['capabilities'] = []
   // input_modalities приходят из админки Gateway; null → «неизвестно» (не «ничего»).
   const inputs = m.input_modalities ?? undefined
@@ -122,8 +125,10 @@ function toModelMeta(m: GatewayModel): ModelMeta {
       ? price * priceMultiplier : undefined
   const inputPrice = tokenPrice(m.pricing?.input_price)
   const outputPrice = tokenPrice(m.pricing?.output_price)
+  const cacheReadPrice = tokenPrice(m.pricing?.cache_read_price)
+  const cacheWritePrice = tokenPrice(m.pricing?.cache_write_price)
 
-  return {
+  const meta: ModelMeta = {
     id: m.id,
     providerId: GATEWAY_PROVIDER_ID,
     name: m.display_name || m.id,
@@ -137,6 +142,10 @@ function toModelMeta(m: GatewayModel): ModelMeta {
     description: m.description ?? (m.routing_mode ? `Маршрут: ${m.routing_mode}` : undefined),
     reasoning: m.reasoning,
   }
+  // Preserve optional cache tariffs only when gateway returned valid numbers.
+  if (cacheReadPrice !== undefined) meta.cacheReadPrice = cacheReadPrice
+  if (cacheWritePrice !== undefined) meta.cacheWritePrice = cacheWritePrice
+  return meta
 }
 
 /**

@@ -116,3 +116,17 @@
 .ctx-field .ui-segmented {
   align-self: flex-start;
 }
+
+/* Профиль автоконтекста: три подписи могут быть шире узкой панели —
+   горизонтальная прокрутка вместо обрезки/переноса пилюли. */
+.ctx-profile-segmented {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+.ctx-profile-segmented .ui-segmented {
+  width: max-content;
+  max-width: none;
+}

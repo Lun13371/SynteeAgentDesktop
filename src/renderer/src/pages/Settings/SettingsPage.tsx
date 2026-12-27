@@ -217,6 +217,8 @@ const FIELD_INDEX: { section: Section; id: string; label: string; keywords?: str
   { section: 'context', id: 'ctx-rolling', label: 'Сжатие истории (Rolling Window)', keywords: ['компакция', 'сжатие', 'rolling', 'резюме'] },
   { section: 'context', id: 'ctx-rollingTriggerPct', label: 'Триггер сжатия', keywords: ['процент', 'триггер', 'порог'] },
   { section: 'context', id: 'ctx-compactMode', label: 'Режим умного сжатия', keywords: ['авто', 'автоматически', 'подсказки', 'вручную', 'компакция', 'сжатие', 'контекст'] },
+  { section: 'context', id: 'ctx-contextProfile', label: 'Профиль автоконтекста', keywords: ['профиль', 'экономия', 'экономный', 'сбалансированный', 'максимальный', 'бюджет', 'контекст', 'режим'] },
+  { section: 'context', id: 'ctx-contextShadow', label: 'Расширенный теневой расчёт', keywords: ['теневой', 'расчёт', 'оптимизация', 'оценка', 'контекст', 'пороги'] },
   { section: 'context', id: 'ctx-compactReminders', label: 'Напоминать о сжатии', keywords: ['напоминание', 'уведомление', 'подсказка', 'контекст'] },
   { section: 'context', id: 'ctx-compactThresholds', label: 'Пороги сжатия', keywords: ['порог', 'токены', 'адаптивно', 'порог сжатия', 'компакция'] },
   { section: 'context', id: 'ctx-showCompactResult', label: 'Показывать результат сжатия', keywords: ['результат', 'резюме', 'разделитель'] },

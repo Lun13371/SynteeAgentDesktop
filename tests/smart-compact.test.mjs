@@ -39,6 +39,13 @@ function loadContextManager() {
         ROLLING_TRIGGER_PCT: 85,
       }
     }
+    if (resolved.endsWith('context/contextGovernor')) {
+      const govSrc = fs.readFileSync(path.join(root, 'src/core/context/contextGovernor.ts'), 'utf8')
+      const govJs = ts.transpileModule(govSrc, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
+      const govModule = { exports: {} }
+      vm.runInNewContext(govJs, { module: govModule, exports: govModule.exports, require: () => ({}) })
+      return govModule.exports
+    }
     if (resolved.endsWith('context/summaryQuality')) {
       const sqSrc = fs.readFileSync(path.join(root, 'src/core/context/summaryQuality.ts'), 'utf8')
       const sqJs = ts.transpileModule(sqSrc, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
@@ -57,7 +64,7 @@ function loadContextManager() {
 }
 
 const cm = loadContextManager()
-const { applyRollingWindowAsync, getCompactThresholds, DEFAULT_CONTEXT_SETTINGS, buildSummaryPrompt } = cm
+const { applyRollingWindowAsync, getCompactThresholds, getContextSettings, DEFAULT_CONTEXT_SETTINGS, buildSummaryPrompt } = cm
 
 // ── Фикстуры ────────────────────────────────────────────────────────────────
 let seq = 0
@@ -118,64 +125,90 @@ const smart = (messages, settings, summaryFn, prevSummary) =>
 
 // ── getCompactThresholds ────────────────────────────────────────────────────
 
-test('пороги: 50%/220k · 60%/280k · light 70%/200k · auto 75% окна (не ниже прежних 80%/500k)', () => {
+test('пороги: balanced — prepare 10% · light 14% · auto 20% · pressure 28%, якорь 1M', () => {
   const j = (t) => JSON.stringify(t)
-  // 1M-окно: рекомендация 220k (20%), повтор 280k, тихая чистка инструментов
-  // 200k (успевает РАНЬШЕ карточки), полное сжатие — 75% окна = 750k.
-  assert.equal(j(getCompactThresholds(1_000_000, {})), j({ recommendAt: 220000, repeatAt: 280000, lightAt: 200000, autoAt: 750000 }))
-  // Малые окна: 75% ниже прежних 80%, поэтому порог остаётся прежним.
-  assert.equal(j(getCompactThresholds(200_000, {})), j({ recommendAt: 100000, repeatAt: 120000, lightAt: 140000, autoAt: 160000 }))
-  assert.equal(j(getCompactThresholds(128_000, {})), j({ recommendAt: 64000, repeatAt: 76800, lightAt: 89600, autoAt: 102400 }))
-  // У полной ступени нет абсолютного потолка: она растёт вместе с окном.
-  assert.equal(getCompactThresholds(1_050_000, {}).autoAt, 787500)
-  assert.equal(getCompactThresholds(2_000_000, {}).autoAt, 1_500_000)
-  assert.equal(getCompactThresholds(700_000, {}).autoAt, 525000, 'перелом: 500k-кап vs 75% окна')
+  // 1M-окно balanced: подготовка 100k, тихая чистка 140k, полная smart
+  // 200k, давление 280k (раньше всего — prepare).
+  assert.equal(j(getCompactThresholds(1_000_000, {})), j({ recommendAt: 100000, repeatAt: 280000, lightAt: 140000, autoAt: 200000 }))
+  // Меньше окно — пропорционально меньше бюджет.
+  assert.equal(j(getCompactThresholds(200_000, {})), j({ recommendAt: 20000, repeatAt: 56000, lightAt: 28000, autoAt: 40000 }))
+  assert.equal(j(getCompactThresholds(128_000, {})), j({ recommendAt: 12800, repeatAt: 35840, lightAt: 17920, autoAt: 25600 }))
+  // На больших окнах бюджет не разгоняется выше якорей 1M.
+  assert.equal(getCompactThresholds(1_050_000, {}).autoAt, 200000)
+  assert.equal(getCompactThresholds(2_000_000, {}).autoAt, 200000)
+  assert.equal(getCompactThresholds(700_000, {}).autoAt, 140000)
 })
 
-test('пороги: рекомендация выше «пола» контекста после сжатия', () => {
-  // «Пол» после сжатия = системный промпт + схемы тулов + резюме + свежий
-  // хвост ≈ 150-160k. Если recommendAt ниже, карточка «Контекст заполнен»
-  // возвращается сразу после каждого сжатия, хотя сжимать уже нечего.
-  const POST_COMPACT_FLOOR = 165_000
-  for (const window of [500_000, 1_000_000, 1_100_000]) {
-    const t = getCompactThresholds(window, {})
-    assert.ok(t.recommendAt > POST_COMPACT_FLOOR, `${window}: recommendAt=${t.recommendAt} должен быть выше пола`)
-    assert.ok(t.recommendAt <= 220_000, `${window}: потолок рекомендации не должен разгоняться`)
-    assert.ok(t.repeatAt <= 280_000)
-    // Тихая бесплатная ступень отрабатывает раньше карточки.
-    assert.ok(t.lightAt <= t.recommendAt, `${window}: lightAt=${t.lightAt} должен идти до рекомендации`)
-    assert.ok(t.lightAt < t.autoAt)
-  }
+test('пороги: профили economy ниже balanced, maximum близок к прежним', () => {
+  const balanced = getCompactThresholds(1_000_000, { contextProfile: 'balanced' })
+  const economy = getCompactThresholds(1_000_000, { contextProfile: 'economy' })
+  const maximum = getCompactThresholds(1_000_000, { contextProfile: 'maximum' })
+  assert.ok(economy.recommendAt < balanced.recommendAt)
+  assert.ok(economy.lightAt < balanced.lightAt)
+  assert.ok(economy.autoAt < balanced.autoAt)
+  assert.ok(economy.repeatAt < balanced.repeatAt)
+  assert.ok(maximum.recommendAt > balanced.recommendAt)
+  assert.ok(maximum.lightAt > balanced.lightAt)
+  assert.ok(maximum.autoAt > balanced.autoAt)
+  assert.ok(maximum.autoAt <= 750_000 && maximum.autoAt >= 650_000, 'maximum близок к прежнему auto 750k')
+  // Неизвестный профиль → balanced.
+  assert.equal(JSON.stringify(getCompactThresholds(1_000_000, { contextProfile: 'unknown' })), JSON.stringify(balanced))
+})
+
+test('пороги: contextShadow сохраняет прежние пороги', () => {
+  const j = (t) => JSON.stringify(t)
+  assert.equal(
+    j(getCompactThresholds(1_000_000, { contextShadow: true })),
+    j({ recommendAt: 220000, repeatAt: 280000, lightAt: 200000, autoAt: 750000 }),
+  )
+  assert.equal(
+    j(getCompactThresholds(200_000, { contextShadow: true, contextProfile: 'economy' })),
+    j({ recommendAt: 100000, repeatAt: 120000, lightAt: 140000, autoAt: 160000 }),
+  )
 })
 
 test('пороги: валидные переопределения учитываются', () => {
   const t = getCompactThresholds(200_000, { compactRecommendTokens: 90_000, compactAutoTokens: 180_000 })
   assert.equal(t.recommendAt, 90000)
   assert.equal(t.autoAt, 180000)
-  assert.equal(t.lightAt, 140000, 'light — авто-ступень, ручной порог её не сдвигает')
-  assert.ok(t.recommendAt < t.repeatAt && t.repeatAt < t.lightAt && t.lightAt < t.autoAt)
+  assert.ok(t.lightAt > t.recommendAt && t.lightAt < t.autoAt, 'light между ручным prepare и auto')
+  assert.ok(t.repeatAt > t.autoAt, 'давление выше auto')
 })
 
 test('пороги: мусорные переопределения (0/NaN/отрицательные) → авто', () => {
   for (const bad of [0, -1, NaN, undefined, null, 'x']) {
     assert.equal(
       JSON.stringify(getCompactThresholds(200_000, { compactRecommendTokens: bad, compactAutoTokens: bad })),
-      JSON.stringify({ recommendAt: 100000, repeatAt: 120000, lightAt: 140000, autoAt: 160000 }),
+      JSON.stringify({ recommendAt: 20000, repeatAt: 56000, lightAt: 28000, autoAt: 40000 }),
       `override=${String(bad)}`,
     )
   }
 })
 
-test('пороги: переопределения сверх окна клампятся, порядок сохраняется', () => {
+test('пороги: переопределения сверх окна клампятся, ступени не ломаются', () => {
   const big = getCompactThresholds(200_000, { compactRecommendTokens: 900_000, compactAutoTokens: 900_000 })
-  assert.ok(big.recommendAt <= 200_000 && big.autoAt <= 200_000)
-  assert.ok(big.recommendAt < big.repeatAt && big.repeatAt < big.lightAt && big.lightAt < big.autoAt)
+  assert.ok(big.recommendAt <= 200_000 && big.autoAt <= 200_000 && big.repeatAt <= 200_000)
+  assert.ok(big.recommendAt <= big.autoAt && big.lightAt <= big.autoAt && big.repeatAt >= big.autoAt)
 
   const reversed = getCompactThresholds(200_000, { compactRecommendTokens: 190_000, compactAutoTokens: 100_000 })
-  assert.ok(reversed.recommendAt < reversed.repeatAt, `${reversed.recommendAt} < ${reversed.repeatAt}`)
-  assert.ok(reversed.repeatAt < reversed.lightAt, `${reversed.repeatAt} < ${reversed.lightAt}`)
-  assert.ok(reversed.lightAt < reversed.autoAt, `${reversed.lightAt} < ${reversed.autoAt}`)
+  assert.ok(reversed.recommendAt < reversed.autoAt, `${reversed.recommendAt} < ${reversed.autoAt}`)
+  assert.ok(reversed.lightAt <= reversed.autoAt, `${reversed.lightAt} <= ${reversed.autoAt}`)
+  assert.ok(reversed.repeatAt >= reversed.autoAt, `${reversed.repeatAt} >= ${reversed.autoAt}`)
   assert.ok(reversed.autoAt <= 200_000)
+})
+
+test('getContextSettings: профиль и shadow читаются из flat и вложенных настроек', () => {
+  assert.equal(getContextSettings({}).contextProfile, 'balanced')
+  assert.equal(getContextSettings({}).contextShadow, false)
+  const flat = getContextSettings({ contextProfile: 'economy', contextShadow: true })
+  assert.equal(flat.contextProfile, 'economy')
+  assert.equal(flat.contextShadow, true)
+  const nested = getContextSettings({ contextSettings: { contextProfile: 'maximum', contextShadow: true } })
+  assert.equal(nested.contextProfile, 'maximum')
+  assert.equal(nested.contextShadow, true)
+  const bad = getContextSettings({ contextProfile: 'oops', contextShadow: 'yes' })
+  assert.equal(bad.contextProfile, 'balanced')
+  assert.equal(bad.contextShadow, false)
 })
 
 test('настройки smart-компакции по умолчанию', () => {
@@ -185,31 +218,43 @@ test('настройки smart-компакции по умолчанию', () =
   assert.equal(DEFAULT_CONTEXT_SETTINGS.compactRelevance, true)
   assert.equal(DEFAULT_CONTEXT_SETTINGS.compactRecommendTokens, 0)
   assert.equal(DEFAULT_CONTEXT_SETTINGS.compactAutoTokens, 0)
+  assert.equal(DEFAULT_CONTEXT_SETTINGS.contextProfile, 'balanced')
+  assert.equal(DEFAULT_CONTEXT_SETTINGS.contextShadow, false)
 })
 
 // ── Smart: выбор хвоста ─────────────────────────────────────────────────────
 
-test('smart: хвост — целые свежие обмены, всё старшее уходит в summary', async () => {
+test('smart: хвост — целые свежие обмены по budget.tail; shadow хранит прежний хвост', async () => {
   const e1 = [...u('старый вопрос ' + 'a'.repeat(11000)), ...aText('старый ответ')]     // ~3000 ток
   const e2 = [...u('вопрос 2 ' + 'b'.repeat(3000)), ...aText('ответ 2 ' + 'c'.repeat(500))] // ~1000 ток
   const e3 = [...u('вопрос 3 ' + 'd'.repeat(3000)), ...aText('ответ 3 ' + 'e'.repeat(500))] // ~1000 ток
   const history = [...e1, ...e2, ...e3]
 
+  // Окно 20k, balanced: budget.tail = 5% = 1000 токенов → влезает только e3.
   let captured = ''
   const result = await smart(history, SETTINGS, async (_sys, user) => { captured = user; return SUMMARY })
-
   assert.equal(result.compressed, true)
-  // tail = e2 + e3 (целые обмены), e1 — в summary
-  assert.equal(JSON.stringify(result.messages.map(m => m.messageId)), JSON.stringify([...e2, ...e3].map(m => m.messageId)))
-  assert.equal(result.removedCount, 2, 'removedCount — реальные Message, не ChatMessage')
+  assert.equal(JSON.stringify(result.messages.map(m => m.messageId)), JSON.stringify(e3.map(m => m.messageId)))
+  assert.equal(result.removedCount, 4, 'removedCount — реальные Message (e1 + e2), не ChatMessage')
   assert.equal(result.summaryAdded, true)
   assert.match(captured, /старый вопрос/)
   assert.doesNotMatch(captured, /вопрос 3/, 'свежий обмен не суммаризуется')
+
+  // contextShadow: прежний хвост max(3000, 10% окна) = 3000 → влезают e2 + e3.
+  let shadowCaptured = ''
+  const shadowResult = await smart(history, { ...SETTINGS, contextShadow: true }, async (_sys, user) => {
+    shadowCaptured = user
+    return SUMMARY
+  })
+  assert.equal(shadowResult.compressed, true)
+  assert.equal(JSON.stringify(shadowResult.messages.map(m => m.messageId)), JSON.stringify([...e2, ...e3].map(m => m.messageId)))
+  assert.match(shadowCaptured, /старый вопрос/)
+  assert.doesNotMatch(shadowCaptured, /вопрос 2/, 'e2 в прежнем хвосте не суммаризуется')
 })
 
 test('smart: свежий мега-ход ужимает старые tool-результаты хвоста, последние 8 — дословно', async () => {
   // Два старых обмена (~4000 ток каждый) + свежий мега-ход на 10 tool-результатов
-  // по 6000 символов (~15000 ток при бюджете хвоста 3000) — «сжатие этапов
+  // по 6000 символов (~15000 ток при бюджете хвоста 1000) — «сжатие этапов
   // внутри огромного агентского хода» (P2).
   const stale = [
     ...u('старый вопрос ' + 'a'.repeat(11800)), ...aText('старый ответ ' + 'b'.repeat(3900)),

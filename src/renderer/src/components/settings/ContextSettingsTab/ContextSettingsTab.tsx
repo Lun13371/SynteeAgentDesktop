@@ -5,6 +5,7 @@ import Toggle from '../../ui/Toggle/Toggle'
 import ResetButton from '../../ui/ResetButton/ResetButton'
 import SegmentedControl from '../../ui/SegmentedControl/SegmentedControl'
 import { SectionTitle, Group, Field } from '../SettingsPrimitives'
+import { CONTEXT_PROFILE_LABELS, DEFAULT_CONTEXT_PROFILE, isContextProfile, type ContextProfile } from '../../../utils/compactThresholds'
 import './ContextSettingsTab.css'
 
 // ── Умное сжатие контекста ───────────────────────────────────────────
@@ -21,11 +22,25 @@ interface CompactOptimization {
   compactRecommendTokens: number
   /** 0 = адаптивно (от окна модели) */
   compactAutoTokens: number
+  contextProfile: ContextProfile
+  contextShadow: boolean
 }
 
-const OPT_DEFAULTS: CompactOptimization = {
+const PROFILE_DEFAULTS = {
+  contextProfile: DEFAULT_CONTEXT_PROFILE,
+  contextShadow: false,
+} as const
+
+const PROFILE_HINTS: Record<ContextProfile, string> = {
+  economy: 'Раньше готовит и сжимает историю, держит меньший рабочий бюджет — меньше расходов и лишних токенов в запросе.',
+  balanced: 'Оптимальный баланс места для текущей задачи и расходов. Сжатие идёт само, без постоянных вопросов. По умолчанию.',
+  maximum: 'Дольше сохраняет историю дословно и откладывает сжатие — для больших задач, ценой большего числа токенов.',
+}
+
+const OPT_DEFAULTS: Omit<CompactOptimization, 'contextProfile' | 'contextShadow'> = {
   smartAutoCompact: true,
-  compactReminders: true,
+  // Включение напоминаний — осознанный opt-in, а не поведение по умолчанию.
+  compactReminders: false,
   showCompactResult: true,
   compactRelevance: true,
   compactRecommendTokens: 0,
@@ -46,7 +61,7 @@ const MODE_LABEL: Record<CompactMode, string> = {
 const MODE_HINT: Record<CompactMode, string> = {
   manual: 'Ни подсказок, ни авто-сжатия: историю сжимает только команда /compact.',
   recommendations: 'Сжатие только вручную (/compact), но агент заранее предупредит, что контекст пора чистить.',
-  automatic: 'Агент сам сжимает историю при заполнении контекста. По умолчанию — не нужно помнить про /compact.',
+  automatic: 'Агент сам сжимает историю при заполнении контекста. Ручное /compact доступно всегда; напоминания в чате — только если явно включить их ниже.',
 }
 
 const fmtTokens = (n: number) => n >= 1000 ? `${Math.round(n / 1000)}k` : String(n)
@@ -56,9 +71,12 @@ export default function ContextSettingsTab() {
   const saved = get<Partial<ContextSettings>>('contextSettings', {})
   const s: ContextSettings & CompactOptimization = {
     ...DEFAULT_CONTEXT_SETTINGS,
+    ...PROFILE_DEFAULTS,
     ...OPT_DEFAULTS,
     ...saved,
   }
+  if (!isContextProfile(s.contextProfile)) s.contextProfile = DEFAULT_CONTEXT_PROFILE
+  if (typeof s.contextShadow !== 'boolean') s.contextShadow = PROFILE_DEFAULTS.contextShadow
 
   const upd = (patch: Partial<ContextSettings & CompactOptimization>) => {
     set('contextSettings', { ...s, ...patch })
@@ -71,8 +89,11 @@ export default function ContextSettingsTab() {
     : s.compactReminders ? 'recommendations' : 'manual'
 
   const setMode = (m: string) => {
-    if (m === 'automatic') upd({ smartAutoCompact: true })
-    else if (m === 'recommendations') upd({ smartAutoCompact: false, compactReminders: true })
+    if (m === 'automatic') {
+      // Переход в авто не должен утаскивать напоминания из режима «Подсказки»:
+      // в автоматическом режиме они только по отдельному явному opt-in.
+      if (mode !== 'automatic') upd({ smartAutoCompact: true, compactReminders: false })
+    } else if (m === 'recommendations') upd({ smartAutoCompact: false, compactReminders: true })
     else upd({ smartAutoCompact: false, compactReminders: false })
   }
 
@@ -160,6 +181,54 @@ export default function ContextSettingsTab() {
         </div>
       </Group>
 
+      {/* ── Профиль автоконтекста ── */}
+      <Group
+        id="ctx-profile"
+        icon="gauge"
+        title="Профиль автоконтекста"
+        note={CONTEXT_PROFILE_LABELS[s.contextProfile]}
+        right={
+          <ResetButton
+            current={[s.contextProfile, s.contextShadow]}
+            defaultValue={[PROFILE_DEFAULTS.contextProfile, PROFILE_DEFAULTS.contextShadow]}
+            onReset={() => upd({ ...PROFILE_DEFAULTS })}
+          />
+        }
+      >
+        <p className="settings-card-intro">
+          Профиль задаёт размер рабочего бюджета, с которого агент начинает готовить и сжимать контекст.
+          Кольцо и панель контекста показывают активный профиль и его бюджет.
+        </p>
+        <div className="ctx-fields">
+          <div className="ctx-field" data-field-id="ctx-contextProfile">
+            <label>Режим</label>
+            <div className="ctx-profile-segmented">
+              <SegmentedControl
+                layoutKey="ctx-context-profile"
+                value={s.contextProfile}
+                onChange={v => upd({ contextProfile: isContextProfile(v) ? v : DEFAULT_CONTEXT_PROFILE })}
+                options={[
+                  { value: 'economy', label: CONTEXT_PROFILE_LABELS.economy },
+                  { value: 'balanced', label: CONTEXT_PROFILE_LABELS.balanced },
+                  { value: 'maximum', label: CONTEXT_PROFILE_LABELS.maximum },
+                ]}
+              />
+            </div>
+            <span className="ctx-hint ctx-hint--inline">{PROFILE_HINTS[s.contextProfile]}</span>
+          </div>
+        </div>
+        <Field
+          id="ctx-contextShadow"
+          label="Расширенный теневой расчёт (прежние пороги)"
+          description="Оставляет прежние пороги сжатия и прежний хвост — режим сравнения и отката к поведению до профилей. Помогает сверить экономию до перехода на выбранный профиль."
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <Toggle value={s.contextShadow} onChange={v => upd({ contextShadow: v })} />
+            <ResetButton current={s.contextShadow} defaultValue={PROFILE_DEFAULTS.contextShadow} onReset={() => upd({ contextShadow: PROFILE_DEFAULTS.contextShadow })} />
+          </div>
+        </Field>
+      </Group>
+
       {/* ── Умное сжатие контекста ── */}
       <Group
         id="ctx-optimization"
@@ -177,8 +246,8 @@ export default function ContextSettingsTab() {
         <p className="settings-card-intro">
           Большое окно модели (500k–1M) не значит «можно всё хранить»: старые версии файлов,
           уже исправленные ошибки и логи сборок только мешают модели и стоят денег.
-          Агент следит за заполнением контекста и предлагает — или сам делает — сжатие:
-          старая история превращается в резюме.
+          Агент сам следит за заполнением контекста: подготавливает сжатие и сворачивает
+          старую историю в резюме — в рамках выбранного профиля и без постоянных вопросов.
         </p>
         <p className="settings-card-intro ctx-intro-warn">
           Сжатие — это отдельный платный вызов модели, а детали в резюме теряются: точные фрагменты кода,
@@ -205,7 +274,7 @@ export default function ContextSettingsTab() {
         <Field
           id="ctx-compactReminders"
           label="Напоминать о сжатии"
-          description="Подсказка в чате, когда контекст пора чистить. Переключатель независим от режима — работает и при авто-сжатии."
+          description="По умолчанию выключено: при работающем автосжатии карточка в чате не появляется. Включи, только если хочешь видеть напоминания явно. Ручное сжатие (/compact и кнопка в кольце) доступно всегда."
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <Toggle value={s.compactReminders} onChange={v => upd({ compactReminders: v })} />
@@ -217,7 +286,7 @@ export default function ContextSettingsTab() {
           id="ctx-compactThresholds"
           label="Пороги сжатия"
           block
-          description="Адаптивно — считается от окна активной модели: рекомендация на 50% (не позже 220k), лёгкая очистка инструментов без AI — на 70% (не позже 200k), полное сжатие с резюме — на 75% окна, но не ниже прежних min(80%, 500k): на 1M это 750k. Ручной порог «Авто-сжатие» задаёт именно полное сжатие; лёгкая чистка идёт раньше автоматически."
+          description="Адаптивно — считается от окна активной модели и выбранного профиля. Базово (сбалансированный профиль): рекомендация на 50% (не позже 220k), лёгкая очистка инструментов без AI — на 70% (не позже 200k), полное сжатие с резюме — на 75% окна, но не ниже прежних min(80%, 500k): на 1M это 750k. Профиль может сдвигать адаптивные ступени. Ручной порог «Авто-сжатие» задаёт именно полное сжатие; лёгкая чистка идёт раньше автоматически."
         >
           <div className="ctx-threshold">
             <div className="ctx-threshold-head">
@@ -228,7 +297,8 @@ export default function ContextSettingsTab() {
               <span className="ctx-hint ctx-hint--inline">
                 По умолчанию. Автосжатие двухступенчатое: сначала на 70% (не позже 200k) чистятся
                 повторные и устаревшие результаты инструментов — без вызова AI; полное сжатие с
-                резюме включается только на 75% окна. На окне 1M это 200k и 750k.
+                резюме включается только на 75% окна. На окне 1M это 200k и 750k. Выбранный
+                профиль может сдвинуть эти ступени и рабочий бюджет.
               </span>
             ) : (
               <>
@@ -334,6 +404,8 @@ export default function ContextSettingsTab() {
         <p className="settings-card-intro">
           Управляет подсчётом и отображением использования контекста в кольце у поля ввода.
           Кольцо всегда видимо: жёлтый — предупреждение (60–85%), красный — критично (&gt;85%).
+          В подсказке и панели показываются активный профиль, его рабочий бюджет, фактическое
+          использование кэша и доступные данные оптимизации, когда они есть в телеметрии.
           Приоритет — реальные данные от провайдера, fallback — оценка tiktoken.
         </p>
       </Group>

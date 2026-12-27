@@ -65,7 +65,12 @@ import {
   persistTailToolTrimWithSnapshot,
 } from './chatCompaction'
 import { getSystemPrompt } from './chatSystemPrompt'
-import { adaptiveMinSavingsTokens } from '../../core/context/lightCompaction'
+import { adaptiveMinSavingsTokens, previewLightToolCleanup } from '../../core/context/lightCompaction'
+import { decideCleanup, contextBudget } from '../../core/context/contextGovernor'
+import { estimateMessagesTokens, getModelPriceInfo } from '../../core/tokens/usageTracker'
+import { getLastChatCacheUsage } from '../services/usageLedger'
+import { getAssistantsSettings } from '../assistants/bridge'
+import type { ChatMessage } from '../../core/context/contextManager'
 import { readContextStore, measureChatContext } from './chatContextMeasure'
 import {
   abortCompactOperation, acquireCompactSlot, compactRuns, CompactAbortedError,
@@ -664,12 +669,44 @@ export async function runSmartCompactIfDue(
     log('[chat:compact] auto due chatId=%s tokens=%d lightAt=%d autoAt=%d window=%d model=%s',
       chatId, tokens, lightAt, autoAt, measured.contextWindow, measured.modelId)
 
+    const adaptiveFloor = adaptiveMinSavingsTokens(tokens)
+    const assistants = getAssistantsSettings()
+    const preview = previewLightToolCleanup(measured.rawHistory as ChatMessage[], assistants, {
+      calibrationKey: measured.calibration,
+      minSavingsTokens: adaptiveFloor,
+    })
+    const budget = contextBudget(measured.contextWindow, { ...measured.settings, ...ctxSettings })
+    const cache = getLastChatCacheUsage(chatId)
+    const price = getModelPriceInfo(measured.providerId, measured.modelId)
+    const cacheKnown = cache.cacheRead !== undefined || cache.cacheWrite !== undefined
+    const tariffKnown = price?.cacheReadPerM != null
+    const minSavingsTokens = adaptiveFloor
+    if (preview.available) {
+      const index = preview.firstChangeIndex ?? 0
+      const firstChange = estimateMessagesTokens(measured.rawHistory.slice(0, index))
+      const decision = decideCleanup({
+        tokens, saved: preview.totalTokensSaved, firstChange, expectedCalls: 2,
+        cacheRead: cache.cacheRead, cacheWrite: cache.cacheWrite,
+        inputRate: price?.inputPerM, readRate: price?.cacheReadPerM, writeRate: price?.cacheWritePerM,
+        pressure: budget.pressure, hard: budget.hard, minSavings: adaptiveFloor,
+      })
+      const substantial = tokens >= budget.auto && preview.totalTokensSaved >= tokens * 0.35
+        && (!cacheKnown || !tariffKnown)
+      const apply = decision.apply || substantial || ctxSettings.contextShadow
+      log('[chat:compact] auto light decision chatId=%s tokens=%d saved=%d firstChange=%d cacheRead=%s apply=%s reason=%s',
+        chatId, tokens, preview.totalTokensSaved, firstChange, cache.cacheRead ?? 'unknown', apply, decision.reason)
+      if (!apply) {
+        smartSkips.set(chatId, { at: Date.now(), tokens, reason: decision.reason, stage: 'light' })
+        return
+      }
+    }
+
     // ── Ступень 1: лёгкая очистка инструментов (без AI) ────────────────────
-    // Фоновая очистка должна экономить заметно относительно текущего контекста:
-    // персист переписывает старую историю и инвалидирует префиксный кэш.
+    // Персист меняет старый суффикс истории; решение выше учитывает потерю
+    // кэша и стоимость его повторного прогрева.
     const light = await runLightCompact({
       store, chatId, win, trigger: 'auto', measured,
-      minSavingsTokens: adaptiveMinSavingsTokens(tokens),
+      minSavingsTokens,
     })
     if (light.cancelled) {
       // Отмену пользователем не запоминаем: следующий ход попробует снова.
@@ -701,6 +738,28 @@ export async function runSmartCompactIfDue(
     }
 
     // ── Ступень 2: полная smart-компакция ─────────────────────────────────
+    // AI-резюме платное и тоже меняет старый суффикс. При известных тарифах
+    // кэша не платим за перестройку ради экономии, которая не окупится.
+    if (!ctxSettings.contextShadow && tokens < budget.pressure && tokens >= autoAt
+      && cacheKnown && tariffKnown && price) {
+      const expectedSaved = Math.max(0, tokens - budget.target)
+      const firstChange = 0
+      const summaryCost = (expectedSaved * 0.05) * price.outputPerM / 1_000_000
+      const recallCost = 2000 * price.inputPerM / 1_000_000
+      const decision = decideCleanup({
+        tokens, saved: expectedSaved, firstChange, expectedCalls: 2,
+        cacheRead: cache.cacheRead, cacheWrite: cache.cacheWrite,
+        inputRate: price.inputPerM, readRate: price.cacheReadPerM, writeRate: price.cacheWritePerM,
+        summaryCost, recallCost, pressure: budget.pressure, hard: budget.hard,
+        minSavings: Math.max(adaptiveFloor, tokens * 0.25),
+      })
+      log('[chat:compact] auto full decision chatId=%s tokens=%d firstChange=%d cacheRead=%s apply=%s reason=%s',
+        chatId, tokens, firstChange, cache.cacheRead ?? 'unknown', decision.apply, decision.reason)
+      if (!decision.apply) {
+        smartSkips.set(chatId, { at: Date.now(), tokens: afterLight, reason: decision.reason, stage: 'full' })
+        return
+      }
+    }
     // После лёгкой очистки БД изменилась — замер отдаём пересчитать.
     const result = await runChatCompact({
       store, chatId, win, trigger: 'auto', measured: light.stats ? undefined : measured,

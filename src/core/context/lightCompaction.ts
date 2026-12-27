@@ -76,6 +76,8 @@ export interface LightCleanupPreview {
   totalTokensSaved: number
   scannedMessages: number
   byKind: CleanupKindBreakdown
+  /** Индекс первого изменяемого сообщения (для оценки сохранности кэша). */
+  firstChangeIndex?: number
   /** janitor-disabled / nothing-to-clean / little-benefit / no-messages. */
   skipReason?: string
 }
@@ -211,6 +213,7 @@ export function previewLightToolCleanup(
     totalTokensSaved: report.totalTokensSaved,
     scannedMessages: report.scannedMessages,
     byKind: cleanupKindBreakdown(report.actions),
+    firstChangeIndex: report.actions.reduce((min, action) => Math.min(min, ...action.messageIndices), messages.length),
   }
 }
 

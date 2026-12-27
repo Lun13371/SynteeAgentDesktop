@@ -40,6 +40,17 @@ const state = load('src/core/context/assistantState.ts')
 const constitution = load('src/core/context/constitution.ts', { '../../shared/assistants': assistants })
 const { PlanProgress } = load('src/core/context/planProgress.ts')
 const { Agent } = load('src/core/agent/Agent.ts', {
+  '../context/activeContext': { ActiveContext: class {
+    budget() { return { prepare: 40000, light: 60000, auto: 75000, pressure: 89600, target: 100000, tail: 12800, hard: 120000 } }
+    bind() { return {} }
+    prepare() {}
+    observe() {}
+    compact() { return false }
+    allow() { return true }
+    project() { return false }
+    stalled() { return false }
+  } },
+  '../context/projectExperience': { projectToolProfile: () => [] },
   '../context/planProgress': load('src/core/context/planProgress.ts'),
   './toolSchedule': load('src/core/agent/toolSchedule.ts'),
   './subagentBatches': load('src/core/agent/subagentBatches.ts'),
@@ -263,6 +274,9 @@ test('the first ordinary request collapses exact saved tool repetitions at low c
 test('history conversion carries failure, diff and visual protection through Agent.run', async () => {
   const { messageToContextMessages } = load('src/main/ipc/chatContextHelpers.ts', {
     '../../shared/attachmentMarkdown': { stripAttachTokens: text => text }, '../../shared/steer': { STEER_MARKER: '[steer]' },
+    // AI-проекции в этом стенде не используются: конвертер читает оригиналы.
+    './toolProjectionRegistry': { resolveToolProjections: () => undefined },
+    '../../shared/toolProjection': { applyToolProjection: () => null },
     // Политика усечения AI-копии (P1-16): в этом стенде истории короткие,
     // поэтому усечения нет — проверяем сохранность флагов защиты.
     '../../core/context/toolResultPolicy': { truncateToolResultForAi: content => ({ text: content, truncated: false }) },

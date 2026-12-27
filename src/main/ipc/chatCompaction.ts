@@ -2,8 +2,12 @@ import type { BrowserWindow } from 'electron'
 import { v4 as uuid } from 'uuid'
 import { deleteMessageById } from '../../core/db'
 import { getDB } from '../../core/db/handle'
-import type { TrimmedMessageSnapshot } from '../../core/db/compactHistory'
-import { updateMessageToolSteps } from '../../core/db/messages'
+import {
+  applyToolProjection, buildToolProjectionOverrides, projectionOverridesEqual,
+  toolStepsSourceHash, type StoredToolProjection, type ToolProjectionOverride,
+  type ToolProjectionRollbackSnapshot,
+} from '../../shared/toolProjection'
+import { readToolProjection, saveToolProjection } from './toolProjectionStore'
 import { IPC_EVENTS } from '../../shared/constants'
 import type { Message } from '../../shared/types'
 import type { ChatMessage } from '../../core/context/contextManager'
@@ -329,9 +333,10 @@ export function applyToolTrimToSteps(
 }
 
 /**
- * P2-23: то же для `iterations` — UI при наличии итераций показывает ИХ, а не
- * tool_steps. Без синхронизации лента продолжала показывать полный результат,
- * хотя модель уже получала свёрнутый.
+ * Исторический helper синхронизации `iterations` (P2-23). С переходом на
+ * отдельную AI-проекцию персист больше не переписывает iterations: UI всегда
+ * видит полные оригиналы, а оптимизированную версию получает только модель.
+ * Функция оставлена экспортируемой для обратной совместимости тестов.
  */
 export function applyToolTrimToIterations(
   iterations: NonNullable<Message['iterations']>,
@@ -393,40 +398,69 @@ function planToolTrims(tailMessages: ChatMessage[], liveMessages: Message[]): Pl
   return planned
 }
 
+/** План AI-проекции для одного Message (оригиналы не меняются). */
+interface PlannedProjectionUpdate {
+  sourceHash: string
+  overrides: ToolProjectionOverride[]
+}
+
+function planProjectionUpdate(row: Message, trimByCallId: Map<string, string>): PlannedProjectionUpdate | null {
+  const original = row.toolSteps
+  if (!Array.isArray(original) || original.length === 0) return null
+  const keys = toolResultKeys(original)
+  const overrides = buildToolProjectionOverrides(original, trimByCallId, keys)
+  if (overrides.length === 0) return null
+  const sourceHash = toolStepsSourceHash(row.chatId, row.id, original)
+  // Проверяем, что проекция действительно безопасно ложится на оригинал
+  // (только content существующих tool_result, без подмены структуры).
+  const probe: StoredToolProjection = {
+    messageId: row.id, chatId: row.chatId, sourceHash, overrides,
+    operationId: '', updatedAt: 0,
+  }
+  if (!applyToolProjection(row, probe)) return null
+  return { sourceHash, overrides }
+}
+
+function sameAsStoredProjection(existing: StoredToolProjection | null, row: Message, update: PlannedProjectionUpdate): boolean {
+  return !!existing
+    && existing.chatId === row.chatId
+    && existing.sourceHash === update.sourceHash
+    && projectionOverridesEqual(existing.overrides, update.overrides)
+}
+
 /**
- * Сколько Message реально изменится, если применить очистку. Нужно, чтобы не
- * отчитаться об очистке (и не поставить плашку), когда правки не оседают в БД.
+ * Сколько Message реально получит новую AI-проекцию, если применить очистку.
+ * Нужно, чтобы не отчитаться об очистке (и не поставить плашку), когда правки
+ * не оседают в БД.
  */
 export function countPersistedTrims(tailMessages: ChatMessage[], liveMessages: Message[]): number {
   let count = 0
   for (const planned of planToolTrims(tailMessages, liveMessages)) {
-    const cloned = JSON.parse(JSON.stringify(planned.row.toolSteps)) as NonNullable<Message['toolSteps']>
-    const keys = toolResultKeys(cloned)
-    if (applyToolTrimToSteps(cloned, planned.trimByCallId, keys)) count++
+    const update = planProjectionUpdate(planned.row, planned.trimByCallId)
+    if (!update) continue
+    const existing = readToolProjection(planned.msgId)
+    if (sameAsStoredProjection(existing, planned.row, update)) continue
+    count++
   }
   return count
 }
 
 /**
- * Персистентный трим tail'а: переписывает tool_steps tail-Message'ей в БД.
+ * Персистентный трим tail'а для AI: пишет ОТДЕЛЬНУЮ AI-проекцию, не меняя
+ * messages.tool_steps и messages.iterations. UI/экспорт/recall всегда видят
+ * полные оригиналы; AI при пересборке истории (buildContextHistory) получает
+ * оптимизированную версию. Проекция хранит только замены content у
+ * существующих tool_result и привязана хешем к исходным tool_steps — при
+ * правке оригинала она автоматически игнорируется (fallback на оригинал).
  *
- * In-memory трим в applyRollingWindowAsync живёт только в текущем запросе:
- * следующий chat:send пересобирает историю из БД (getMessagesAfterLatestCompact
- * → messageToContextMessages) и вернул бы полный вес мега-хода — кольцо
- * осциллировало бы, как у джанитора до persistHistoryCompression. Поэтому
- * ужатые содержимые tool-результатов записываются обратно в tool_steps:
- * меняется ТОЛЬКО content шагов tool_result (пары call→result, thinking,
- * todo, imagePaths не трогаются — провайдерная валидация не ломается).
- *
- * Вызывать ВНУТРИ транзакции setChatSummary + saveMessage(divider): saveMessage
- * дёргает saved-callback → invalidateHistoryCache → следующий запрос перечитает
- * уже ужатые шаги. Возвращает кол-во обновлённых Message.
+ * Снимок `previous` в возвращаемых snapshots позволяет откатить проекцию к
+ * состоянию до операции. Вызывать ВНУТРИ транзакции сжатия.
  */
 export interface PersistedTailTrim {
-  /** Сколько Message обновлено. */
+  /** Сколько Message получило новую AI-проекцию. */
   count: number
-  /** Снимок прежних значений — для отката сжатия (chat_compact_history). */
-  snapshots: TrimmedMessageSnapshot[]
+  /** Снимок проекций ДО операции — для отката (chat_compact_history). */
+  snapshots: ToolProjectionRollbackSnapshot[]
 }
 
 export function persistTailToolTrim(tailMessages: ChatMessage[], liveMessages: Message[]): number {
@@ -434,38 +468,42 @@ export function persistTailToolTrim(tailMessages: ChatMessage[], liveMessages: M
 }
 
 /**
- * То же, что persistTailToolTrim, но возвращает снимки прежних tool_steps —
- * без них откат сжатия не мог бы вернуть ужатые tool-результаты обратно.
+ * То же, что persistTailToolTrim, но возвращает снимки прежних проекций —
+ * без них откат сжатия не мог бы вернуть предыдущую AI-версию. Оригиналы
+ * сообщений (включая iterations) не мутируются и не копируются в снимок.
  *
  * `synthesizedContent` (суффикс `[History: …]` у старых analyze_image,
- * синтетический «нет результата» у битой итерации) в БД НЕ пишется: это
- * текст, дорисованный рендерером истории, а не реальный tool-результат.
- * Раньше он затирал оригинал в tool_steps и дублировался при каждом
- * повторном сжатии.
+ * синтетический «нет результата» у битой итерации) в проекцию НЕ пишется:
+ * это текст, дорисованный рендерером истории, а не реальный tool-результат.
  */
 export function persistTailToolTrimWithSnapshot(tailMessages: ChatMessage[], liveMessages: Message[]): PersistedTailTrim {
-  const snapshots: TrimmedMessageSnapshot[] = []
+  const operationId = uuid()
+  const now = Date.now()
+  const snapshots: ToolProjectionRollbackSnapshot[] = []
   for (const planned of planToolTrims(tailMessages, liveMessages)) {
     const { msgId, row, trimByCallId } = planned
-    // Клонируем: rows — объекты из кэша getMessagesCached, мутация затронула
-    // бы других потребителей кэша.
-    const cloned = JSON.parse(JSON.stringify(row.toolSteps)) as NonNullable<Message['toolSteps']>
-    const keys = toolResultKeys(cloned)
-    const changedSteps = applyToolTrimToSteps(cloned, trimByCallId, keys)
-    const clonedIterations = row.iterations
-      ? JSON.parse(JSON.stringify(row.iterations)) as NonNullable<Message['iterations']>
-      : null
-    const changedIters = clonedIterations
-      ? applyToolTrimToIterations(clonedIterations, trimByCallId, keys)
-      : false
-    if (!changedSteps && !changedIters) continue
-    // Снимок делаем ДО записи: это единственная копия оригиналов.
+    const update = planProjectionUpdate(row, trimByCallId)
+    if (!update) continue
+    const stored = readToolProjection(msgId)
+    const existing = stored && stored.chatId === row.chatId ? stored : null
+    if (sameAsStoredProjection(existing, row, update)) continue
+    const projection: StoredToolProjection = {
+      messageId: row.id,
+      chatId: row.chatId,
+      sourceHash: update.sourceHash,
+      overrides: update.overrides,
+      operationId,
+      updatedAt: now,
+    }
+    saveToolProjection(projection)
     snapshots.push({
+      kind: 'tool-projection',
       id: msgId,
-      toolSteps: JSON.parse(JSON.stringify(row.toolSteps)),
-      iterations: row.iterations ? JSON.parse(JSON.stringify(row.iterations)) : null,
+      chatId: row.chatId,
+      appliedOperationId: operationId,
+      sourceHash: update.sourceHash,
+      previous: existing,
     })
-    updateMessageToolSteps(msgId, cloned, (clonedIterations ?? row.iterations) as Message['iterations'])
   }
   return { count: snapshots.length, snapshots }
 }

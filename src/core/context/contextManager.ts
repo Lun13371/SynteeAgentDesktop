@@ -17,6 +17,7 @@ import {
   carryOverUserConstraints, checkSummaryQuality, clipPreservingEdges, fitSummaryToBudgetAsync,
   summaryBudgetTokens,
 } from './summaryQuality'
+import { contextBudget, normalizeContextProfile, type ContextProfile } from './contextGovernor'
 
 // ─── ПОЛУЧЕНИЕ contextWindow ОТ АКТИВНОЙ МОДЕЛИ ──────────────────────────────
 // Единый источник истины — делегируем в ModelContextLimits
@@ -118,12 +119,18 @@ export interface ContextSettings {
   compactRecommendTokens: number
   /**
    * Порог ПОЛНОЙ авто-компакции (AI-резюме), токены.
-   * 0 = авто: 75% окна, но не ниже прежних min(80% окна, 500k) — на 1M это 750k,
-   * на 200k — 160k. Лёгкая очистка инструментов (без AI) идёт раньше — на
-   * lightAt = min(70%, 200k), и только если она не сняла давление, запускается
-   * полное сжатие.
+   * 0 = авто по профилю контекста: на 1M balanced это 200k, economy ниже,
+   * maximum близок к прежним 750k. Лёгкая очистка инструментов (без AI) идёт
+   * раньше — на lightAt, и только если она не сняла давление, запускается
+   * полное сжатие. Валидное ручное значение (>0) важнее профиля.
    */
   compactAutoTokens: number
+  /** Профиль локального бюджета контекста. По умолчанию balanced. */
+  contextProfile?: ContextProfile
+  /** Вернуть прежнее поведение порогов и хвоста (сравнение/откат). */
+  contextShadow?: boolean
+  /** Run-local optional builtins hidden from the first request; never persisted. */
+  deferredBuiltins?: string[]
 }
 
 export const DEFAULT_CONTEXT_SETTINGS: ContextSettings = {
@@ -143,64 +150,48 @@ export const DEFAULT_CONTEXT_SETTINGS: ContextSettings = {
   compactReminders: true,
   showCompactResult: true,
   compactRelevance: true,
-  compactRecommendTokens: 0,   // 0 = авто: min(50% окна, 220k)
-  compactAutoTokens: 0,        // 0 = авто: 75% окна (без абсолютного потолка)
+  compactRecommendTokens: 0,   // 0 = авто: prepare профиля (balanced на 1M — 100k)
+  compactAutoTokens: 0,        // 0 = авто: auto профиля (balanced на 1M — 200k)
+  contextProfile: 'balanced',
+  contextShadow: false,
 }
 
 export function getContextSettings(input: Record<string, unknown> | Partial<ContextSettings>): ContextSettings {
   const rec = input as Record<string, unknown>
-  const saved = ('toolTruncEnabled' in rec || 'rollingEnabled' in rec || 'tokenCounterEnabled' in rec || 'deferredMcpTools' in rec)
+  const saved = ('toolTruncEnabled' in rec || 'rollingEnabled' in rec || 'tokenCounterEnabled' in rec || 'deferredMcpTools' in rec
+    || 'contextProfile' in rec || 'contextShadow' in rec)
     ? rec as Partial<ContextSettings>
     : (rec['contextSettings'] ?? {}) as Partial<ContextSettings>
-  return { ...DEFAULT_CONTEXT_SETTINGS, ...saved }
+  const merged = { ...DEFAULT_CONTEXT_SETTINGS, ...saved }
+  return {
+    ...merged,
+    contextProfile: normalizeContextProfile(saved.contextProfile ?? DEFAULT_CONTEXT_SETTINGS.contextProfile),
+    contextShadow: typeof saved.contextShadow === 'boolean' ? saved.contextShadow : DEFAULT_CONTEXT_SETTINGS.contextShadow,
+  }
 }
 
 // ─── Пороги сжатия ───────────────────────────────────────────────────────────
-// Четыре ступени относительно окна модели:
-//   recommend — «пора подумать о сжатии»:    min(50% окна, 220k)
-//   repeat    — «напомнить ещё раз»:         min(60% окна, 280k)
-//   light     — лёгкая очистка инструментов: min(70% окна, 200k)
-//   auto      — полная smart-компакция (AI): 75% окна (без потолка)
+// Единый локальный бюджет — contextBudget() из contextGovernor.ts. Профили:
+//   economy  — ниже balanced, чтобы реже подходить к пределу;
+//   balanced — на 1M: prepare 100k, light 140k, auto 200k, pressure 280k,
+//              target 90k (включая системные), tail 50k;
+//   maximum  — близко к прежней политике (на 1M auto ~720k).
+// На меньших окнах бюджеты пропорционально уменьшаются, на больших — не
+// растут выше якорей 1M. Ручные compactRecommendTokens / compactAutoTokens
+// (валидные >0) не игнорируются, а ограничиваются окном; 0/мусор → авто.
 //
-// Двухступенчатость: на light контекст чистится БЕЗ вызова суммаризатора
-// (повторы, перечитывания, устаревшие тяжёлые tool-результаты → резюме в
-// архиве), и только если после этого контекст всё ещё выше auto, запускается
-// полная smart-компакция с резюме.
-//
-// У полной ступени абсолютного потолка НЕТ: она считается от окна модели —
-// 75% окна (на 1M это 750k, на 1.05M — 787.5k), но НЕ НИЖЕ прежней ступени
-// min(80% окна, 500k). Так на больших окнах полное сжатие приходит позже
-// (раньше кап 500k срабатывал, когда модель с 1M ещё спокойно работала), а
-// на малых окнах порог не снижается. Напоминания (220k / 280k) и тихая чистка
-// (200k) остаются с потолками — они про «пора обратить внимание», а не про
-// объём окна.
-// Переопределения пользователя (compactRecommendTokens / compactAutoTokens,
-// 0 = авто) валидируются: нечисловые/отрицательные → авто, слишком большие →
-// clamp по окну. Ступени сжатия упорядочены light < auto, напоминания —
-// recommend < repeat; жёсткой связки «repeat < light» больше нет (см. ниже).
-//
-// Почему потолки напоминаний подняты (было 150k / 180k): «пол» контекста
-// после сжатия — системный промпт + схемы инструментов + резюме + свежий
-// хвост — это те же ~150-160k. Порог рекомендации оказывался НИЖЕ пола,
-// поэтому карточка «Контекст заполнен» возвращалась сразу после каждого
-// сжатия, хотя освобождать было нечего. Теперь на 1M-окне рекомендация
-// начинается с 220k (20%), а тихая бесплатная чистка инструментов остаётся
-// на 200k — то есть отрабатывает РАНЬШЕ карточки, как и должна.
-const COMPACT_RECOMMEND_PCT = 50
-const COMPACT_RECOMMEND_CAP = 220_000
-const COMPACT_REPEAT_PCT = 60
-const COMPACT_REPEAT_CAP = 280_000
-const COMPACT_LIGHT_PCT = 70
-const COMPACT_LIGHT_CAP = 200_000
-const COMPACT_AUTO_PCT = 75
-/** Прежняя ступень полного сжатия: порог не опускаем ниже неё (малые окна). */
-const COMPACT_AUTO_LEGACY_PCT = 80
-const COMPACT_AUTO_LEGACY_CAP = 500_000
+// getCompactThresholds — адаптер под прежний контракт main/renderer:
+//   recommendAt = budget.prepare  («пора готовиться», напоминание);
+//   repeatAt    = budget.pressure (настойчивое напоминание, высокое давление);
+//   lightAt     = budget.light    (лёгкая очистка без вызова AI);
+//   autoAt      = budget.auto     (полная smart-компакция, если окупается).
+// contextShadow === true возвращает прежние ступени и прежний хвост:
+// на 1M это 220k / 280k / 200k / 750k и tail 100k.
 
 export interface CompactThresholds {
   /** Порог, после которого пользователю показывается напоминание. */
   recommendAt: number
-  /** Порог повторного напоминания (настойчивее). */
+  /** Порог повторного/настойчивого напоминания (высокое давление). */
   repeatAt: number
   /** Порог лёгкой очистки инструментов (janitor, без вызова AI). */
   lightAt: number
@@ -212,38 +203,18 @@ export function getCompactThresholds(
   windowTokens: number,
   settings: Partial<ContextSettings> = {},
 ): CompactThresholds {
-  const window = Number.isFinite(windowTokens) && windowTokens > 0 ? Math.floor(windowTokens) : 128_000
-  const base = (pct: number, cap = Number.POSITIVE_INFINITY): number => Math.max(1, Math.min(Math.floor(window * pct / 100), cap))
-  // Валидированное переопределение: 0 / NaN / <0 / мусор → авто-значение.
-  const pick = (override: unknown, auto: number): number => {
-    const n = typeof override === 'number' && Number.isFinite(override) && override > 0 ? Math.floor(override) : auto
-    return Math.max(1, Math.min(n, window))
+  const budget = contextBudget(windowTokens, {
+    contextProfile: settings.contextProfile,
+    compactAutoTokens: settings.compactAutoTokens,
+    compactRecommendTokens: settings.compactRecommendTokens,
+    contextShadow: settings.contextShadow,
+  })
+  return {
+    recommendAt: budget.prepare,
+    repeatAt: budget.pressure,
+    lightAt: budget.light,
+    autoAt: budget.auto,
   }
-
-  let recommendAt = pick(settings.compactRecommendTokens, base(COMPACT_RECOMMEND_PCT, COMPACT_RECOMMEND_CAP))
-  // Полная ступень: 75% окна, но не ниже прежнего min(80% окна, 500k) —
-  // на малых окнах порог не снижается, на больших растёт вместе с окном.
-  const autoAt = pick(
-    settings.compactAutoTokens,
-    Math.max(base(COMPACT_AUTO_LEGACY_PCT, COMPACT_AUTO_LEGACY_CAP), base(COMPACT_AUTO_PCT)),
-  )
-  const gap = window >= 4 ? 1 : 0
-  // Ступени втискиваются сверху вниз: light всегда < auto, recommend < repeat.
-  // Ручной порог auto ниже авто-значения не ломает порядок — он просто сдвигает
-  // младшие ступени вниз (как и раньше).
-  const below = (value: number, upper: number): number => Math.max(1, Math.min(value, upper - gap))
-  const lightAt = below(base(COMPACT_LIGHT_PCT, COMPACT_LIGHT_CAP), autoAt)
-  // Напоминание (repeat) НЕ обязано быть ниже тихой чистки инструментов: на
-  // больших окнах (500k+) бесплатная чистка успевает отработать раньше, чем
-  // вообще появляется карточка, — это правильный порядок «сначала бесплатно,
-  // потом спрашиваем». Связка «repeat < light» оставлена только для случая,
-  // когда repeat и так ниже light (малые окна и ручные пороги) — иначе она
-  // загоняла repeat под light и роняла recommend на «пол» контекста.
-  const repeatBase = below(base(COMPACT_REPEAT_PCT, COMPACT_REPEAT_CAP), autoAt)
-  const repeatAt = repeatBase > lightAt ? repeatBase : below(repeatBase, lightAt)
-  recommendAt = below(recommendAt, repeatAt)
-
-  return { recommendAt, repeatAt, lightAt, autoAt }
 }
 
 // ─── 1. TOOL RESULT TRUNCATION ───────────────────────────────────────────────
@@ -907,7 +878,9 @@ async function generateCheckedSummary(
 /** Smart-компакция. Вызывается только при compactMode==='smart'. */
 async function applySmartCompaction(
   messages: ChatMessage[],
-  settings: Pick<ContextSettings, 'contextLimitTokens'> & Partial<Pick<ContextSettings, 'compactRelevance'>>,
+  settings: Pick<ContextSettings, 'contextLimitTokens'> & Partial<Pick<ContextSettings,
+    'compactRelevance' | 'contextProfile' | 'contextShadow' | 'compactAutoTokens' | 'compactRecommendTokens'
+  >>,
   segments: ChatMessage[][],
   summaryFn?: (systemPrompt: string, userContent: string) => Promise<string>,
   prevSummary?: string,
@@ -917,8 +890,9 @@ async function applySmartCompaction(
     ({ messages, compressed: false, removedCount: 0, summaryAdded: false, skipReason })
 
   const limitTokens = settings.contextLimitTokens
-  // Бюджет свежего хвоста тот же, что токен-кап обычного tail: 10% окна (min 3000).
-  const tailBudget = Math.max(3000, Math.floor(limitTokens * TAIL_MAX_TOKENS_PCT / 100))
+  // Бюджет свежего хвоста — из единого бюджета профиля (contextShadow
+  // сохраняет прежний 10% окна, min 3000). На 1M balanced это 50k.
+  const tailBudget = contextBudget(limitTokens, settings).tail
   const tailStart = await selectSmartTailStart(segments, tailBudget)
 
   // ── Мега-ход (P2) ────────────────────────────────────────────────────────
@@ -1020,7 +994,9 @@ async function applySmartCompaction(
 export async function applyRollingWindowAsync(
   messages: ChatMessage[],
   settings: Pick<ContextSettings, 'rollingKeepFirst' | 'rollingKeepLast' | 'rollingTriggerPct' | 'contextLimitTokens'>
-    & Partial<Pick<ContextSettings, 'compactRelevance'>>,
+    & Partial<Pick<ContextSettings,
+      'compactRelevance' | 'contextProfile' | 'contextShadow' | 'compactAutoTokens' | 'compactRecommendTokens'
+    >>,
   summaryFn?: (systemPrompt: string, userContent: string) => Promise<string>,
   prevSummary?: string,
   forceCompress?: boolean,

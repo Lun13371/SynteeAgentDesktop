@@ -13,6 +13,8 @@ import { validateOrchestration, type OrchestrationIssueText } from '../../../uti
 import type { ContextInfo } from '../../../hooks/useContextCounter'
 import { useUIStore } from '../../../store/ui.store'
 import { useSettingsStore } from '../../../store/settings.store'
+import { readCompactPrefs } from '../../../utils/compactThresholds'
+import { resolveActiveContextBudget } from '../../../utils/contextBudget'
 import { useChatStore } from '../../../store/chat.store'
 import { tabActions } from '../../../store/tabs.store'
 import { playSendSound, playSteerSound } from '../../../utils/sounds'
@@ -1226,6 +1228,12 @@ function ChatInput({
   const micBusy = voice.modelLoading && !voiceActive && !liveText.trim() && !isGenerating
   // language — 'ru' (default) | 'en'. Selects localized toggle labels.
   const lang = useSettingsStore(s => (s.settings['language'] as 'ru' | 'en') ?? 'ru')
+  // Активный бюджет считается в core (профиль + пороги + теневой расчёт),
+  // чтобы кольцо не расходилось с main. Пока окно модели не известно — null,
+  // и интерфейс не рисует выдуманные числа.
+  const contextSettingsRaw = useSettingsStore(s => s.settings.contextSettings)
+  const compactPrefs = readCompactPrefs(contextSettingsRaw)
+  const ringContextBudget = resolveActiveContextBudget(contextInfo?.limit ?? 0, compactPrefs)
 
   // Breadcrumb пути рабочей директории: показываем последние 2 сегмента
   // с разделителем, если путь длиннее — добавляем многоточие спереди.
@@ -1462,6 +1470,7 @@ function ChatInput({
           {showContextRing && !isIncognito && (
             <ContextRing
               info={contextInfo ?? null}
+              contextBudget={ringContextBudget}
               compactSessionStats={compactSessionStats}
               cleanupPreview={cleanupPreview}
               chatId={chatId}

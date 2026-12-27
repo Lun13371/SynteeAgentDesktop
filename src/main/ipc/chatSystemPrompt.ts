@@ -22,6 +22,8 @@ import { readProjectContextFiles } from '../../core/prompts/projectInstructions'
 import { resolveActive } from '../services/protectedVarsStore'
 import { getSkillManager } from '../../core/skills/skillManager'
 import { collectExtensionCatalog } from './extensionTools'
+import { buildContextAutoRecall } from './contextAutoRecall'
+import { formatProjectExperience } from '../../core/context/projectExperience'
 
 import { getPluginManager } from '../../core/plugins/pluginManager'
 import { perfPhase, perfPhaseAsync } from '../../core/performanceDiagnostics'
@@ -142,6 +144,8 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
           const card = formatProjectTaskBriefing(task, true)
           memoryContext = `${memoryContext ? memoryContext + '\n\n' : ''}[Продолжение задачи проекта]\n${card}`
         }
+        const experience = formatProjectExperience(promptProjectId, 600)
+        if (experience) memoryContext = `${memoryContext ? memoryContext + '\n\n' : ''}${experience}`
       } catch { /* таблица задач может быть недоступна — не блокируем промпт */ }
     }
     workingMemory = includeMemory && memorySettings.chat
@@ -313,6 +317,27 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
       : undefined
 
     let systemPrompt = perfPhase('chat.system_prompt.build', () => buildSystemPrompt({ userName, memoryContext: sources.memory ? memoryContext : '', projectMap: projectMapInfo, workingMemory: sources.memory ? mergedWorkingMemory : '', compactionSummary: summary, customSystemPrompt: sources.instructions ? customSystemPrompt : undefined, workdir, projectContext: sources.projectFiles ? projectContext : undefined, projectInstructions: includedFiles, activeSkills, activePlugins, oneShotSkill, globalSkillsDir, globalPluginsDir, browserMode: promptBrowserMode, imageMode: promptImageMode, maxParallelSubAgents: (store.get('agentSettings', DEFAULT_AGENT_SETTINGS) as AgentSettings)?.maxParallelSubAgents, pluginContext: sources.projectFiles ? pluginContext : [], pluginSections: sources.instructions ? pluginSections : [], protectedVars, unavailableTools, memoryEnabled: getMemorySettings().enabled, globalMemoryEnabled: getGlobalMemoryEnabled(), goal: goalInfo, query, extensionCatalog }))
+
+    // Автовосстановление прошлых решений: только при явном вопросе о прошлом,
+    // только этот чат и с гейтами инкогнито/памяти/источников. Блок добавляется
+    // в конец динамического хвоста (после CACHE_BREAK), статичный префикс не
+    // меняется. Ошибка/недоступность БД = пустой блок.
+    if (!isIncognito && !inspection && chatId && query) {
+      const autoRecall = withRetrySync('autoRecall', () => {
+        let userDataPath = ''
+        try { userDataPath = app.getPath('userData') } catch { return '' }
+        return buildContextAutoRecall({
+          chatId,
+          query,
+          userDataPath,
+          incognito: !!isIncognito,
+          memoryEnabled: memorySettings.enabled,
+          sources: { memory: contextPrefs.sources.memory, history: contextPrefs.sources.history, tools: contextPrefs.sources.tools },
+          excludeSummary: summary,
+        })
+      }, '')
+      if (autoRecall) systemPrompt = `${systemPrompt}\n\n${autoRecall}`
+    }
 
     // Хук prompt:before-build — последняя точка вмешательства плагинов
     // в system prompt (modify → новый текст).

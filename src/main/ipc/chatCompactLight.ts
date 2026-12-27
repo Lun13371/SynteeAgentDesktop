@@ -10,9 +10,10 @@
  *     резюме + запись в recall-архиве (`[recall:id]`).
  *
  * Что персистится (иначе следующий запрос пересобрал бы полный вес):
- *   1. ужатые tool-результаты → `messages.tool_steps` (снимок прежних
- *      значений пишется в chat_compact_history — откат работает так же,
- *      как у полной компакции);
+ *   1. AI-проекция ужатых tool-результатов → отдельная таблица
+ *      message_tool_projections (оригиналы tool_steps/iterations в messages
+ *      не меняются — UI и откат всегда видят полные тексты); снимок прежних
+ *      проекций пишется в chat_compact_history;
  *   2. recall-архив → `assistants-state/<chatId>.json` (воркер подхватывает
  *      его на старте, `[recall:id]` переживает перезапуск).
  *
@@ -41,6 +42,7 @@ import { buildContextUsagePayload } from '../../shared/contextUsage'
 import { forgetContextUsage, rememberContextUsage } from './contextUsageCache'
 import { getChatCost } from '../services/usageLedger'
 import { countToolCalls } from './chatContextHelpers'
+import { hydrateArchiveOriginals } from './toolOriginalIndex'
 import {
   acquireCompactSlot, compactRuns, emitOperationState, isCompactAbortError,
   releaseCompactSlot, setCompactPhase, type CompactOperation,
@@ -173,6 +175,10 @@ export async function runLightCompact(opts: ChatCompactOptions): Promise<ChatCom
     }
 
     const db = getDB()
+    // Recall-архив обязан хранить полные оригиналы, даже если запись
+    // построена по уже спроецированной (сжатой) истории. Оригиналы лежат в
+    // messages.tool_steps и не переписываются этой очисткой.
+    cleanup.archive = hydrateArchiveOriginals(cleanup.archive, measured.liveMessages)
     // Плашка в ленте — тот же разделитель, что у полной компакции, но с
     // args='light': границу live-истории она НЕ двигает (см. getMessagesAfterCompact),
     // зато показывает статистику и умеет откатываться.
@@ -213,13 +219,14 @@ export async function runLightCompact(opts: ChatCompactOptions): Promise<ChatCom
     }
 
     const tx = db.transaction(() => {
-      // 1) Ужатые tool-результаты → tool_steps (снимок прежних значений —
-      //    для отката). Без этого следующий запрос пересобрал бы полный вес.
+      // 1) AI-проекция ужатых tool-результатов → message_tool_projections
+      //    (снимок прежних проекций — для отката). Оригинальные tool_steps и
+      //    iterations в messages не переписываются.
       const trim = persistTailToolTrimWithSnapshot(cleanup.messages, measured.liveMessages)
       if (trim.count === 0) return trim
       // 2) Плашка в ленту (saveMessage дёргает invalidateHistoryCache).
       saveMessage(divider)
-      // 3) Снимок для отката: резюме не менялось, менялись только tool_steps
+      // 3) Снимок для отката: резюме не менялось, менялись только проекции
       //    (+ какие записи архива добавились — для отката архива).
       recordCompactHistory({
         id: `light:${uuid()}`,
@@ -252,8 +259,8 @@ export async function runLightCompact(opts: ChatCompactOptions): Promise<ChatCom
       }
     }
 
-    // Кэш истории держит tool_steps старого вида — сбрасываем, иначе
-    // следующий замер/запрос снова увидел бы полный вес.
+    // Кэш истории держит старые AI-проекции — сбрасываем, иначе следующий
+    // замер/запрос снова увидел бы полный вес.
     invalidateHistoryCache(chatId)
     clearChatLastUsage(chatId)
     forgetContextUsage(chatId)

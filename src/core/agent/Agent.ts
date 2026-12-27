@@ -20,6 +20,8 @@ import {
   getHardLimitTokens, getHardLimitTargetTokens,
 } from '../context/contextManager'
 import type { ChatMessage } from '../context/contextManager'
+import { ActiveContext } from '../context/activeContext'
+import { projectToolProfile } from '../context/projectExperience'
 import { calibrationKey, computeRequestContextSnapshot, type UsageSnapshot } from '../tokens/usageTracker'
 import { MAX_TOOL_TIMEOUT_MS, MAX_RUN_COMMAND_TIMEOUT_MS, MAX_MEDIA_TOOL_TIMEOUT_MS } from '../ai/shared'
 import { getSubagentRole } from '../../shared/subagent-roles'
@@ -735,6 +737,12 @@ export class Agent {
       this.undoStack = this.undoStack.slice(-50)
     }
     const ctxSettings = getContextSettings(this.store.get('contextSettings') as Partial<import('../context/contextManager').ContextSettings> ?? {})
+    if (this.projectId && ctxSettings.deferredMcpTools !== false && !ctxSettings.contextShadow) {
+      try {
+        const profile = projectToolProfile(this.projectId)
+        if (profile.length) ctxSettings.deferredBuiltins = profile
+      } catch { /* Fresh/headless session: keep the complete permitted tool set. */ }
+    }
     const activeSchemas = (toolSchemas ?? [...TOOL_SCHEMAS]) as unknown as Array<{
       type: 'function'; function: { name: string; description?: string; parameters?: { type?: string; required?: string[]; properties?: Record<string, unknown> } }
     }>
@@ -767,7 +775,7 @@ export class Agent {
         },
       })
     }
-    const mcpDiscovery = new DeferredMcpTools(activeSchemas, options?.deferredMcpTools !== false && ctxSettings.deferredMcpTools !== false)
+    const mcpDiscovery = new DeferredMcpTools(activeSchemas, options?.deferredMcpTools !== false && ctxSettings.deferredMcpTools !== false, ctxSettings.deferredBuiltins)
     mcpDiscovery.restoreSelections(messages, activeSchemas)
     const scope = this.persistAssistantState && this.userDataPath && this.chatId && this.messageId
       ? { userDataPath: this.userDataPath, chatId: this.chatId, messageId: this.messageId } : undefined
@@ -893,6 +901,7 @@ export class Agent {
     const runCallbacks = callbacks
     const planProgress = new PlanProgress()
     const injectedAdvice = new Set<AgentMessage>()
+    const activeContext = new ActiveContext(ctxSettings, this.janitor)
     callbacks = {
       ...runCallbacks,
       onTodoUpdate: items => {
@@ -1066,16 +1075,27 @@ export class Agent {
       const requestModel = phaseModel ?? assignedModel
       const realContextWindow = getModelContextWindow(contextStore, this.role, phaseModel)
       const contextCalibration = calibrationKey(requestModel?.providerId, requestModel?.modelId)
-      const hardLimitTokens = getHardLimitTokens(realContextWindow)
-      const hardLimitTargetTokens = getHardLimitTargetTokens(realContextWindow)
-      const requestContext = computeRequestContextSnapshot(messages, realContextWindow, roundSchemas, contextCalibration)
-      const calibratedTokens = requestContext.estimated
-      // Порог относительно окна модели: 1M → 30%, 500k → 60%, 256k → 70%,
-      // <256k → 80%. Ступень 1 (порог) — лёгкий дедуп, ступень 2 (+15%) —
-      // глубокое сжатие с резюме. Отдельного «Economist» больше нет: это
-      // ровно решение Janitor'а «когда и насколько глубоко сжимать».
+      const requestBudget = activeContext.budget(realContextWindow)
+      const hardLimitTokens = ctxSettings.contextShadow
+        ? getHardLimitTokens(realContextWindow) : requestBudget.hard
+      const hardLimitTargetTokens = ctxSettings.contextShadow
+        ? getHardLimitTargetTokens(realContextWindow) : requestBudget.target
+      let requestContext = computeRequestContextSnapshot(messages, realContextWindow, roundSchemas, contextCalibration)
+      let calibratedTokens = requestContext.estimated
+      const requestKey = `${requestModel?.providerId ?? ''}:${requestModel?.modelId ?? ''}:${roundSchemas.length}`
+      const contextRound = activeContext.bind(messages, requestContext, roundSchemas, requestKey, requestModel, EFFECTIVE_MAX_STEPS - step)
+      const activeArchive = this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled
+      if (activeArchive && !ctxSettings.contextShadow
+        && activeContext.compact(contextRound, this.assistantsSettings.janitorMinSavingsTokens ?? 0)) {
+        this.reinjectConstitution(messages)
+        this.markCacheAnchor(messages)
+        this.persistStateNow(messages)
+        callbacks.onStep({ type: 'janitor', content: 'Контекст оптимизирован · история доступна через recall_context.' })
+        requestContext = computeRequestContextSnapshot(messages, realContextWindow, roundSchemas, contextCalibration)
+        calibratedTokens = requestContext.estimated
+      }
       const ecoFrac = realContextWindow >= 1_000_000 ? 0.3 : realContextWindow >= 500_000 ? 0.6 : realContextWindow >= 256_000 ? 0.7 : 0.8
-      const ecoThreshold = realContextWindow * ecoFrac
+      const ecoThreshold = ctxSettings.contextShadow ? realContextWindow * ecoFrac : requestBudget.pressure
       const contextPressure = calibratedTokens > ecoThreshold
       const stage = calibratedTokens > ecoThreshold * 1.15 ? 2 : contextPressure ? 1 : 0
       if (stage > this.ecoStage) this.forceJanitorMode = stage === 2 ? 'deep' : 'light'
@@ -1119,8 +1139,12 @@ export class Agent {
       if (this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled && janitorDue) {
         const report = this.janitor.scan(messages as ChatMessage[], this.janitorRoundCounter, scanMode, tailOverride, contextCalibration)
         log('[Agent] janitor scan round=%s mode=%s actions=%d saved=%d enabled=%s', this.janitorRoundCounter, scanMode, report.actions.length, report.totalTokensSaved, this.assistantsSettings.enabled)
-        // J2: не применяем микро-компакции — они инвалидируют кэш чаще, чем экономят.
-        if (report.actions.length > 0 && report.totalTokensSaved >= this.assistantsSettings.janitorMinSavingsTokens) {
+        const firstJanitorIndex = report.actions.reduce((min, action) =>
+          Math.min(min, ...action.messageIndices), messages.length)
+        const janitorRound = activeContext.bind(messages, requestContext, roundSchemas, requestKey, requestModel, EFFECTIVE_MAX_STEPS - step)
+        if (report.actions.length > 0 && report.totalTokensSaved >= this.assistantsSettings.janitorMinSavingsTokens
+          && (ctxSettings.contextShadow || activeContext.allow(janitorRound, report.totalTokensSaved, firstJanitorIndex,
+            this.assistantsSettings.janitorMinSavingsTokens ?? 300, 'janitor'))) {
           // Снапшот ДО скана уже посчитан в этом раунде — второй раз не считаем.
           this.applyJanitorReport(messages, report, callbacks, roundSchemas, requestContext, contextCalibration, requestModel)
         } else {
@@ -1201,6 +1225,7 @@ export class Agent {
         const streamPhaseAnswer = !orchestration
         // Match provider tokenization against the complete request, including tools.
         const trackUsage = (promptTokens: number, completionTokens: number, cacheRead?: number, cacheWrite?: number) => {
+          activeContext.observe(requestKey, cacheRead, cacheWrite)
           if (goalRuntime) goalRuntime.addTokens(promptTokens + completionTokens)
           // Атрибуция расхода по модели-роли внутри рана.
           if (orchestration && phaseModel) orchestration.recordUsage(phaseModel, promptTokens, completionTokens)
@@ -1212,6 +1237,7 @@ export class Agent {
         // читается из кеша, и по полной цене идёт только новый tool-результат.
         // Раньше якорь ставился лишь после janitor/overflow, поэтому обычный
         // ран платил полную цену за историю на каждом раунде.
+        if (activeArchive) activeContext.prepare(activeContext.bind(messages, requestContext, roundSchemas, requestKey, requestModel, EFFECTIVE_MAX_STEPS - step))
         this.markCacheAnchor(messages)
         let response!: Awaited<ReturnType<typeof this.client.chatWithTools>>
         try {
@@ -2512,6 +2538,13 @@ export class Agent {
               ? [...r.imageParts, { type: 'text' as const, text: r.contentForAI }]
               : r?.contentForAI ?? (signal?.aborted ? 'Tool call cancelled.' : 'Tool call did not produce a result.'),
           })
+        }
+
+        if (activeArchive && activeContext.project(normalizedCalls, resultMap, requestContext)) {
+          this.persistStateNow(messages)
+        }
+        if (!goalRuntime && !signal?.aborted && activeArchive && activeContext.stalled(normalizedCalls, resultMap)) {
+          messages.push({ role: 'user', content: 'The same failure repeated without a successful edit. Stop retrying unchanged. Inspect the current failure or change approach; preserve what already works.' })
         }
 
         if (!signal?.aborted && this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled) {

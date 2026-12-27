@@ -248,8 +248,9 @@ test('main: /compact light делегируется до захвата слот
   assert.match(run, /const \{ lightAt, autoAt \} = getCompactThresholds/)
   assert.match(run, /const light = await runLightCompact\(\{\s*store, chatId, win, trigger: 'auto', measured,/)
   // Фоновая очистка стартует только при заметной экономии относительно объёма.
-  assert.match(run, /minSavingsTokens: adaptiveMinSavingsTokens\(tokens\)/)
-  assert.match(run, /if \(afterLight < autoAt\) \{/)
+  assert.match(run, /const minSavingsTokens = adaptiveFloor/)
+  assert.match(run, /decideCleanup\(\{/)
+  assert.match(run, /const afterLight = light\.stats\?\.tokensAfter \?\? tokens/)
   assert.match(run, /measured: light\.stats \? undefined : measured/)
   // Кулдаун различает ступени: отказ лёгкой очистки не откладывает полную
   // компакцию, когда контекст уже выше autoAt.

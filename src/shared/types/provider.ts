@@ -70,6 +70,9 @@ export interface ModelMeta {
   contextWindow: number    // в токенах
   inputPrice?: number      // $ за 1M input токенов
   outputPrice?: number     // $ за 1M output токенов
+  // Опциональные тарифы кэша от gateway (только если он их реально отдал).
+  cacheReadPrice?: number  // $ за 1M прочитанных из кэша токенов
+  cacheWritePrice?: number // $ за 1M записанных в кэш токенов
   speed: ModelSpeed
   capabilities: ModelCapability[]
   /** Raw catalog/provider modalities. Undefined = legacy metadata; [] = explicitly none.

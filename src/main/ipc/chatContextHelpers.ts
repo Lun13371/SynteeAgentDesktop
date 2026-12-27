@@ -3,6 +3,8 @@ import type { ChatMessage } from '../../core/context/contextManager'
 import { truncateToolResultForAi } from '../../core/context/toolResultPolicy'
 import { stripAttachTokens } from '../../shared/attachmentMarkdown'
 import { STEER_MARKER } from '../../shared/steer'
+import { applyToolProjection, type StoredToolProjection } from '../../shared/toolProjection'
+import { resolveToolProjections } from './toolProjectionRegistry'
 
 /**
  * Как пересобирать историю для AI-запроса.
@@ -14,6 +16,26 @@ import { STEER_MARKER } from '../../shared/steer'
 export interface BuildContextHistoryOptions {
   toolTruncEnabled?: boolean
   toolMaxChars?: number
+  /**
+   * Явные AI-проекции tool-результатов (по Message.id). Обычно не задаются:
+   * конвертер сам берёт сохранённые проекции через зарегистрированный
+   * загрузчик. Оригинальные tool_steps/iterations при этом не меняются.
+   */
+  toolProjections?: ReadonlyMap<string, StoredToolProjection | null>
+}
+
+function resolveMessageToolSteps(message: Message, options: BuildContextHistoryOptions) {
+  const original = message.toolSteps ?? []
+  if (!original.length) return original
+  if (options.toolProjections) {
+    const projection = options.toolProjections.get(message.id)
+    if (!projection) return original
+    return applyToolProjection(message, projection) ?? original
+  }
+  const resolved = resolveToolProjections([message])
+  const projection = resolved?.get(message.id) ?? null
+  if (!projection) return original
+  return applyToolProjection(message, projection) ?? original
 }
 
 /**
@@ -71,7 +93,10 @@ export function formatReplyQuote(replyTo: ReplyTarget[]): string {
  * UI PlanCard читает planData из БД напрямую, эта функция его не затрагивает.
  */
 export function messageToContextMessages(message: Message, includeTodo = true, options: BuildContextHistoryOptions = {}): ChatMessage[] {
-  const steps = message.toolSteps ?? []
+  // AI-проекция — отдельная оптимизированная копия tool-результатов. Оригинал
+  // Message (UI/откат/recall) не мутируется; при устаревшей или повреждённой
+  // проекции applyToolProjection возвращает null → используется оригинал.
+  const steps = resolveMessageToolSteps(message, options)
   const todo = includeTodo ? message.todo : undefined
 
   // Нет toolSteps — обычное текстовое сообщение
@@ -361,8 +386,13 @@ export function buildContextHistory(messages: Message[], options: BuildContextHi
     if (message.role === 'assistant' && Array.isArray(message.todo)) break
     latestTodo--
   }
+  // Один батч-запрос проекций на всю историю, а не по запросу на Message.
+  const resolvedProjections = options.toolProjections ?? resolveToolProjections(messages)
+  const effectiveOptions = resolvedProjections
+    ? { ...options, toolProjections: resolvedProjections }
+    : options
   return messages.flatMap((message, index) =>
-    messageToContextMessages(message, index === latestTodo, options)
+    messageToContextMessages(message, index === latestTodo, effectiveOptions)
       // sourceRole — роль РЕАЛЬНОГО Message из БД. Один Message может
       // развернуться в несколько ChatMessage (tool-раунды, §steer-реплики
       // с ролью 'user', todo-маркеры), поэтому по `role` нельзя понять,

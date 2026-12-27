@@ -419,6 +419,9 @@ export interface JanitorArchiveEntry {
   originalMessages: ChatMessage[]
   summary: string
   ts: number
+  /** Projection was persisted explicitly for the model, not merely discovered by
+   * Janitor. Reapply even inside the recent-tail exclusion after a worker restart. */
+  projected?: boolean
 }
 
 /** Индекс живых сообщений для проверки достижимости архивных записей. */
@@ -482,10 +485,28 @@ export interface ArchiveReclaimReport {
   keptRecent: number
 }
 
+export interface ArchiveCapacity {
+  entries: number
+  chars: number
+  maxEntries: number
+  maxChars: number
+}
+
 interface PlannedReplacement {
   callId: string | undefined
   original: string
   anchors: Array<{ index: number; callId: string | undefined; content: string }>
+}
+
+function sameArchiveOriginal(a: JanitorArchiveEntry, b: JanitorArchiveEntry): boolean {
+  if (a.originalMessages.length !== b.originalMessages.length) return false
+  return a.originalMessages.every((original, index) => {
+    const other = b.originalMessages[index]
+    return original?.role === other?.role
+      && original?.tool_call_id === other?.tool_call_id
+      && original?.content === other?.content
+      && (original?.name ?? '') === (other?.name ?? '')
+  })
 }
 
 /**
@@ -531,6 +552,16 @@ export class Janitor {
   updateSettings(settings: AssistantsSettings): void {
     if (JSON.stringify(settings) !== JSON.stringify(this.settings)) this.lastScanState = null
     this.settings = settings
+  }
+
+  /** Включена ли оптимизация контекста в текущих настройках. */
+  isActive(): boolean {
+    return this.settings?.enabled !== false && this.settings?.janitorEnabled !== false
+  }
+
+  /** Настроенный свежий хвост (в ходах) — его сегменты не трогаем. */
+  getProtocolTailSteps(): number {
+    return Math.max(1, this.settings?.janitorTailSteps ?? 10)
   }
 
   shouldScan(currentRound: number, messages?: ChatMessage[], mode: 'light' | 'deep' = 'deep', tailStepsOverride?: number, force = false): boolean {
@@ -928,6 +959,96 @@ export class Janitor {
     return this.archiveChars
   }
 
+  /** Снимок лимитов и занятого места — для чистой подготовки сегментов. */
+  getArchiveCapacity(): ArchiveCapacity {
+    return {
+      entries: this.archive.size,
+      chars: this.archiveChars,
+      maxEntries: MAX_JANITOR_ARCHIVE_ENTRIES,
+      maxChars: MAX_JANITOR_ARCHIVE_CHARS,
+    }
+  }
+
+  /** Найти уже сохранённый оригинал по точной привязке (role + callId + content + name). */
+  findArchiveEntryForOriginal(original: ChatMessage): JanitorArchiveEntry | undefined {
+    if (!original || typeof original.content !== 'string') return undefined
+    for (const entry of this.archive.values()) {
+      if (entry.originalMessages.length !== 1) continue
+      const stored = entry.originalMessages[0]
+      if (stored?.role === original.role && stored.tool_call_id === original.tool_call_id
+        && stored.content === original.content && (stored.name ?? '') === (original.name ?? '')) return entry
+    }
+    return undefined
+  }
+
+  /** Проверка атомарной фиксации набора записей без изменения архива. */
+  canCommitArchiveEntries(entries: JanitorArchiveEntry[]): boolean {
+    const { normalized, extraChars } = this.normalizeArchiveBatch(entries)
+    if (!normalized) return false
+    return this.archive.size + normalized.length <= MAX_JANITOR_ARCHIVE_ENTRIES
+      && this.archiveChars + extraChars <= MAX_JANITOR_ARCHIVE_CHARS
+  }
+
+  /**
+   * Атомарно фиксирует подготовленные записи архива. Повторная запись с тем же
+   * id и тем же оригиналом идемпотентна; тот же id с другим оригиналом
+   * отклоняется, чтобы recall никогда не вернул чужой контент.
+   * liveMessages нужны только для безопасного освобождения недостижимых
+   * записей, если место закончилось между подготовкой и commit().
+   */
+  commitArchiveEntries(entries: JanitorArchiveEntry[], liveMessages?: ChatMessage[]): boolean {
+    const first = this.normalizeArchiveBatch(entries)
+    if (!first.normalized) return false
+    let normalized = first.normalized
+    let extraChars = first.extraChars
+    if (this.archive.size + normalized.length > MAX_JANITOR_ARCHIVE_ENTRIES
+      || this.archiveChars + extraChars > MAX_JANITOR_ARCHIVE_CHARS) {
+      if (!liveMessages?.length) return false
+      this.reclaimArchive(liveMessages)
+      const retry = this.normalizeArchiveBatch(entries)
+      if (!retry.normalized) return false
+      normalized = retry.normalized
+      extraChars = retry.extraChars
+      if (this.archive.size + normalized.length > MAX_JANITOR_ARCHIVE_ENTRIES
+        || this.archiveChars + extraChars > MAX_JANITOR_ARCHIVE_CHARS) return false
+    }
+    for (const entry of normalized) {
+      this.commitArchiveEntry(entry)
+      const match = /^jan-(\d+)-/.exec(entry.id)
+      if (match) this.archiveCounter = Math.max(this.archiveCounter, Number(match[1]))
+    }
+    return true
+  }
+
+  private normalizeArchiveBatch(entries: JanitorArchiveEntry[]): { normalized: JanitorArchiveEntry[] | null; extraChars: number } {
+    if (!Array.isArray(entries)) return { normalized: null, extraChars: 0 }
+    const normalized: JanitorArchiveEntry[] = []
+    const seen = new Set<string>()
+    let extraChars = 0
+    for (const entry of entries) {
+      if (!entry || typeof entry.id !== 'string' || !entry.id.trim()
+        || !Array.isArray(entry.originalMessages) || entry.originalMessages.length === 0
+        || typeof entry.summary !== 'string' || !entry.summary.includes(`[recall:${entry.id}]`)) {
+        return { normalized: null, extraChars: 0 }
+      }
+      if (entry.originalMessages.some(message => !message || message.role !== 'tool'
+        || typeof message.tool_call_id !== 'string' || !message.tool_call_id
+        || typeof message.content !== 'string')) {
+        return { normalized: null, extraChars: 0 }
+      }
+      const existing = this.archive.get(entry.id)
+      if (existing) {
+        if (!sameArchiveOriginal(existing, entry)) return { normalized: null, extraChars: 0 }
+        continue
+      }
+      if (seen.has(entry.id)) continue
+      seen.add(entry.id)
+      normalized.push(entry)
+      extraChars += this.entryChars(entry)
+    }
+    return { normalized, extraChars }
+  }
+
   /**
    * Освобождает место в архиве, не порождая битых `[recall:id]`.
    *
@@ -993,17 +1114,29 @@ export class Janitor {
     if (boundary === 0) return 0
     const byCall = new Map<string, JanitorArchiveEntry[]>()
     for (const entry of this.archive.values()) {
+      // Only unambiguous one-original records are restored in place. Multi-original
+      // segments must never be applied to a single accidentally matching message.
+      if (entry.originalMessages.length !== 1) continue
       const original = entry.originalMessages[0]
-      if (!original?.tool_call_id || !entry.summary.includes(`[recall:${entry.id}]`)) continue
+      if (!original || original.role !== 'tool' || typeof original.content !== 'string'
+        || !original.tool_call_id || !entry.summary.includes(`[recall:${entry.id}]`)) continue
       const candidates = byCall.get(original.tool_call_id)
       if (candidates) candidates.push(entry)
       else byCall.set(original.tool_call_id, [entry])
     }
     let restored = 0
-    for (let i = 0; i < boundary; i++) {
+    for (let i = 0; i < messages.length; i++) {
       const message = messages[i]
-      if (message.role !== 'tool' || !message.tool_call_id || isProtectedResult(message) || this.anchors.has(message)) continue
-      const entry = byCall.get(message.tool_call_id)?.find(candidate => candidate.originalMessages[0].content === message.content)
+      if (message?.role !== 'tool' || !message.tool_call_id || typeof message.content !== 'string'
+        || isProtectedResult(message) || this.anchors.has(message)
+        || message.content.startsWith(JANITOR_MARKER) || message.content.includes('[recall:')) continue
+      const entry = byCall.get(message.tool_call_id)?.find(candidate => {
+        if (i >= boundary && candidate.projected !== true) return false
+        const original = candidate.originalMessages[0]
+        return original.role === message.role && original.content === message.content
+          && (original.name ?? '') === (message.name ?? '')
+          && candidate.summary.includes(`[recall:${candidate.id}]`)
+      })
       if (!entry) continue
       messages[i] = { ...message, content: entry.summary, janitorCollapsed: true }
       restored++

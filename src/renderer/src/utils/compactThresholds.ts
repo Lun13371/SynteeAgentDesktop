@@ -12,6 +12,20 @@
 import { getCompactThresholds as coreGetCompactThresholds } from '../../../core/context/contextManager'
 import type { CleanupPreview } from '../../../shared/compactPreview'
 
+export type ContextProfile = 'economy' | 'balanced' | 'maximum'
+
+export const DEFAULT_CONTEXT_PROFILE: ContextProfile = 'balanced'
+
+export const CONTEXT_PROFILE_LABELS: Record<ContextProfile, string> = {
+  economy: 'Экономный',
+  balanced: 'Сбалансированный',
+  maximum: 'Максимальный контекст',
+}
+
+export function isContextProfile(value: unknown): value is ContextProfile {
+  return value === 'economy' || value === 'balanced' || value === 'maximum'
+}
+
 export interface CompactPrefsSource {
   smartAutoCompact?: boolean
   compactReminders?: boolean
@@ -19,6 +33,8 @@ export interface CompactPrefsSource {
   compactRelevance?: boolean
   compactRecommendTokens?: number
   compactAutoTokens?: number
+  contextProfile?: ContextProfile | string
+  contextShadow?: boolean
 }
 
 export interface ResolvedCompactPrefs {
@@ -30,6 +46,8 @@ export interface ResolvedCompactPrefs {
   compactRecommendTokens: number
   /** 0 — порог выводится из окна модели. */
   compactAutoTokens: number
+  contextProfile: ContextProfile
+  contextShadow: boolean
 }
 
 export interface CompactThresholds {
@@ -45,11 +63,15 @@ export interface CompactThresholds {
 
 export const DEFAULT_COMPACT_PREFS: ResolvedCompactPrefs = {
   smartAutoCompact: true,
-  compactReminders: true,
+  // Напоминания в чате — только по явному включению. При работающем
+  // smartAutoCompact пользователь не должен видеть постоянную карточку.
+  compactReminders: false,
   showCompactResult: true,
   compactRelevance: true,
   compactRecommendTokens: 0,
   compactAutoTokens: 0,
+  contextProfile: DEFAULT_CONTEXT_PROFILE,
+  contextShadow: false,
 }
 
 function boolOr(value: unknown, fallback: boolean): boolean {
@@ -63,13 +85,24 @@ function numOr(value: unknown, fallback: number): number {
 /** Резолвит настройки сжатия из сырого `settings.contextSettings`. */
 export function readCompactPrefs(raw: unknown): ResolvedCompactPrefs {
   const rec = (raw && typeof raw === 'object' ? raw : {}) as CompactPrefsSource
+  // Старые настройки сохранялись полным объектом с дефолтом
+  // compactReminders: true. После появления профиля (contextProfile) это уже
+  // не явный opt-in: при работающем auto напоминания не показываем, пока
+  // пользователь осознанно не включит их в новой версии.
+  const legacyAutoReminders = rec.smartAutoCompact === true
+    && rec.compactReminders === true
+    && !('contextProfile' in rec)
   return {
     smartAutoCompact: boolOr(rec.smartAutoCompact, DEFAULT_COMPACT_PREFS.smartAutoCompact),
-    compactReminders: boolOr(rec.compactReminders, DEFAULT_COMPACT_PREFS.compactReminders),
+    compactReminders: legacyAutoReminders
+      ? false
+      : boolOr(rec.compactReminders, DEFAULT_COMPACT_PREFS.compactReminders),
     showCompactResult: boolOr(rec.showCompactResult, DEFAULT_COMPACT_PREFS.showCompactResult),
     compactRelevance: boolOr(rec.compactRelevance, DEFAULT_COMPACT_PREFS.compactRelevance),
     compactRecommendTokens: numOr(rec.compactRecommendTokens, DEFAULT_COMPACT_PREFS.compactRecommendTokens),
     compactAutoTokens: numOr(rec.compactAutoTokens, DEFAULT_COMPACT_PREFS.compactAutoTokens),
+    contextProfile: isContextProfile(rec.contextProfile) ? rec.contextProfile : DEFAULT_CONTEXT_PROFILE,
+    contextShadow: boolOr(rec.contextShadow, DEFAULT_COMPACT_PREFS.contextShadow),
   }
 }
 

@@ -7,11 +7,14 @@ import ContextManager from '../ContextManager/ContextManager'
 import { chatColumnRight } from '../../../utils/popupAnchor'
 import { useSettingsStore } from '../../../store/settings.store'
 import { getCompactThresholds, readCompactPrefs, suggestCompact } from '../../../utils/compactThresholds'
+import type { ContextBudgetView } from '../../../utils/contextBudget'
 import { COMPACT_PHASE_LABELS } from '../../../../../shared/compactState'
 import './ContextRing.css'
 
 interface ContextRingProps {
   info: ContextInfo | null
+  /** Активный бюджет из core/context/contextGovernor; null — окно ещё не известно. */
+  contextBudget?: ContextBudgetView | null
   compactSessionStats?: { count: number; totalTokensSaved: number }
   /** Предпросмотр лёгкой очистки (chat:compactPreview): есть ли что чистить. */
   cleanupPreview?: import('../../../../../shared/compactPreview').CleanupPreview | null
@@ -50,9 +53,16 @@ const PANEL_MIN_HEIGHT = 160
 /** Зазор до кольца и отступ от краёв окна. */
 const PANEL_GAP = 8
 const PANEL_EDGE = 16
+const TOOLTIP_HALF_MAX = 160
+
+const PROFILE_LABELS: Record<string, string> = {
+  economy: 'Экономный',
+  balanced: 'Сбалансированный',
+  maximum: 'Максимальный контекст',
+}
 
 export default function ContextRing({
-  info, compactSessionStats, cleanupPreview, chatId, goal, onCompact,
+  info, contextBudget, compactSessionStats, cleanupPreview, chatId, goal, onCompact,
   onCompactCancel, compactActive, compactPhase, compactTrigger,
 }: ContextRingProps) {
   const [panelOpen, setPanelOpen] = useState(false)
@@ -83,13 +93,40 @@ export default function ContextRing({
   // cleanupPreview добавляет второй факт: есть ли реально что чистить.
   const compactSuggestion = suggestCompact(totalTokens, thresholds, cleanupPreview)
 
-  // Кэш: отдельный показатель, в разбивку по частям запроса не входит —
-  // кэшируется весь промпт целиком.
-  const cacheRead = info?.breakdown?.cacheReadTokens ?? 0
-  const cacheWrite = info?.breakdown?.cacheWriteTokens ?? 0
+  // Профиль и активный бюджет (из core/context/contextGovernor через ChatInput).
+  // Значения не выдумываем: null означает «окно модели ещё не известно».
+  const profile = typeof compactPrefs.contextProfile === 'string' ? compactPrefs.contextProfile : 'balanced'
+  const profileLabel = PROFILE_LABELS[profile] ?? PROFILE_LABELS.balanced
+  const budget = contextBudget && contextBudget.target > 0 ? contextBudget : null
+  const budgetTarget = budget?.target ?? 0
+  // В авторежиме без явного opt-in панель не должна подталкивать вручную:
+  // показываем путь до автосжатия, а не «пора сжимать».
+  const silentAuto = compactPrefs.smartAutoCompact && !compactPrefs.compactReminders
+
+  // Кэш: фактическое использование из телеметрии, в разбивку по частям
+  // запроса не входит — кэшируется весь промпт целиком. Отличаем «реально
+  // нулевой кэш» (поля пришли) от «телеметрии нет» (полей нет вовсе).
+  const cacheReadRaw = info?.breakdown?.cacheReadTokens
+  const cacheWriteRaw = info?.breakdown?.cacheWriteTokens
+  const hasCacheTelemetry = typeof cacheReadRaw === 'number' || typeof cacheWriteRaw === 'number'
+  const cacheRead = typeof cacheReadRaw === 'number' && Number.isFinite(cacheReadRaw) && cacheReadRaw > 0 ? cacheReadRaw : 0
+  const cacheWrite = typeof cacheWriteRaw === 'number' && Number.isFinite(cacheWriteRaw) && cacheWriteRaw > 0 ? cacheWriteRaw : 0
   const cacheShare = cacheRead > 0
     ? Math.min(100, Math.round((cacheRead / Math.max(1, info?.total ?? 0)) * 100))
     : 0
+
+  // Данные оптимизации — только из реальной телеметрии (preview инструментов
+  // и статистика уже прошедших сжатий). Пустые значения не показываем.
+  const optimizationLines: string[] = []
+  if (cleanupPreview?.janitorEnabled && cleanupPreview.available) {
+    const saved = cleanupPreview.estimatedSavings > 0 ? ` · ≈${formatNum(cleanupPreview.estimatedSavings)} tok` : ''
+    optimizationLines.push(`Очистка: ${cleanupPreview.actions} действий${saved}`)
+  } else if (cleanupPreview?.lastCleanup) {
+    optimizationLines.push(`Очистка: −${formatNum(cleanupPreview.lastCleanup.saved)} tok`)
+  }
+  if (compactSessionStats && compactSessionStats.count > 0) {
+    optimizationLines.push(`Сжатий: ${compactSessionStats.count} · −${formatNum(compactSessionStats.totalTokensSaved)} tok`)
+  }
 
   // Сегменты полосы заполнения: только НЕпересекающиеся части запроса.
   // Результаты инструментов, протокол и кэш уже лежат внутри истории и
@@ -165,7 +202,12 @@ export default function ContextRing({
   const handleMouseEnter = () => {
     if (panelOpen || !ringRef.current) return
     const rect = ringRef.current.getBoundingClientRect()
-    setTooltipPos({ x: rect.left + rect.width / 2, y: rect.top })
+    const center = rect.left + rect.width / 2
+    // Тултип центрирован под кольцом (translateX(-50%)); не даём ему уехать
+    // за края окна на узкой ширине.
+    const half = Math.min(TOOLTIP_HALF_MAX, Math.max(0, (window.innerWidth - PANEL_EDGE * 2) / 2))
+    const x = Math.max(PANEL_EDGE + half, Math.min(center, window.innerWidth - PANEL_EDGE - half))
+    setTooltipPos({ x, y: rect.top })
   }
 
   const handleMouseLeave = () => setTooltipPos(null)
@@ -193,6 +235,10 @@ export default function ContextRing({
       <button
         ref={ringRef}
         className={`ctx-ring-btn${info?.warning ? ' ctx-ring-warn' : ''}${info?.critical ? ' ctx-ring-crit' : ''}`}
+        data-context-profile={profile}
+        aria-label={info
+          ? `Контекст: ${percent.toFixed(1)}%, ${profileLabel}${budgetTarget > 0 ? `, бюджет ${formatNum(budgetTarget)} tok` : ''}${hasCacheTelemetry ? `, кэш ${cacheShare}%` : ''}`
+          : 'Контекст'}
         onClick={() => { setTooltipPos(null); if (!info && chatId) { setManagerChatId(chatId); return }; if (panelOpen) setPanelOpen(false); else openPanel() }}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
@@ -217,11 +263,26 @@ export default function ContextRing({
       {tooltipPos && info && createPortal(
         <div
           className="ctx-tooltip"
-          style={{ left: tooltipPos.x, top: tooltipPos.y - 40 }}
+          style={{ left: tooltipPos.x, top: tooltipPos.y - 6 }}
         >
-          {info.source === 'real' ? '✓ ' : '≈ '}
-          {formatNum(info.total)} / {formatNum(info.limit)} tok
-          <span className="ctx-tooltip-pct"> {percent.toFixed(1)}%</span>
+          <div className="ctx-tooltip-row">
+            {info.source === 'real' ? '✓ ' : '≈ '}
+            {formatNum(info.total)} / {formatNum(info.limit)} tok
+            <span className="ctx-tooltip-pct"> {percent.toFixed(1)}%</span>
+          </div>
+          <div className="ctx-tooltip-sub">
+            {profileLabel}
+            {budgetTarget > 0 && <> · бюджет {formatNum(budgetTarget)} tok</>}
+            {compactPrefs.contextShadow && <> · теневой расчёт</>}
+          </div>
+          {hasCacheTelemetry && (
+            <div className="ctx-tooltip-sub">
+              Кэш {cacheShare}% · ↓{formatNum(cacheRead)} ↑{formatNum(cacheWrite)} tok
+            </div>
+          )}
+          {optimizationLines.map((line, i) => (
+            <div key={i} className="ctx-tooltip-sub">{line}</div>
+          ))}
         </div>,
         document.body
       )}
@@ -271,6 +332,35 @@ export default function ContextRing({
                       title={`${part.label}: ${formatNum(part.value)} tok`}
                     />
                   ))}
+                </div>
+                <div className="ctx-profile-line">
+                  <span
+                    className="ctx-profile-name"
+                    title={`Профиль автоконтекста: ${profileLabel}. Влияет на то, когда агент готовит и сжимает историю.`}
+                  >
+                    {profileLabel}
+                  </span>
+                  {budget && budgetTarget > 0 && (
+                    <span
+                      className="ctx-profile-budget"
+                      title={[
+                        `Активный рабочий бюджет профиля: ${formatNum(budget.target)} tok`,
+                        `использовано ${Math.round((totalTokens / budgetTarget) * 100)}%`,
+                        budget.hard > 0 ? `жёсткий предел: ${formatNum(budget.hard)} tok` : '',
+                        budget.tail > 0 ? `свежий хвост: ${formatNum(budget.tail)} tok` : '',
+                      ].filter(Boolean).join(' · ')}
+                    >
+                      Бюджет {formatNum(budget.target)} tok
+                    </span>
+                  )}
+                  {compactPrefs.contextShadow && (
+                    <span
+                      className="ctx-profile-shadow"
+                      title="Расширенный теневой расчёт включён: оставлены прежние пороги сжатия и прежний хвост (режим сравнения/отката)"
+                    >
+                      теневой расчёт
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -332,18 +422,18 @@ export default function ContextRing({
                   )}
                 </div>
 
-                {(cacheRead > 0 || cacheWrite > 0) && (
+                {hasCacheTelemetry && (
                   <div
                     className="ctx-cache"
-                    title="Попадания в prompt-кэш провайдера: чтение из кэша дешевле свежих входящих токенов"
+                    title="Фактическое использование prompt-кэша провайдера: чтение из кэша дешевле свежих входящих токенов"
                   >
-                    <span className="ctx-cache-main">⚡ Кэш {cacheShare}%</span>
-                    {cacheRead > 0 && (
+                    <span className="ctx-cache-main">⚡ Кэш {cacheRead > 0 ? `${cacheShare}%` : '0%'}</span>
+                    {typeof cacheReadRaw === 'number' && (
                       <span className="ctx-cache-item" title={`Чтение из кэша: ${formatNum(cacheRead)} tok`}>
                         ↓ {formatNum(cacheRead)}
                       </span>
                     )}
-                    {cacheWrite > 0 && (
+                    {typeof cacheWriteRaw === 'number' && (
                       <span className="ctx-cache-item" title={`Запись в кэш: ${formatNum(cacheWrite)} tok`}>
                         ↑ {formatNum(cacheWrite)}
                       </span>
@@ -378,10 +468,12 @@ export default function ContextRing({
                       <>
                         <div className="ctx-compact-status">
                           {compactCritical
-                            ? 'Порог авто-сжатия достигнут'
-                            : compactRecommended
-                              ? 'Рекомендуем сжать контекст'
-                              : `До рекомендации ${formatNum(tokensToRecommend)} tok`}
+                            ? 'Порог автосжатия достигнут'
+                            : silentAuto && thresholds.autoAt > 0
+                              ? `До автосжатия ${formatNum(Math.max(0, thresholds.autoAt - totalTokens))} tok`
+                              : compactRecommended
+                                ? 'Рекомендуем сжать контекст'
+                                : `До рекомендации ${formatNum(tokensToRecommend)} tok`}
                         </div>
                         <div className="ctx-compact-steps">
                           <div
@@ -391,18 +483,20 @@ export default function ContextRing({
                             <span className="ctx-step-label">Очистка</span>
                             <span className="ctx-step-val">{formatNum(thresholds.lightAt)}</span>
                           </div>
-                          <div
-                            className={`ctx-step${compactRecommended ? ' is-on' : ''}`}
-                            title={`С этого порога появляется ненавязчивое напоминание о сжатии (${formatNum(thresholds.recommendAt)} tok)`}
-                          >
-                            <span className="ctx-step-label">Рекомендация</span>
-                            <span className="ctx-step-val">{formatNum(thresholds.recommendAt)}</span>
-                          </div>
+                          {!silentAuto && (
+                            <div
+                              className={`ctx-step${compactRecommended ? ' is-on' : ''}`}
+                              title={`С этого порога появляется ненавязчивое напоминание о сжатии (${formatNum(thresholds.recommendAt)} tok)`}
+                            >
+                              <span className="ctx-step-label">Напоминание</span>
+                              <span className="ctx-step-val">{formatNum(thresholds.recommendAt)}</span>
+                            </div>
+                          )}
                           <div
                             className={`ctx-step ctx-step--crit${compactCritical ? ' is-on' : ''}`}
                             title={`С этого порога включается полное сжатие: старая история уходит в резюме, свежий хвост остаётся дословно (${formatNum(thresholds.autoAt)} tok)`}
                           >
-                            <span className="ctx-step-label">Полное</span>
+                            <span className="ctx-step-label">{silentAuto ? 'Авто' : 'Полное'}</span>
                             <span className="ctx-step-val">{formatNum(thresholds.autoAt)}</span>
                           </div>
                         </div>

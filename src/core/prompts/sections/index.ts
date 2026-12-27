@@ -14,7 +14,7 @@ export {
 } from './codeModeSection'
 export { PROJECT_MAP_GUIDANCE } from '../../../shared/codeNavigationGuidance'
 export { buildPlanningInjection, buildAskInjection } from './planningSection'
-export { buildOneShotSkillBlock, buildSkillsBlock } from './skillsSection'
+export { buildOneShotSkillBlock, buildSkillsBlock, buildRelevantSkillsBlock } from './skillsSection'
 export { buildRelevantExtensionsBlock } from './relevantExtensionsSection'
 export { buildExtensionInstallRule, buildInstallPathsReference } from './mcpSection'
 export { buildPluginsBlock } from './pluginsSection'

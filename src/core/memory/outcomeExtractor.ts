@@ -24,6 +24,7 @@ import { saveMemoryItem } from './MemoryStore'
 import { getRecentAgentLogs, type AgentLogEntry } from '../db/memory'
 import { extractJsonFromLlmResponse } from '../ai/llmJson'
 import { getGlobalMemoryEnabled, getMemorySettings } from './globalMemorySettings'
+import { containsSecretLike, learnProjectExperienceFromLogs } from '../context/projectExperience'
 
 // ─── Типы ────────────────────────────────────────────────────────────────────
 
@@ -148,6 +149,8 @@ export async function extractOutcomesFromLogs(
     const title = typeof obj.title === 'string' && obj.title.trim()
       ? obj.title.trim().slice(0, 120)
       : content.slice(0, 80)
+    // Не сохраняем в память уроки, похожие на секреты/токены.
+    if (containsSecretLike(content) || containsSecretLike(title)) continue
     outcomes.push({
       title,
       content,
@@ -189,6 +192,22 @@ export async function extractAndSaveOutcomes(
   const settings = getMemorySettings()
   if (!settings.enabled || !settings.auto) return { extracted: 0 }
   if ((!params.projectId && !getGlobalMemoryEnabled()) || (params.projectId && !settings.project)) return { extracted: 0 }
+
+  // Детерминированное обучение практикам проекта из уже накопленных agent_logs.
+  // Не вызывает LLM и не зависит от throttle ниже: повторный вызов безопасен
+  // (log_id учитывается один раз), привязка проекта проверяется по чату.
+  try {
+    const learned = learnProjectExperienceFromLogs({
+      projectId: params.projectId,
+      chatId: params.chatId,
+    })
+    if (learned.error) {
+      console.warn('[outcomeExtractor] project experience skipped:', learned.error)
+    }
+  } catch (e) {
+    console.warn('[outcomeExtractor] project experience failed:', (e as Error).message)
+  }
+
   const { outcomes, error } = await extractOutcomesFromLogs(store, params.chatId)
   if (error) return { extracted: 0, error }
   if (outcomes.length === 0) return { extracted: 0 }

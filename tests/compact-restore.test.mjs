@@ -65,7 +65,7 @@ function saveRaw(msg) {
   })
 }
 
-test('откат сжатия возвращает резюме, divider и ужатые tool_steps', () => {
+test('откат сжатия возвращает резюме, divider и AI-проекцию, не теряя оригиналы', () => {
   seedChat()
 
   // История ДО сжатия: user → assistant с tool-шагом, который потом ужмёт трим.
@@ -95,8 +95,8 @@ test('откат сжатия возвращает резюме, divider и уж
   const liveMessages = db.getMessages(CHAT)
   const trimmedTail = [{ role: 'tool', content: 'ужатый результат', tool_call_id: 'call-1', messageId: 'm-assist' }]
   const trim = persistTailToolTrimWithSnapshot(trimmedTail, liveMessages)
-  assert.equal(trim.count, 1, 'трим tail`а переписал tool_steps')
-  assert.equal(trim.snapshots.length, 1, 'снимок прежних tool_steps сохранён')
+  assert.equal(trim.count, 1, 'трим tail`а создал AI-проекцию')
+  assert.equal(trim.snapshots.length, 1, 'снимок прежней проекции сохранён')
 
   db.recordCompactHistory({
     id: divider.id,
@@ -113,9 +113,13 @@ test('откат сжатия возвращает резюме, divider и уж
   db.setChatSummary(CHAT, 'новое резюме')
   db.saveMessage(divider)
 
-  // Состояние ПОСЛЕ сжатия: резюме новое, tool_steps ужаты, divider есть.
+  // Состояние ПОСЛЕ сжатия: резюме новое, оригиналы в БД целы (UI видит
+  // полный текст), AI-проекция лежит отдельно, divider есть.
   assert.equal(db.getChatSummary(CHAT), 'новое резюме')
-  assert.equal(db.getMessageById('m-assist').toolSteps[1].content, 'ужатый результат')
+  assert.equal(db.getMessageById('m-assist').toolSteps[1].content, originalContent, 'оригинал не переписан')
+  const projection = db.getDB().prepare('SELECT overrides FROM message_tool_projections WHERE message_id = ?').get('m-assist')
+  assert.ok(projection, 'AI-проекция сохранена отдельно')
+  assert.match(String(projection.overrides), /ужатый результат/)
   assert.ok(db.getMessageById('divider-1'))
   assert.equal(db.canRestoreCompact(CHAT, 'divider-1'), true)
   // Live-история ограничена divider`ом: сообщения старше него уже не видны.
@@ -130,7 +134,9 @@ test('откат сжатия возвращает резюме, divider и уж
 
   assert.equal(db.getChatSummary(CHAT), 'старое резюме', 'резюме вернулось к прежнему')
   assert.equal(db.getMessageById('divider-1'), undefined, 'divider удалён')
-  assert.equal(db.getMessageById('m-assist').toolSteps[1].content, originalContent, 'tool_steps восстановлены')
+  assert.equal(db.getMessageById('m-assist').toolSteps[1].content, originalContent, 'оригинал остался полным')
+  const projectionAfter = db.getDB().prepare('SELECT 1 AS ok FROM message_tool_projections WHERE message_id = ?').get('m-assist')
+  assert.equal(projectionAfter, undefined, 'AI-проекция удалена — контекст снова на оригинале')
   // Границы сжатия больше нет — модель снова видит всю историю чата.
   assert.equal(db.getMessagesAfterLatestCompact(CHAT).some(m => m.id === 'm-user'), true)
 

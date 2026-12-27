@@ -364,10 +364,12 @@ test('P2-21/22: у плашки очистки есть обработанные
   assert.match(compaction, /byKind: opts\.byKind/)
 })
 
-test('P2-23: персист сжатия синхронизирует iterations (UI видит то же, что модель)', () => {
+test('P2-23: персист сжатия не переписывает originals/iterations, а хранит AI-проекцию отдельно', () => {
   const compaction = read('src/main/ipc/chatCompaction.ts')
-  assert.match(compaction, /export function applyToolTrimToIterations/)
-  assert.match(compaction, /applyToolTrimToIterations\(clonedIterations, trimByCallId, keys\)/)
+  assert.doesNotMatch(compaction, /updateMessageToolSteps\(/)
+  assert.doesNotMatch(compaction, /applyToolTrimToIterations\(clonedIterations, trimByCallId, keys\)/)
+  assert.match(compaction, /saveToolProjection\(projection\)/)
+  assert.match(compaction, /applyToolProjection\(/)
 })
 
 test('P0-6: шаги без callId получают синтетический id при персисте', () => {
