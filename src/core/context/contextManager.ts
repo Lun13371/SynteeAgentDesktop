@@ -303,6 +303,218 @@ export interface CompressResult {
   skipReason?: string
 }
 
+// ─── Компактные доказательства чтения файлов для суммаризатора ───────────────
+// Раньше read_file/read_files сворачивались в первые 300 символов всего
+// результата: терялись все файлы кроме первого, реальные диапазоны строк и
+// полезные сигнатуры из середины/конца. Теперь разбираем фактический формат
+// fileRead.ts (заголовок + нумерованные строки + хвостовые подсказки) и
+// сохраняем путь, диапазон строк, несколько точных сигнатур из разных частей
+// и подсказку продолжения. Целые файлы не копируем.
+const READ_FILE_EVIDENCE_CHARS = 520
+const READ_FILES_EVIDENCE_CHARS = 1000
+const READ_FILE_MAX_SIGNATURES = 5
+const READ_FILES_MAX_SIGNATURES = 4
+const SIGNATURE_LINE_MAX_CHARS = 110
+
+interface ReadEvidencePart {
+  file: string
+  from: number
+  to: number
+  total: number
+  sigs: string[]
+  hint?: string
+  error?: string
+}
+
+const READ_SIGNATURE_PATTERNS: RegExp[] = [
+  /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?function\s+([\w$]+)/,
+  /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:class|interface|type|enum|namespace)\s+([\w$]+)/,
+  /^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([\w$]+)/,
+  /^(?:pub\s+)?(?:struct|enum|trait|impl)\s+([\w$]+)/,
+  /^func\s+(?:\([^)]*\)\s*)?([\w$]+)/,
+  /^(?:async\s+)?def\s+([\w$]+)/,
+  /^class\s+([\w$]+)/,
+  /^(?:(?:public|private|protected|static|async|readonly|override|get|set)\s+)*([\w$#]+)\s*\([^;]*\)\s*(?::[^={]+)?\{\s*$/,
+  /^(?:export\s+)?(?:const|let|var)\s+([\w$]+)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*(?::[^=>]+)?=>|[A-Za-z_$][\w$]*\s*=>)/,
+]
+const NON_SIGNATURE_WORDS = /^(?:if|for|while|switch|catch|return|else|do|try|await|new|typeof|delete|void|throw|super|this|case|break|continue|yield)$/
+
+function compactEvidenceLine(text: string, limit: number): string {
+  const one = text.replace(/\s+/g, ' ').trim()
+  return one.length > limit ? `${one.slice(0, Math.max(0, limit - 1))}…` : one
+}
+
+/** Равномерная выборка из списка: несколько элементов из разных частей. */
+function pickDistributed<T>(items: T[], max: number): T[] {
+  if (max <= 0) return []
+  if (items.length <= max) return items
+  const out: T[] = []
+  for (let i = 0; i < max; i++) {
+    const idx = Math.round(i * (items.length - 1) / (max - 1))
+    if (!out.includes(items[idx])) out.push(items[idx])
+  }
+  for (let i = 0; out.length < max && i < items.length; i++) {
+    if (!out.includes(items[i])) out.push(items[i])
+  }
+  return out.slice(0, max)
+}
+
+/**
+ * Точные сигнатуры из разных частей диапазона (номер строки + текст как в
+ * файле, только сжатые пробелы). Если объявлений мало — добираем значимые
+ * точные строки, чтобы не потерять содержимое не-кодовых файлов.
+ */
+function extractReadSignatures(numbered: Array<{ n: number; text: string }>, max: number): string[] {
+  if (max <= 0) return []
+  const declarations: Array<{ n: number; text: string }> = []
+  const seen = new Set<string>()
+  for (const line of numbered) {
+    const trimmed = line.text.trim()
+    if (!trimmed) continue
+    let name: string | undefined
+    for (const re of READ_SIGNATURE_PATTERNS) {
+      const m = re.exec(trimmed)
+      if (m) { name = m[1]; break }
+    }
+    if (!name || NON_SIGNATURE_WORDS.test(name)) continue
+    const compact = compactEvidenceLine(trimmed, SIGNATURE_LINE_MAX_CHARS)
+    if (seen.has(compact)) continue
+    seen.add(compact)
+    declarations.push({ n: line.n, text: compact })
+  }
+  const chosen = pickDistributed(declarations, max)
+  if (chosen.length >= max) return chosen.map(s => `${s.n}: ${s.text}`)
+  const useful = numbered.filter(line => {
+    const t = line.text.trim()
+    return t.length >= 8 && !/^[)\]};,]+$/.test(t) && !/^(?:import\b|from\s+['"]|\/\/|\*)/.test(t)
+  })
+  const selected = [...chosen.map(s => s.n)]
+  const supplement: Array<{ n: number; text: string }> = []
+  for (const line of pickDistributed(useful, max * 3)) {
+    if (chosen.length + supplement.length >= max) break
+    if (selected.includes(line.n)) continue
+    const compact = compactEvidenceLine(line.text, SIGNATURE_LINE_MAX_CHARS)
+    if (chosen.some(s => s.text === compact) || supplement.some(s => s.text === compact)) continue
+    supplement.push({ n: line.n, text: compact })
+  }
+  return [...chosen, ...supplement]
+    .sort((a, b) => a.n - b.n)
+    .map(s => `${s.n}: ${s.text}`)
+}
+
+function parseNumberedLines(lines: string[]): Array<{ n: number; text: string }> {
+  const out: Array<{ n: number; text: string }> = []
+  for (const line of lines) {
+    const m = /^(\d+)\|(.*)$/.exec(line)
+    if (m) out.push({ n: Number(m[1]), text: m[2] })
+  }
+  return out
+}
+
+function readContinuationHint(lines: string[]): string | undefined {
+  const joined = lines.join('\n')
+  const offset = /(?:use offset=|continue from line |offset=)(\d+)/.exec(joined)
+  if (offset) return `продолжить: offset=${offset[1]}`
+  if (/truncated|показано|shown \d+ of \d+|\.\.\./.test(joined)) return 'есть обрезка, продолжение — read_file offset/limit'
+  return undefined
+}
+
+/** Разбор реального формата read_file/read_files (см. src/core/tools/fileRead.ts). */
+function parseReadEvidence(toolName: string, content: string): ReadEvidencePart[] {
+  const lines = content.split(/\r?\n/)
+  if (toolName === 'read_file') {
+    const header = lines[0] ?? ''
+    const ranged = /^\[File: ([^\]|]+?)\s*\|\s*Lines (\d+)-(\d+) of (\d+)(?: \| full mode)?\]/.exec(header)
+    const plain = /^\[File: ([^\]|]+?)\s*\|\s*(\d+) lines?\]/.exec(header)
+    const legacy = /\[(?:Файл|File): ([^\]|]+)/.exec(content)
+    if (ranged || plain) {
+      const body = lines.slice(1)
+      const numbered = parseNumberedLines(body)
+      const file = (ranged?.[1] ?? plain?.[1] ?? '?').trim()
+      const from = ranged ? Number(ranged[2]) : (numbered[0]?.n ?? 1)
+      const to = ranged ? Number(ranged[3]) : (numbered.at(-1)?.n ?? (plain ? Number(plain[2]) : from))
+      const total = ranged ? Number(ranged[4]) : (plain ? Number(plain[2]) : to)
+      const hint = readContinuationHint(body.filter(l => !/^\d+\|/.test(l)))
+      return [{ file, from, to, total, sigs: extractReadSignatures(numbered, READ_FILE_MAX_SIGNATURES), hint }]
+    }
+    if (legacy) {
+      // Старый формат без диапазона: путь + точные строки из начала и конца.
+      const body = lines.slice(1).filter(l => l.trim())
+      const numbered = body.map((text, i) => ({ n: i + 1, text }))
+      const sample = [...numbered.slice(0, 3), ...numbered.slice(-3)]
+      return [{
+        file: legacy[1].trim(),
+        from: 1,
+        to: body.length,
+        total: body.length,
+        sigs: extractReadSignatures(pickDistributed(sample, 6), Math.min(3, READ_FILE_MAX_SIGNATURES)),
+        hint: 'диапазон строк неизвестен — уточни read_file',
+      }]
+    }
+    return []
+  }
+  if (toolName === 'read_files') {
+    const parts: ReadEvidencePart[] = []
+    const headerRe = /^=== (.+?) ===\s*$/gm
+    const matches = [...content.matchAll(headerRe)]
+    if (!matches.length) return []
+    for (let i = 0; i < matches.length; i++) {
+      const m = matches[i]
+      const head = m[1].trim()
+      const info = /^(.+?)\s*\|\s*(\d+) lines?$/.exec(head)
+      const file = (info?.[1] ?? head).trim()
+      const declaredTotal = info ? Number(info[2]) : 0
+      const start = (m.index ?? 0) + m[0].length
+      const end = matches[i + 1]?.index ?? content.length
+      const body = content.slice(start, end).split(/\r?\n/).filter((l, idx) => idx > 0 || l.trim() !== '')
+      const numbered = parseNumberedLines(body)
+      const errorLine = body.map(l => l.trim()).find(l => /^\[(?:File not found|Binary file|Read error)/.test(l))
+      if (errorLine) {
+        parts.push({ file, from: 0, to: 0, total: 0, sigs: [], error: compactEvidenceLine(errorLine, 80) })
+        continue
+      }
+      const from = numbered[0]?.n ?? 1
+      const to = numbered.at(-1)?.n ?? declaredTotal
+      const total = declaredTotal || to
+      parts.push({
+        file,
+        from,
+        to,
+        total,
+        sigs: extractReadSignatures(numbered, READ_FILES_MAX_SIGNATURES),
+        hint: readContinuationHint(body.filter(l => !/^\d+\|/.test(l))),
+      })
+    }
+    return parts
+  }
+  return []
+}
+
+function formatReadEvidence(toolName: string, parts: ReadEvidencePart[], budget: number): string | null {
+  if (!parts.length) return null
+  const perPart = Math.max(80, Math.floor((budget - 2 - (parts.length - 1) * 4) / parts.length))
+  const rendered = parts.map(part => {
+    let out = part.error
+      ? `${part.file}: ${part.error}`
+      : `${part.file} [строки ${part.from}-${part.to}${part.total && part.total !== part.to ? ` из ${part.total}` : ''}]`
+    if (part.error || !part.sigs.length) return (out + (part.error ? '' : '; сигнатуры: —')).slice(0, perPart)
+    const sigs = [...part.sigs]
+    let tail = `; сигнатуры: ${sigs.join(' | ')}`
+    if (part.hint) tail += `; ${part.hint}`
+    while (sigs.length > 1 && out.length + tail.length > perPart) {
+      sigs.pop()
+      tail = `; сигнатуры: ${sigs.join(' | ')}${sigs.length < part.sigs.length ? ' …' : ''}${part.hint ? `; ${part.hint}` : ''}`
+    }
+    out += tail
+    if (out.length > perPart) out = out.slice(0, Math.max(0, perPart - 1)) + '…'
+    return out
+  })
+  const prefix = `[${toolName}] `
+  let result = prefix + rendered.join(' || ')
+  if (result.length > budget) result = result.slice(0, budget - 1) + '…'
+  return result
+}
+
 // Умный summarize tool result — компактная но информативная замена.
 // В отличие от старой версии (1-строчные заглушки), передаёт суть содержимого:
 // ключевые сигнатуры для read_file, добавленные строки для edit_file,
@@ -311,20 +523,22 @@ function smartSummarizeToolResult(toolName: string, content: string): string {
   const lines = content.split('\n').length
   const chars = content.length
 
-  // read_file / read_files — файл + первые ~300 символов содержимого
-  // (сигнатуры, импорты, структура — чтобы суммаризатор знал что в файле)
+  // read_file / read_files — путь, реальный диапазон строк, точные сигнатуры
+  // из разных частей диапазона и подсказка продолжения. Каждый файл из
+  // read_files сохраняется отдельно (раньше оставался только первый).
   if (toolName === 'read_file' || toolName === 'read_files') {
-    // Заголовки бывают и русские, и английские: раньше регулярка знала только
-    // «[Файл: …]», а «[File: …]» превращался в «?» — резюме теряло путь.
+    const parsed = parseReadEvidence(toolName, content)
+    const budget = toolName === 'read_files' ? READ_FILES_EVIDENCE_CHARS : READ_FILE_EVIDENCE_CHARS
+    const evidence = formatReadEvidence(toolName, parsed, budget)
+    if (evidence) return evidence
+    // Нераспознанный формат (ошибка чтения, нестандартный вывод) — старый
+    // путь с заголовком, но без выдумывания структуры.
     const fileMatch = content.match(/\[(?:Файл|File): ([^\]|]+)/)
-    const totalMatch = content.match(/из (\d+) строк/)
     const file = fileMatch?.[1]?.trim() ?? '?'
-    const total = totalMatch?.[1] ?? lines
-    // Извлекаем содержимое после заголовка файла
     const bodyStart = content.indexOf('\n')
     const body = bodyStart >= 0 ? content.slice(bodyStart + 1) : content
-    const snippet = body.slice(0, 300).replace(/\n/g, ' ').trim()
-    return `[${toolName}] ${file} (${total} строк): ${snippet}${body.length > 300 ? '…' : ''}`
+    const snippet = body.replace(/\s+/g, ' ').trim().slice(0, budget - file.length - 40)
+    return `[${toolName}] ${file} (${lines} строк): ${snippet}${body.length > snippet.length ? '…' : ''}`
   }
   // edit_file — файл + добавленные/изменённые строки из diff
   if (toolName === 'edit_file') {
@@ -451,6 +665,16 @@ PRESERVE SPECIFICS — this is critical for continuing work:
 - Unfinished tasks and their current status (what is done, what is not)
 - User decisions and their reasons ("user wants X because Y")
 - User CONSTRAINTS verbatim: anything the user forbade, limited or required ("не трогай X", "без коммита", "только Windows", "не меняй API"). A constraint is NEVER paraphrased away — it goes into "User Constraints" in the user's own words.
+- Current progress of the Active Task: what is already done, what is still missing, and the exact next step (which file/function to continue with)
+- Failed attempts and dead ends: what was tried and why it did not work, so the next turn does not repeat it
+- Architectural links discovered in the dialogue: which file/function calls what, which module owns which responsibility, with exact symbol names
+- Places to restore from: exact file paths, line ranges, tool/recall hints (e.g. "offset=401", "recall archive", "search_code") that allow re-reading the needed details instead of guessing
+- Tool evidence given as compact digests (file path + real line range + signatures + continuation hint): treat these as VERIFIED facts and keep the path, the range and the key symbol names
+
+DO NOT INVENT FACTS:
+- State only what the dialogue, tool results, digests or existing summary actually show. If something is unknown or unverified, write "—" or "не проверено" instead of guessing.
+- Do NOT invent file paths, line numbers, function signatures, test results, versions or user requirements that are not present in the input.
+- When a digest marks a gap (e.g. "есть обрезка", "диапазон строк неизвестен"), keep that uncertainty instead of filling it in.
 
 IGNORE:
 - Greetings, farewells, minor trivialities

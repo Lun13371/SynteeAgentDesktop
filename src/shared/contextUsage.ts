@@ -29,6 +29,24 @@ export type ContextStatus = 'ok' | 'warn' | 'critical'
 export type ContextUsageSource = 'real' | 'estimate'
 export type ContextUsageScope = 'request' | 'next_request'
 
+/**
+ * Показатели восстановления после сжатия контекста.
+ *
+ * fragments/files/tokens — последний предоставленный рабочий набор;
+ * rereadTokens/rereadCount/steps/timeToProgressMs — измерения последней
+ * доступной сессии после сжатия; samples — число наблюдаемых сжатий.
+ */
+export interface ContinuityStats {
+  fragments: number
+  files: number
+  tokens: number
+  rereadTokens: number
+  rereadCount: number
+  steps: number
+  samples: number
+  timeToProgressMs?: number
+}
+
 export interface ContextUsageBreakdown {
   history: number
   system: number
@@ -65,6 +83,8 @@ export interface ContextUsagePayload {
   scope?: ContextUsageScope
   compressed?: boolean
   breakdown: ContextUsageBreakdown
+  /** Восстановление после сжатия; отсутствует, пока нечего показать. */
+  continuity?: ContinuityStats
   historyMessages?: number
   toolCallsCount?: number
   pricing?: { inputPerM: number; outputPerM: number } | null
@@ -105,6 +125,7 @@ export interface BuildContextUsageArgs {
   source: ContextUsageSource
   scope?: ContextUsageScope
   compressed?: boolean
+  continuity?: ContinuityStats
   historyMessages?: number
   toolCallsCount?: number
   pricing?: { inputPerM: number; outputPerM: number } | null
@@ -130,6 +151,7 @@ export function buildContextUsagePayload(args: BuildContextUsageArgs): ContextUs
     scope: args.scope,
     compressed: args.compressed ?? snapshot.compressed,
     breakdown: snapshot.breakdown,
+    continuity: args.continuity,
     historyMessages: args.historyMessages,
     toolCallsCount: args.toolCallsCount,
     pricing: args.pricing ?? null,

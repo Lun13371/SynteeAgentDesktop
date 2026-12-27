@@ -22,7 +22,6 @@ function load(rel, stubs, globals = {}) {
     if (Object.prototype.hasOwnProperty.call(stubs, id)) return stubs[id]
     throw new Error(`unexpected import "${id}" in ${rel}`)
   }
-  // eslint-disable-next-line no-new-func
   new Function('module', 'exports', 'require', ...Object.keys(globals), js)(
     mod, mod.exports, req, ...Object.values(globals),
   )
@@ -229,6 +228,88 @@ test('ContextRing показывает профиль, активный бюдж
   assert.match(markup, /Сжатий: <strong>2<\/strong>/)
   // Скрытая рекомендация при авто без opt-in не должна показывать «Рекомендация».
   assert.doesNotMatch(markup, /ctx-step-label">Напоминание/)
+})
+
+
+// ── ContextRing: восстановление после сжатия ───────────────────────────────
+function renderRingWithContinuity(infoContinuity, extraStates = []) {
+  const React = require('react')
+  const { renderToStaticMarkup } = require('react-dom/server')
+  const compactState = load('src/shared/compactState.ts', {})
+  let stateIndex = 0
+  const states = [true, null, null, { bottom: 0, left: 0, maxHeight: 320 }, null, false, false, false, true, ...extraStates]
+  const { default: ContextRing } = load('src/renderer/src/components/ui/ContextRing/ContextRing.tsx', {
+    react: {
+      useState: initial => [states[stateIndex++] ?? initial, () => {}],
+      useRef: current => ({ current }),
+      useEffect: () => {},
+    },
+    'react-dom': { createPortal: children => children },
+    'framer-motion': {
+      motion: { div: ({ children, id, className, style }) => React.createElement('div', { id, className, style }, children) },
+      AnimatePresence: ({ children }) => children,
+    },
+    '../AppIcon/AppIcon': { default: () => null, __esModule: true },
+    '../ContextManager/ContextManager': { default: () => null, __esModule: true },
+    '../../../utils/popupAnchor': {},
+    '../../../utils/compactThresholds': {
+      CONTEXT_PROFILE_LABELS: thresholds.CONTEXT_PROFILE_LABELS,
+      CONTEXT_PROFILE_HINTS: thresholds.CONTEXT_PROFILE_HINTS,
+      readCompactPrefs: () => ({
+        smartAutoCompact: true, compactReminders: false, showCompactResult: true,
+        compactRelevance: true, compactRecommendTokens: 0, compactAutoTokens: 0,
+        contextProfile: 'balanced', contextShadow: false,
+      }),
+      getCompactThresholds: () => ({ recommendAt: 0, repeatAt: 0, lightAt: 0, autoAt: 0 }),
+      suggestCompact: () => ({ mode: 'light', label: 'Очистить', hint: '' }),
+    },
+    '../../../store/settings.store': {
+      useSettingsStore: Object.assign(
+        selector => selector({ settings: { contextSettings: {} } }),
+        { getState: () => ({ settings: { contextSettings: {} }, set: () => {} }) },
+      ),
+    },
+    './ContextRing.css': {},
+    '../../../../../shared/compactState': compactState,
+  }, { document: { body: {} }, React })
+  const info = {
+    total: 50_000, limit: 1_000_000, percent: 5, modelId: 'audit', source: 'real',
+    breakdown: {}, systemPrompt: 10_000, history: 20_000, historyMessages: 2,
+    toolCallsTokens: 15_000, toolCallsCount: 1, currentInput: 5_000, reserved: 0,
+    pricing: null, estimatedCostCents: null, sessionCostCents: null, lastRequestCostCents: null,
+    sessionRequests: 1, sessionUnpricedRequests: 0, sessionIncludesAuxiliary: false,
+    continuity: infoContinuity,
+  }
+  return renderToStaticMarkup(React.createElement(ContextRing, { info }))
+}
+
+test('ContextRing скрывает показатели восстановления, если статистики нет', () => {
+  const markup = renderRingWithContinuity(undefined)
+  assert.doesNotMatch(markup, /После сжатия/)
+  assert.doesNotMatch(markup, /Рабочий набор/)
+  // Пустые/нулевые samples также не показываем.
+  assert.doesNotMatch(renderRingWithContinuity({ fragments: 0, files: 0, tokens: 0, rereadTokens: 0, rereadCount: 0, steps: 0, samples: 0 }), /После сжатия/)
+})
+
+test('ContextRing показывает компактные раскрываемые показатели восстановления', () => {
+  const markup = renderRingWithContinuity({
+    fragments: 7, files: 3, tokens: 12_000, rereadTokens: 2_500,
+    rereadCount: 4, steps: 5, samples: 2, timeToProgressMs: 800,
+  }, [true])
+  assert.match(markup, /После сжатия/)
+  assert.match(markup, /сжатий: 2/)
+  assert.match(markup, /Рабочий набор: <strong>7<\/strong> фрагм\./)
+  assert.match(markup, /<strong>3<\/strong> файл\./)
+  assert.match(markup, /12(?:[.,]0)?k/)
+  assert.match(markup, /aria-expanded="true"/)
+  assert.match(markup, /aria-controls="ctx-continuity-details"/)
+  assert.match(markup, /ctx-continuity-details is-open/)
+  assert.match(markup, /Повторные чтения: <strong>4<\/strong>/)
+  assert.match(markup, /2(?:[.,]5)?k/)
+  assert.match(markup, /До прогресса: <strong>5<\/strong> шаг\./)
+  assert.match(markup, /(?:0[.,]8)\s*<\/strong>\s*с/)
+  assert.match(markup, /не оценка экономии/)
+  assert.doesNotMatch(markup, /\$|₽|руб|сэконом/i)
 })
 
 test('settings: профиль и теневой расчёт присутствуют в UI и поиске настроек', () => {

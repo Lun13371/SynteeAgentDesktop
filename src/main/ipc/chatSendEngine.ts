@@ -67,7 +67,9 @@ import { getFileCacheSnapshot, mergeFileCache } from '../../core/context/fileRea
 import { getMessagesAfterLatestCompactCached } from './historyCache'
 import { buildContextHistory, countToolCalls, formatReplyQuote } from './chatContextHelpers'
 import { buildContextUsagePayload, type ContextUsageBreakdown, type ContextUsagePayload } from '../../shared/contextUsage'
-import { rememberContextUsage } from './contextUsageCache'
+import { getLastContextUsage, rememberContextUsage } from './contextUsageCache'
+import { prepareContinuation, type Continuation } from './contextContinuity'
+import { contextBudget } from '../../core/context/contextGovernor'
 import { scheduleSmartCompact, yieldCompactSlotForSend } from './chatCompactRun'
 import { slimMessageForUI } from './slimMessages'
 import { log, withLogPrivacy } from '../../core/logger'
@@ -357,9 +359,7 @@ async function runChatSendScoped(
       for (const [key, value] of Object.entries(secretValuesMap)) {
         if (!value || value.length < 2) continue
         const placeholder = secretPlaceholder(key)
-        while (result.includes(value)) {
-          result = result.replace(value, placeholder)
-        }
+        result = result.split(value).join(placeholder)
       }
       return result
     }
@@ -679,6 +679,7 @@ async function runChatSendScoped(
       run.lastOutputAt = now
     }
 
+    let continuation: Continuation | undefined
     const sendDone = (
       fullText: string,
       thinkingText?: string,
@@ -843,6 +844,18 @@ async function runChatSendScoped(
         // Commit final row and recovery-buffer removal together. The message
         // cache/chat touch callback runs after the transaction in the DB helper.
         saveMessageAndDeleteStreamingBuffer(assistantMsg)
+        if (continuation && finishReason !== 'stopped' && finishReason !== 'error') {
+          try {
+            const stats = continuation.finish(assistantMsg)
+            const usage = getLastContextUsage(params.chatId)
+            if (stats && usage && ctxSettings.tokenCounterEnabled) {
+              const payload = { ...usage, continuity: stats }
+              rememberContextUsage(payload)
+              win?.webContents.send(IPC_EVENTS.CONTEXT_USAGE, payload)
+            }
+          } catch { log('[context] recovery measurement skipped') }
+          continuation = undefined
+        }
       } else {
         deleteStreamingBuffer(assistantMsgId)
       }
@@ -2602,6 +2615,7 @@ async function runChatSendScoped(
               modelId: workerUsage.modelId,
             }),
             ...getChatCost(params.chatId),
+            ...(continuation?.prefix ? { continuity: continuation.stats } : {}),
           }
           rememberContextUsage(payload)
           win?.webContents.send(IPC_EVENTS.CONTEXT_USAGE, payload)
@@ -2903,6 +2917,30 @@ ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}
         broadcastGoal(params.chatId, saved)
       }
     })
+    if (!run.doneSent && memoryAllowed && memorySettings.enabled && memorySettings.chat && (storedSummary || contextCompressed)
+      && chatWorkdir && !params.sideChatParentId && !params.slashCommand && !run.imageParts?.length
+      && !params.oneShotSkill && !orchestrationRun && !ctxSettings.contextShadow && ctxSettings.rollingEnabled
+      && !isToolDisabled('read_file', getToolSettings(store)) && !isToolDisabled('read_files', getToolSettings(store))
+      && (!params.oneShotAllowedTools || params.oneShotAllowedTools.includes('read_file'))) {
+      try {
+        // Most turns don't follow a compression. Only count the request again
+        // when there is a relevant boundary to recover from.
+        const budget = () => {
+          const window = getModelContextWindow(storeData)
+          const limits = contextBudget(window, ctxSettings)
+          const initial = computeRequestContextSnapshot([{ role: 'system', content: systemPrompt }, ...processedHistory,
+            { role: 'user', content: effectiveContent }], window, sideToolSchemas, calibration)
+          return Math.min(20_000, Math.floor(limits.tail * 0.4), limits.light - initial.estimated - 512)
+        }
+        continuation = await prepareContinuation({ chatId: params.chatId, query: params.content, live: processedHistory,
+          lastAnswerAt: contextCompressed ? 0 : liveMessages.reduce((t, m) => m.role === 'assistant' ? Math.max(t, m.createdAt) : t, 0),
+          workdir: chatWorkdir, projectId: chatProjectId, settings: agentSettings, storeData, budget, mask: maskSecretsInHistory })
+        // Evidence isn't the user's request. Keep it out of explicit constraints,
+        // working-memory writes, task extraction and the persistent transcript.
+        if (continuation?.prefix) processedHistory = [...processedHistory, { role: 'user', content: continuation.prefix }]
+      } catch { log('[context] continuation unavailable; using regular history') }
+    }
+    if (run.doneSent) return { userMsg, assistantMsgId }
     if (ctxSettings.tokenCounterEnabled) {
       // Калибровка привязана к паре provider:model. Ключ передаём явно: в main
       // параллельно живут разные чаты с разными моделями.
@@ -2934,6 +2972,7 @@ ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}
           toolCallsCount: countToolCalls(history),
         }),
         ...getChatCost(params.chatId),
+        ...(continuation?.prefix ? { continuity: continuation.stats } : {}),
       }
       rememberContextUsage(payload)
       win?.webContents.send(IPC_EVENTS.CONTEXT_USAGE, payload)

@@ -1,6 +1,9 @@
 import { contextBudget, decideCleanup } from './contextGovernor'
 import { archiveTool, prepareSegments } from './contextSegments'
 import { budgetToolBatch } from './toolOutputBudget'
+import {
+  COVERAGE_CYCLE_HINT, decideReadReuse, indexVisibleReads, isExplicitReadArgs, parseReadFileResult,
+} from './contextCoverage'
 import { computeRequestContextSnapshot, getModelPriceInfo, type UsageSnapshot } from '../tokens/usageTracker'
 import type { ChatMessage, ContextSettings } from './contextManager'
 import type { AgentMessage, NormalizedToolCall } from '../agent/types'
@@ -21,6 +24,8 @@ export class ActiveContext {
   private preparing = false
   private previousFailures = new Map<string, { sample: string; count: number }>()
   private lastPreparation = 0
+  private recentReadKeys: string[] = []
+
 
   constructor(private settings: ContextSettings, private janitor: Janitor) {}
 
@@ -111,7 +116,8 @@ export class ActiveContext {
   }
 
   /** Called after masking/injection checks, before tool messages enter the next request. */
-  project(calls: NormalizedToolCall[], results: Map<string, Output>, snapshot: UsageSnapshot): boolean {
+  project(calls: NormalizedToolCall[], results: Map<string, Output>, snapshot: UsageSnapshot,
+    messages: AgentMessage[] = [], excludedCallIds?: Iterable<string>): boolean {
     if (!this.settings.toolTruncEnabled || !calls.length) return false
     const budget = this.budget(snapshot.limit)
     const max = this.settings.contextProfile === 'maximum' ? 32000 : this.settings.contextProfile === 'economy' ? 8000 : 16000
@@ -119,11 +125,35 @@ export class ActiveContext {
     const items = calls.map(({ callId, fn, args }) => {
       const r = results.get(callId)
       const text = r?.contentForAI ?? ''
-      return { name: fn.name, text, args, protected: !r?.success || !!r.janitorProtected || !!r.imageParts?.length
+      return { name: fn.name, text, args, protected: !r?.success || !!r?.janitorProtected || !!r?.imageParts?.length
         || text.includes('<untrusted_data') || ['recall_context', 'read_mcp_result', 'read_chat', 'discover_mcp_tools'].includes(fn.name)
-        || (fn.name === 'read_file' && (args.full || args.limit != null || args.offset != null)) === true }
+        || (fn.name === 'read_file' && isExplicitReadArgs(args)) }
     })
-    if (items.reduce((n, item) => n + item.text.length, 0) < allowance) return false
+    let reused = false
+    const visibleReads = items.some(item => item.name === 'read_file' && !item.protected && !isExplicitReadArgs(item.args) && !this.settings.contextShadow)
+      ? indexVisibleReads(messages, [...calls.map(call => call.callId), ...(excludedCallIds ?? [])]) : undefined
+    if (visibleReads) {
+      for (const [i, item] of items.entries()) {
+        if (item.name !== 'read_file' || item.protected || isExplicitReadArgs(item.args)) continue
+        const r = results.get(calls[i].callId)
+        if (!r || !r.contentForAI) continue
+        const parsed = parseReadFileResult(r.contentForAI)
+        if (!parsed) continue
+        const decision = decideReadReuse(parsed, visibleReads)
+        if (decision.action === 'keep' || !decision.text || decision.text.length + 80 >= item.text.length) continue
+        if (!this.settings.contextShadow) {
+          const content = archiveTool(this.janitor, { role: 'tool', name: item.name, tool_call_id: calls[i].callId, content: item.text }, decision.text)
+          if (content && content !== r.contentForAI) {
+            r.contentForAI = content
+            item.text = content
+            item.protected = true
+            reused = true
+          }
+        }
+        log('[context] read-coverage action=%s matched=%d missing=%d', decision.action, decision.matched, decision.missing)
+      }
+    }
+    if (items.reduce((n, item) => n + item.text.length, 0) < allowance) return reused
     const projected = budgetToolBatch(items, allowance)
     let removed = 0
     for (const [i, view] of projected.entries()) {
@@ -138,7 +168,29 @@ export class ActiveContext {
       r.contentForAI = content
     }
     if (removed) log('[context] batch shadow=%s removedChars=%d allowance=%d', !!this.settings.contextShadow, removed, allowance)
-    return removed > 0 && !this.settings.contextShadow
+    return (removed > 0 && !this.settings.contextShadow) || reused
+  }
+
+  /** Local read-loop hint: identical unchanged reads without any edit progress. Never aborts. */
+  readCycle(calls: NormalizedToolCall[], results: Map<string, Output>): string | null {
+    if (this.settings.contextShadow) return null
+    if (calls.some(c => results.get(c.callId)?.success && /^(edit_file|write_file|apply_patch|run_command|get_diagnostics)$/.test(c.fn.name))) {
+      this.recentReadKeys.length = 0
+      return null
+    }
+    for (const { fn, args, callId } of calls) {
+      const r = results.get(callId)
+      if (!r?.success || r.janitorProtected || r.imageParts?.length || isExplicitReadArgs(args)
+        || !/^read_files?$/.test(fn.name) || !r.contentForAI || r.contentForAI.length > 100_000
+        || /<untrusted_data|\[recall:/.test(r.contentForAI)) continue
+      this.recentReadKeys.push(r.contentForAI)
+      if (this.recentReadKeys.length > 6) this.recentReadKeys.shift()
+      if (this.recentReadKeys.filter(text => text === r.contentForAI).length >= 3) {
+        this.recentReadKeys.length = 0
+        return COVERAGE_CYCLE_HINT
+      }
+    }
+    return null
   }
 
   /** One local redirect per unchanged failure, never stop the run or repeat error text. */

@@ -69,6 +69,7 @@ import { adaptiveMinSavingsTokens, previewLightToolCleanup } from '../../core/co
 import { decideCleanup, contextBudget } from '../../core/context/contextGovernor'
 import { estimateMessagesTokens, getModelPriceInfo } from '../../core/tokens/usageTracker'
 import { getLastChatCacheUsage } from '../services/usageLedger'
+import { recoveryCostTokens } from './contextContinuity'
 import { getAssistantsSettings } from '../assistants/bridge'
 import type { ChatMessage } from '../../core/context/contextManager'
 import { readContextStore, measureChatContext } from './chatContextMeasure'
@@ -745,7 +746,7 @@ export async function runSmartCompactIfDue(
       const expectedSaved = Math.max(0, tokens - budget.target)
       const firstChange = 0
       const summaryCost = (expectedSaved * 0.05) * price.outputPerM / 1_000_000
-      const recallCost = 2000 * price.inputPerM / 1_000_000
+      const recallCost = recoveryCostTokens(chatId) * price.inputPerM / 1_000_000
       const decision = decideCleanup({
         tokens, saved: expectedSaved, firstChange, expectedCalls: 2,
         cacheRead: cache.cacheRead, cacheWrite: cache.cacheWrite,

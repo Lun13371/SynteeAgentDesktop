@@ -84,6 +84,7 @@ export default function ContextRing({
   const [costDetailsOpen, setCostDetailsOpen] = useState(false)
   const [goalOpen, setGoalOpen] = useState(false)
   const [profileOpen, setProfileOpen] = useState(false)
+  const [continuityOpen, setContinuityOpen] = useState(false)
   const lastAccountFetch = useRef(0)
 
   // Настройки сжатия — единственный источник порогов рекомендации/авто.
@@ -123,6 +124,10 @@ export default function ContextRing({
   const cacheShare = cacheRead > 0
     ? Math.min(100, Math.round((cacheRead / Math.max(1, info?.total ?? 0)) * 100))
     : 0
+
+  // Восстановление после сжатия: показываем только когда main реально
+  // передал измерения хотя бы одного наблюдаемого сжатия.
+  const continuity = info?.continuity && info.continuity.samples > 0 ? info.continuity : null
 
   // Данные оптимизации — только из реальной телеметрии (preview инструментов
   // и статистика уже прошедших сжатий). Пустые значения не показываем.
@@ -666,6 +671,60 @@ export default function ContextRing({
                         </span>
                       </div>
                     )}
+                  </section>
+                )}
+
+                {/* Восстановление после сжатия: компактная строка и
+                    раскрываемые измерения последней доступной сессии. */}
+                {continuity && (
+                  <section className="ctx-continuity">
+                    <div className="ctx-continuity-head">
+                      <span className="ctx-continuity-title">После сжатия</span>
+                      <span className="ctx-continuity-samples" title="Число наблюдаемых сжатий">
+                        сжатий: {continuity.samples}
+                      </span>
+                    </div>
+                    <div className="ctx-continuity-summary">
+                      Рабочий набор: <strong>{continuity.fragments}</strong> фрагм.
+                      <span className="ctx-continuity-sep"> · </span>
+                      <strong>{continuity.files}</strong> файл.
+                      <span className="ctx-continuity-sep"> · </span>
+                      <strong>{formatNum(continuity.tokens)}</strong> tok
+                    </div>
+                    <button
+                      type="button"
+                      className="ctx-continuity-toggle"
+                      aria-expanded={continuityOpen}
+                      aria-controls="ctx-continuity-details"
+                      onClick={() => setContinuityOpen(v => !v)}
+                    >
+                      <AppIcon name={continuityOpen ? 'chevronDown' : 'chevronRight'} size="xs" tone="muted" />
+                      Подробнее
+                    </button>
+                    <div
+                      id="ctx-continuity-details"
+                      className={`ctx-continuity-details${continuityOpen ? ' is-open' : ''}`}
+                    >
+                      <div className="ctx-continuity-details-inner">
+                        <span>
+                          Повторные чтения: <strong>{continuity.rereadCount}</strong>
+                          <span className="ctx-continuity-sep"> · </span>
+                          <strong>{formatNum(continuity.rereadTokens)}</strong> tok
+                        </span>
+                        <span>
+                          До прогресса: <strong>{continuity.steps}</strong> шаг.
+                          {continuity.timeToProgressMs != null && (
+                            <>
+                              <span className="ctx-continuity-sep"> · </span>
+                              <strong>{(continuity.timeToProgressMs / 1000).toFixed(1)}</strong> с
+                            </>
+                          )}
+                        </span>
+                        <span className="ctx-continuity-note">
+                          Измерения последней доступной сессии после сжатия; это не оценка экономии.
+                        </span>
+                      </div>
+                    </div>
                   </section>
                 )}
 

@@ -2522,6 +2522,11 @@ export class Agent {
           }
         }, item => goalWait(executeWithResult(item)))
 
+        // Compare original results before projecting them. Project before copying strings
+        // into messages; mutating resultMap afterwards cannot change a sent tool result.
+        const readHint = !goalRuntime && !signal?.aborted && activeArchive
+          ? activeContext.readCycle(normalizedCalls, resultMap) : null
+        const projected = activeArchive && activeContext.project(normalizedCalls, resultMap, requestContext, messages)
         for (const item of normalizedCalls) {
           const r = resultMap.get(item.callId)
           messages.push({
@@ -2540,11 +2545,12 @@ export class Agent {
           })
         }
 
-        if (activeArchive && activeContext.project(normalizedCalls, resultMap, requestContext)) {
-          this.persistStateNow(messages)
-        }
-        if (!goalRuntime && !signal?.aborted && activeArchive && activeContext.stalled(normalizedCalls, resultMap)) {
-          messages.push({ role: 'user', content: 'The same failure repeated without a successful edit. Stop retrying unchanged. Inspect the current failure or change approach; preserve what already works.' })
+        if (projected) this.persistStateNow(messages)
+        if (!goalRuntime && !signal?.aborted && activeArchive) {
+          if (readHint) messages.push({ role: 'user', content: readHint })
+          else if (activeContext.stalled(normalizedCalls, resultMap)) {
+            messages.push({ role: 'user', content: 'The same failure repeated without a successful edit. Stop retrying unchanged. Inspect the current failure or change approach; preserve what already works.' })
+          }
         }
 
         if (!signal?.aborted && this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled) {

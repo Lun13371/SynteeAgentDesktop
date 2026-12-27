@@ -27,8 +27,13 @@ const cache = new Map<string, ContextUsagePayload>()
 export function rememberContextUsage(payload: ContextUsagePayload | null | undefined): void {
   const chatId = payload?.chatId
   if (typeof chatId !== 'string' || !chatId) return
+  if (!payload) return
+  // A token-only refresh (e.g. opening the ring) does not invalidate the
+  // last completed recovery measurement for the same chat.
+  const previous = cache.get(chatId)?.continuity
+  const entry = previous && !payload.continuity ? { ...payload, continuity: previous } : payload
   cache.delete(chatId)
-  cache.set(chatId, payload as ContextUsagePayload)
+  cache.set(chatId, entry)
   while (cache.size > MAX_CHATS) {
     const oldest = cache.keys().next().value
     if (oldest === undefined) break

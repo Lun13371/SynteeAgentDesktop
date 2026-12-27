@@ -1,4 +1,4 @@
-/* global require, __dirname, TextEncoder, setTimeout, clearTimeout */
+/* global require, __dirname, TextEncoder, setTimeout, clearTimeout, setImmediate */
 /* eslint-disable @typescript-eslint/no-require-imports -- Exercise production context helpers with isolated dependencies. */
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
@@ -52,10 +52,12 @@ test('billing panel shows incomplete totals even when every accepted request lac
     // Здесь не предмет теста (проверяется биллинг), поэтому — заглушки;
     // пороги 0 отключают блок рекомендации, не влияя на суммы.
     '../../../utils/compactThresholds': {
-      readCompactPrefs: () => ({ smartAutoCompact: true, compactReminders: true, showCompactResult: true, compactRelevance: true, compactRecommendTokens: 0, compactAutoTokens: 0 }),
+      readCompactPrefs: () => ({ smartAutoCompact: true, compactReminders: true, showCompactResult: true, compactRelevance: true, compactRecommendTokens: 0, compactAutoTokens: 0, contextProfile: 'balanced', contextShadow: false }),
       getCompactThresholds: () => ({ recommendAt: 0, repeatAt: 0, lightAt: 0, autoAt: 0 }),
       // Подпись кнопки «Сжать сейчас» — кольцо берёт её из того же модуля.
       suggestCompact: () => ({ mode: 'light', label: 'Сжать по-умному', hint: '' }),
+      CONTEXT_PROFILE_LABELS: { economy: 'Экономный', balanced: 'Сбалансированный', maximum: 'Максимальный контекст' },
+      CONTEXT_PROFILE_HINTS: { economy: 'Экономный режим', balanced: 'Сбалансированный режим', maximum: 'Максимальный режим' },
     },
     '../../../store/settings.store': {
       useSettingsStore: Object.assign(

@@ -114,6 +114,34 @@ const MESSAGE_SELECT_COLS = `SELECT
   thinking_blocks as thinkingBlocksJson, hidden_from_context as hiddenFromContext,
   reply_to as replyToJson, orchestration as orchestrationJson`
 
+// The divider's position in the feed is NOT the smart history cut. Never measure
+// the preserved tail as a new user turn; do not load the whole chat on resume.
+export function recoveryBoundary(chatId: string): { id: string; cut: number; at: number } | undefined {
+  return getDB().prepare(`SELECT id, COALESCE(compact_boundary_at, created_at) AS cut, created_at AS at
+    FROM messages WHERE chat_id = ? AND role = 'system' AND compact_summary IS NOT NULL
+      AND compact_summary <> ''
+      AND CASE WHEN json_valid(slash_command) THEN json_extract(slash_command, '$.name') END = 'compact'
+      AND COALESCE(CASE WHEN json_valid(slash_command) THEN json_extract(slash_command, '$.args') END, '') NOT LIKE 'light%'
+      AND COALESCE(hidden_from_context, 0) = 0
+    ORDER BY created_at DESC LIMIT 1`).get(chatId) as { id: string; cut: number; at: number } | undefined
+}
+
+export function recoveryHistory(chatId: string, cut: number): Message[] {
+  const rows = getDB().prepare(`SELECT id, role, content, created_at as createdAt,
+      tool_steps AS toolStepsJson, todo AS todoJson FROM messages
+    WHERE chat_id = ? AND created_at <= ? AND role IN ('assistant', 'user')
+      AND COALESCE(hidden_from_context, 0) = 0 AND COALESCE(is_pinned, 0) = 0
+    ORDER BY created_at DESC, rowid DESC LIMIT 64`)
+  const result: Message[] = []
+  let remaining = 4_000_000
+  for (const row of rows.iterate(chatId, cut) as Iterable<MessageRow>) {
+    remaining -= row.content.length + (row.toolStepsJson?.length ?? 0) + (row.todoJson?.length ?? 0)
+    if (remaining < 0) break
+    result.push(parseMessageRow(row))
+  }
+  return result.reverse()
+}
+
 export function getMessages(chatId: string): Message[] {
   const rows = getDB().prepare(`
     ${MESSAGE_SELECT_COLS}
