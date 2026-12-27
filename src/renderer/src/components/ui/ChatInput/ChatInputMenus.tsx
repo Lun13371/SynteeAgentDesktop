@@ -2,7 +2,7 @@ import SlashMenu from '../SlashMenu/SlashMenu'
 import MentionMenu from '../MentionMenu/MentionMenu'
 import CommandArgMenu from '../CommandArgMenu/CommandArgMenu'
 import { PluginAutoMenu } from './PluginAutoMenu'
-import type { SlashCommand } from '../../../../../shared/slashCommands'
+import type { SlashCommand, SlashCommandCategory } from '../../../../../shared/slashCommands'
 import type { MentionItem } from '../../../../../shared/types'
 import type { PluginAutoResult } from '../../../utils/pluginExtApi'
 
@@ -11,6 +11,9 @@ interface ChatInputMenusProps {
   slashIdx: number
   /** Введённый запрос без '/' — подсветка совпадающего префикса в SlashMenu. */
   slashQuery?: string
+  slashCategory?: SlashCommandCategory | 'all'
+  slashCounts?: Partial<Record<SlashCommandCategory | 'all', number>>
+  onSlashCategoryChange?: (category: SlashCommandCategory | 'all') => void
   mentionItems: MentionItem[]
   mentionIdx: number
   argPickerCmd: SlashCommand | null
@@ -42,6 +45,9 @@ export function ChatInputMenus({
   slashCmds,
   slashIdx,
   slashQuery,
+  slashCategory,
+  slashCounts,
+  onSlashCategoryChange,
   mentionItems,
   mentionIdx,
   argPickerCmd,
@@ -71,6 +77,9 @@ export function ChatInputMenus({
         anchorRef={anchor}
         onSelect={onSelectCommand}
         onClose={onCloseSlash}
+        category={slashCategory}
+        counts={slashCounts}
+        onCategoryChange={onSlashCategoryChange}
       />
 
       {/* @mention-меню */}

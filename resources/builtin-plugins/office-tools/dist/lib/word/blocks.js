@@ -17,9 +17,21 @@ const { buildCover, buildBookmarkParagraph, buildRefParagraph } = require('./ext
 const { latexToMathElement } = require('./math')
 
 const { Paragraph, TextRun, HeadingLevel, AlignmentType, LevelFormat, BorderStyle,
-  PageBreak, ExternalHyperlink, TableOfContents, FootnoteReferenceRun } = docx
+  PageBreak, ExternalHyperlink, TableOfContents, FootnoteReferenceRun, Table, LineRuleType } = docx
 
 const FIRST_LINE_TWIPS = 709 // красная строка: 1.25 см
+
+/**
+ * Служебный абзац-разделитель между двумя таблицами: Word склеивает
+ * стоящие вплотную таблицы в одну. Пробел невидимый (w:vanish), высота
+ * строки 1pt — на вид ничего не меняется, но таблицы остаются разными.
+ */
+function tableSeparatorParagraph() {
+  return new Paragraph({
+    spacing: { before: 0, after: 0, line: 20, lineRule: LineRuleType.EXACT },
+    children: [new TextRun({ text: ' ', vanish: true })],
+  })
+}
 
 const HEADING_IDS = {
   1: HeadingLevel.HEADING_1, 2: HeadingLevel.HEADING_2, 3: HeadingLevel.HEADING_3,
@@ -350,11 +362,12 @@ class BlockBuilder {
       case 'toc': {
         const levels = Math.min(6, Math.max(1, Number(block.levels) || 3))
         if (block.title) {
+          // Стиль TOCHeading, а НЕ Heading1: иначе «Содержание» попадает
+          // первым пунктом в собственное оглавление и в список глав.
           this.children.push(new Paragraph({
-            heading: HeadingLevel.HEADING_1,
+            style: 'TOCHeading',
             children: [new TextRun({ text: String(block.title) })],
           }))
-          this.outline.push({ level: 1, text: String(block.title) })
         }
         this.children.push(new TableOfContents(String(block.title || 'Contents'), {
           hyperlink: true,
@@ -367,9 +380,26 @@ class BlockBuilder {
     }
   }
 
+  /**
+   * Word склеивает две таблицы, стоящие вплотную (без абзаца между ними).
+   * Пустой служебный абзац-разделитель с невидимым пробелом (w:vanish)
+   * разлепляет их и не виден на странице.
+   */
+  _separateTablesFrom(index) {
+    const Tbl = Table
+    if (this.children[index] instanceof Tbl && this.children[index - 1] instanceof Tbl) {
+      this.children.splice(index, 0, tableSeparatorParagraph())
+    }
+  }
+
   async addMany(blocks) {
     this._rawBlocks = Array.isArray(blocks) ? blocks : []
-    for (const b of blocks || []) await this.add(b)
+    for (const b of blocks || []) {
+      const before = this.children.length
+      await this.add(b)
+      // первый добавленный блок — таблица, а перед ним тоже таблица?
+      this._separateTablesFrom(before)
+    }
     this._finishStats()
     return this
   }

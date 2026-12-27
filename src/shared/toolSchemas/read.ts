@@ -5,14 +5,14 @@ export const READ_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'read_file',
-      description: 'Читает файл. Без offset — первые 400 строк. С offset/limit — точный диапазон строк. Всегда показывает [total_lines] и подсказку с готовым offset если файл обрезан. Если повторно вызвать без offset на уже прочитанном файле — автоматически вернёт следующий непрочитанный чанк (auto-advance). Параметр full=true читает чанками по ~5000 символов — удобно для полного чтения больших файлов без ручного управления offset.',
+      description: 'Read a file. Without offset it returns the first 400 lines; with offset/limit an exact line range; full=true reads the whole file chunk by chunk. Output always states [total_lines] and, when truncated, the offset to continue. Repeating the call without offset continues with the next unread chunk.',
       parameters: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: 'Путь к файлу (абсолютный или относительный от workdir)' },
-          offset: { type: 'number', description: 'Начальная строка (1-indexed). Для чтения по частям.' },
-          limit: { type: 'number', description: 'Кол-во строк (по умолч. 400). Увеличь до 500-800 если нужно больше за один вызов.' },
-          full: { type: 'boolean', description: 'Read the entire file in chunks of ~5000 characters. Each repeated call without offset returns the next chunk automatically. Use for files you need to fully understand. Mutually exclusive with offset/limit.' },
+          path: { type: 'string', description: 'File path (absolute or relative to the working directory)' },
+          offset: { type: 'number', description: 'First line to read (1-indexed).' },
+          limit: { type: 'number', description: 'Lines to read (default 400; 500-800 is fine for one call).' },
+          full: { type: 'boolean', description: 'Read the entire file in chunks of ~5000 characters; each repeated call returns the next chunk. Mutually exclusive with offset/limit.' },
         },
         required: ['path'],
       },
@@ -22,14 +22,14 @@ export const READ_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'read_files',
-      description: 'Read multiple files at once (up to 10). Each file is truncated to 250 lines; to read a large file fully use read_file with offset/limit. Use this instead of read_file when you need to look at several files of the project at once.',
+      description: 'Read up to 10 files at once; each truncated to 250 lines (use read_file for a large file in full). Prefer this over repeated read_file calls.',
       parameters: {
         type: 'object',
         properties: {
           paths: {
             type: 'array',
             items: { type: 'string' },
-            description: 'List of absolute paths to files (up to 10)',
+            description: 'File paths (up to 10)',
           },
         },
         required: ['paths'],
@@ -40,12 +40,12 @@ export const READ_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'list_directory',
-      description: 'Show a folder contents as a tree. recursive=true traverses nested folders (depth default 3). Ignores node_modules/dist/.git.',
+      description: 'Show a folder as a tree. recursive=true walks nested folders (depth default 3). Ignores node_modules/dist/.git.',
       parameters: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: 'Path to the folder' },
-          recursive: { type: 'boolean', description: 'Recursive traversal (default false)' },
+          path: { type: 'string', description: 'Folder path' },
+          recursive: { type: 'boolean', description: 'Walk nested folders (default false)' },
           depth: { type: 'number', description: 'Recursion depth (default 3)' },
         },
         required: ['path'],
@@ -56,11 +56,11 @@ export const READ_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'find_files',
-      description: 'Find files by name or regex pattern. Use when you need to find a file by name: "where is ChatPage.tsx?", "find all *.config.ts". Ignores node_modules/dist/.git.',
+      description: 'Find files by name, glob or regex, e.g. "ChatPage.tsx", "*.config.ts". Ignores node_modules/dist/.git. For file CONTENT use search_code.',
       parameters: {
         type: 'object',
         properties: {
-          pattern: { type: 'string', description: 'File name, glob (*.tsx) or regex. Example: "ChatPage.tsx", "*.config.ts", "index\\.(ts|tsx)"' },
+          pattern: { type: 'string', description: 'File name, glob (*.tsx) or regex, e.g. "index\\.(ts|tsx)"' },
           path: { type: 'string', description: 'Directory to search in' },
           max_results: { type: 'number', description: 'Max results (default 50)' },
         },

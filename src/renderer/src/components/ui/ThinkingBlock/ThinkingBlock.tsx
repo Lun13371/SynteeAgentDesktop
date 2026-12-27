@@ -1,5 +1,7 @@
 import { useState, useEffect, useRef, useMemo, useCallback, memo } from 'react'
+import { motion, AnimatePresence } from 'framer-motion'
 import { useChatStore } from '../../../store/chat.store'
+import { useSmartScroll } from '../../../hooks/useSmartScroll'
 import './ThinkingBlock.css'
 
 interface ThinkingBlockProps {
@@ -134,6 +136,7 @@ const ThinkingBlock = memo(function ThinkingBlock({ text, liveText, thinkingMs, 
   // Persisted-блок (из БД) — свёрнут по умолчанию, раскрывается по клику.
   const [open, setOpen] = useState(!!isLive)
   const bodyRef = useRef<HTMLDivElement>(null)
+  const textRef = useRef<HTMLDivElement>(null)
   const prevLiveRef = useRef<boolean>(!!isLive)
   // Запоминаем, что пользователь сам закрыл/открыл — не перебиваем его выбор
   const userToggledRef = useRef(false)
@@ -164,12 +167,30 @@ const ThinkingBlock = memo(function ThinkingBlock({ text, liveText, thinkingMs, 
     ? storeThinking
     : typeof liveText === 'string' ? liveText : typeof text === 'string' ? text : ''
 
-  // Автоскролл текста при стриминге
-  useEffect(() => {
-    if (open && isLive && bodyRef.current) {
-      bodyRef.current.scrollTop = bodyRef.current.scrollHeight
-    }
-  }, [displayText, open, isLive])
+  // Автоскролл текста при стриминге — общий Smart Scroll (пресет thinking):
+  // следует за хвостом, пока идёт live и пользователь не отлистнул вверх;
+  // ручная прокрутка внутри рассуждения больше не перебивается. Кнопки тут нет.
+  useSmartScroll({
+    preset: 'thinking',
+    scrollRef: bodyRef,
+    contentRef: textRef,
+    followGate: () => !!isLive,
+    buttonEnabled: false,
+  })
+
+  // Последний непустой текст держим в ref: когда рассуждение заканчивается,
+  // store очищается (tool_call забирает thinking в итерацию). Раньше в этот
+  // момент displayText становился пустым, компонент отдавал null — и блок
+  // схлопывался за один кадр, без анимации. Теперь есть что сворачивать.
+  const lastTextRef = useRef('')
+  // Провайдер шлёт thinking и на раунды, где модель не думала: там один
+  // пробел и thinkingMs 20–60мс. Такой «фантом» не считаем рассуждением:
+  // сбрасываем прошлый текст, чтобы не показать чужое рассуждение.
+  const hasText = displayText.trim().length > 0
+  const phantom = displayText.length > 0 && !hasText
+  if (phantom) lastTextRef.current = ''
+  else if (hasText) lastTextRef.current = displayText
+  const shownText = hasText ? displayText : lastTextRef.current
 
   // Мемоизируем split — раньше .split('\n').map() на каждом рендере (а рендер
   // происходит на каждом токене стрима — 50мс). Теперь только при смене текста.
@@ -177,12 +198,12 @@ const ThinkingBlock = memo(function ThinkingBlock({ text, liveText, thinkingMs, 
   // расти с длиной reasoning. useMemo ДО early return (Rules of Hooks).
   const lines = useMemo(() => {
     const maxChars = isLive ? LIVE_TAIL_CHARS : PERSISTED_TAIL_CHARS
-    if (displayText.length <= maxChars) {
-      return displayText.split('\n')
+    if (shownText.length <= maxChars) {
+      return shownText.split('\n')
     }
-    const cut = displayText.lastIndexOf('\n', displayText.length - maxChars)
-    return displayText.slice(cut + 1).split('\n')
-  }, [displayText, isLive])
+    const cut = shownText.lastIndexOf('\n', shownText.length - maxChars)
+    return shownText.slice(cut + 1).split('\n')
+  }, [shownText, isLive])
 
   // useCallback — стабильная ссылка для memo-сравнения ThinkingHeader.
   // Без этого хедер ре-рендерился бы на каждый 50мс-флаш токенов.
@@ -192,7 +213,10 @@ const ThinkingBlock = memo(function ThinkingBlock({ text, liveText, thinkingMs, 
     setOpen(v => !v)
   }, [])
 
-  if (!displayText && !isLive) return null
+  // «Фантомное» рассуждение (один пробел от провайдера, thinkingMs ~20мс)
+  // не показываем вовсе — ни в live, ни в истории.
+  if (phantom) return null
+  if (!shownText && !isLive) return null
 
   return (
     <div className={`tb ${isLive ? 'tb--live' : 'tb--done'} ${open ? 'tb--open' : ''}`}>
@@ -200,26 +224,39 @@ const ThinkingBlock = memo(function ThinkingBlock({ text, liveText, thinkingMs, 
       {/* Заголовок — кликабельный (таймеры изолированы в ThinkingHeader) */}
       <ThinkingHeader isLive={isLive} thinkingMs={thinkingMs} open={open} onToggle={handleToggle} />
 
-      {/* Раскрытый текст — только при open. Раньше framer-motion
-          делал {open && <motion.div>}. CSS grid замена сломала это:
-          body был ВСЕГДА в DOM (grid 0fr схлопывал высоту, но узлы
-          создавались → 250+ невидимых узлов при скролле → лаги 144Hz).
-          Теперь: условный рендер + CSS opacity animation на mount.
-          Свёрнутый блок = 0 body-узлов (только хедер ~8 узлов). */}
-      {open && (
-        <div className={`tb-body ${isLive ? 'tb-body--live' : ''}`}>
-          <div className="tb-body-inner" ref={bodyRef}>
-            <div className="tb-text">
-              {lines.map((line, i) => (
-                <p key={i} className={line.trim() === '' ? 'tb-line--empty' : 'tb-line'}>
-                  {line || '\u00A0'}
-                </p>
-              ))}
+      {/* Тело: условный рендер (закрытый блок = 0 узлов), но раскрытие и
+          сворачивание идут по высоте через AnimatePresence — раньше {open && ...}
+          удалял тело одним кадром, и блок рассуждения схлопывался рывком.
+          height: auto измеряется только в момент перехода; в покое — обычный CSS. */}
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.div
+            key="tb-body"
+            className={'tb-body' + (isLive ? ' tb-body--live' : '')}
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{
+              // Свёртывание рассуждения — умеренно плавное: не мгновенный
+              // срез, но и не вялое «сползание».
+              height: { duration: 0.36, ease: [0.22, 1, 0.36, 1] },
+              opacity: { duration: 0.26, ease: 'easeOut' },
+            }}
+            style={{ overflow: 'hidden' }}
+          >
+            <div className="tb-body-inner" ref={bodyRef}>
+              <div className="tb-text" ref={textRef}>
+                {lines.map((line, i) => (
+                  <p key={i} className={line.trim() === '' ? 'tb-line--empty' : 'tb-line'}>
+                    {line || '\u00A0'}
+                  </p>
+                ))}
+              </div>
+              {isLive && <span className="tb-cursor" />}
             </div>
-            {isLive && <span className="tb-cursor" />}
-          </div>
-        </div>
-      )}
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   )
 })

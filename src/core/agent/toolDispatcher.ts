@@ -5,7 +5,7 @@
 // The Agent class creates a ToolDispatcher and delegates executeTool calls.
 
 import type Store from 'electron-store'
-import { resolve } from 'path'
+import { resolve, relative } from 'path'
 import { existsSync } from 'fs'
 import { stat } from 'fs/promises'
 import {
@@ -15,6 +15,7 @@ import {
   readFiles, searchCode,
   fetchPage, searchImages, getDiagnostics,
   projectMapQuery,
+  type DiagnosticsMode,
   type SearchImagesOpts,
   type ToolResult, editFile,
 } from '../tools'
@@ -87,6 +88,9 @@ export class ToolDispatcher {
   /** Защищённые переменные: key → decrypted value. Подстановка ${{KEY}} в
    *  аргументы тулов и обратная маскировка в результатах. */
   secretValues?: Map<string, string>
+  /** Read-only ран (Ask/Planning, read-only роли-субагенты): get_diagnostics
+   *  не запускает проверки, исполняющие сборку проекта. */
+  readOnly = false
 
   // ── Mutable tool-execution state ──
   private historyPages?: () => Set<string>
@@ -340,12 +344,42 @@ export class ToolDispatcher {
         return this.readPage(resolvedArgs)
       case 'find_files':
         return findFiles(resolvedArgs.pattern as string, resolvedArgs.path as string, { maxResults: resolvedArgs.max_results as number | undefined, workdir: this.workdir })
-      case 'get_diagnostics':
+      case 'get_diagnostics': {
+        const projectId = this.projectId
+        const projectRoot = resolve(this.workdir ?? process.cwd())
+        const resolveAffected = projectId
+          ? async (paths: string[]): Promise<string[]> => {
+            // Граф кода хранит пути относительно корня проекта и живёт в main
+            // (в worker-потоке БД нет) — идём тем же путём, что и project_map.
+            const relPaths = paths.map(p => relative(projectRoot, p).replace(/\\/g, '/')).filter(p => p && !p.startsWith('..'))
+            if (!relPaths.length) return []
+            const result = callbacks?.onProjectMap
+              ? await callbacks.onProjectMap({ action: 'affected_files', paths: relPaths, projectId, depth: 2 })
+              : await projectMapQuery({ action: 'affected_files', paths: relPaths, depth: 2 }, projectId)
+            if (!result.success) return []
+            try {
+              const parsed = JSON.parse(result.output) as { files?: string[] }
+              return Array.isArray(parsed.files) ? parsed.files.map(f => resolve(projectRoot, f)) : []
+            } catch { return [] }
+          }
+          : undefined
         return getDiagnostics(
           resolve(this.workdir ?? process.cwd(), (resolvedArgs.path ?? resolvedArgs.cwd ?? '.') as string),
           resolvedArgs.files as string[] | undefined,
-          { offset: resolvedArgs.offset as number | undefined, limit: resolvedArgs.limit as number | undefined, max_chars: resolvedArgs.max_chars as number | undefined },
+          {
+            offset: resolvedArgs.offset as number | undefined,
+            limit: resolvedArgs.limit as number | undefined,
+            max_chars: resolvedArgs.max_chars as number | undefined,
+            mode: resolvedArgs.mode as DiagnosticsMode | undefined,
+            include: resolvedArgs.include as 'new' | 'all' | undefined,
+            severity: resolvedArgs.severity as 'error' | 'warning' | 'all' | undefined,
+            report_id: resolvedArgs.report_id as string | undefined,
+            allowProjectExecution: !this.readOnly,
+            resolveAffected,
+            signal,
+          },
         )
+      }
       case 'fetch_page':
         return fetchPage(resolvedArgs.url as string, {
           section: resolvedArgs.section as string | undefined,
@@ -383,13 +417,11 @@ export class ToolDispatcher {
           try { absPath = resolve(this.workdir ?? process.cwd(), editPath) } catch { absPath = editPath }
           const fileExists = existsSync(absPath)
           if (fileExists && !this.filesReadInSession.has(absPath)) {
-            readWarning = `[Warning: this file was not read via read_file in the current session. If old_str is not found, read the file first with read_file.]`
+            readWarning = `[Hint: this file was not read via read_file in this session. If old_str did not match, use read_file to check the current content.]`
           }
         }
         const editResult = await editFile({ ...(resolvedArgs as Parameters<typeof editFile>[0]), dryRun, workdir: this.workdir })
-        if (readWarning && editResult.success) {
-          editResult.output = `${readWarning}\n${editResult.output}`
-        } else if (readWarning && !editResult.success) {
+        if (readWarning && !editResult.success) {
           editResult.error = `${readWarning}\n${editResult.error ?? ''}`
         }
         if (editResult.success && !dryRun) {
@@ -422,10 +454,12 @@ export class ToolDispatcher {
         })
       case 'analyze_video':
         if (dryRun) return { success: true, output: '[DRY RUN] Video analysis not requested; no file uploaded.' }
-        return analyzeVideoFile(resolvedArgs as { path: string; question?: string }, this.store, this.workdir, { signal: this.mediaSignal, modelRole: this.modelRole })
+        // signal — per-call (кнопка «Остановить» в карточке тула), mediaSignal —
+        // run-level (chat:stop). Берём per-call, он уже скомбинирован с ran-level.
+        return analyzeVideoFile(resolvedArgs as { path: string; question?: string }, this.store, this.workdir, { signal: signal ?? this.mediaSignal, modelRole: this.modelRole })
       case 'analyze_audio':
         if (dryRun) return { success: true, output: '[DRY RUN] Audio analysis not requested; no file uploaded.' }
-        return analyzeAudioFile(resolvedArgs as { path: string; question?: string; task?: 'analyze' | 'transcribe' }, this.store, this.workdir, { signal: this.mediaSignal, modelRole: this.modelRole })
+        return analyzeAudioFile(resolvedArgs as { path: string; question?: string; task?: 'analyze' | 'transcribe' }, this.store, this.workdir, { signal: signal ?? this.mediaSignal, modelRole: this.modelRole })
       case 'analyze_image':
         // Распознавание картинки с диска: прямой пас (imageParts) для
         // vision-способной основной модели, иначе — описание от vision-модели.
@@ -549,14 +583,19 @@ export class ToolDispatcher {
         }
       }
       case 'recall_memory': {
-        const query = resolvedArgs.query as string
-        if (!query) return { success: false, output: '', error: 'query is required' }
+        const mode = (resolvedArgs.mode as string | undefined) ?? 'search'
+        const id = resolvedArgs.id as string | undefined
+        const query = (resolvedArgs.query as string | undefined) ?? ''
+        if (mode === 'read' && !id) return { success: false, output: '', error: 'id is required for mode=read' }
+        if (mode === 'search' && !query) return { success: false, output: '', error: 'query is required (or use mode=resume/tasks/recent)' }
         if (!callbacks?.onRecallMemory) {
           return { success: false, output: '', error: 'recall_memory unavailable (no memory backend)' }
         }
         try {
           const result = await callbacks.onRecallMemory({
             query,
+            mode,
+            id,
             kind: resolvedArgs.kind as string | undefined,
             scope: resolvedArgs.scope as string | undefined,
             projectId: this.projectId,
@@ -570,7 +609,7 @@ export class ToolDispatcher {
           }
           const sourceLabels: Record<string, string> = {
             memory: '🧠 Memory', messages: '💬 Messages', summaries: '📋 Summaries',
-            agent_logs: '⚡ Agent logs', pinned: '📌 Pinned', graph: '🔗 Graph',
+            agent_logs: '⚡ Agent logs', pinned: '📌 Pinned', graph: '🔗 Graph', task: '📌 Task',
           }
           const sourceCounts: Record<string, number> = {}
           for (const r of result.results) {
@@ -584,6 +623,9 @@ export class ToolDispatcher {
           let idx = 1
           // Sort by score — no source bias, pure relevance ranking
           const sorted = [...result.results].sort((a, b) => b.score - a.score)
+          // В read-режиме отдаём полный текст записи (до 12000 символов), а не
+          // первые 400 — иначе решение в конце длинной записи недостижимо.
+          const contentCap = mode === 'read' ? 12_000 : 900
           for (const r of sorted) {
             const scoreStr = r.score.toFixed(2)
             const meta: string[] = []
@@ -592,14 +634,16 @@ export class ToolDispatcher {
             if (r.date) meta.push(new Date(r.date).toISOString().slice(0, 10))
             if (r.kind && r.source === 'memory') meta.push(r.kind)
             if (r.scope && r.source === 'memory') meta.push(r.scope)
+            if (r.status && r.source === 'memory' && r.status !== 'active') meta.push(r.status)
             const metaStr = meta.length > 0 ? ` [${meta.join(', ')}]` : ''
             const titleStr = r.title ? `${r.title}: ` : ''
             const sourceLabel = sourceLabels[r.source] ?? r.source
-            // Show up to 400 chars of content for richer context
-            const contentStr = r.content.length > 400
-              ? r.content.slice(0, 400) + '…'
+            // id нужен, чтобы дочитать запись через mode=read
+            const idStr = r.id ? ` {id: ${r.id}}` : ''
+            const contentStr = r.content.length > contentCap
+              ? r.content.slice(0, contentCap) + `\n…[обрезано, всего ${r.content.length} символов — используй mode=read с id]`
               : r.content
-            lines.push(`${idx}. [${sourceLabel}] (релевантность: ${scoreStr})${metaStr}`)
+            lines.push(`${idx}. [${sourceLabel}] (релевантность: ${scoreStr})${metaStr}${idStr}`)
             lines.push(`   ${titleStr}${contentStr}`)
             idx++
           }
@@ -693,7 +737,9 @@ export class ToolDispatcher {
           scope: typeof resolvedArgs.scope === 'string' ? resolvedArgs.scope : undefined,
           query: typeof resolvedArgs.query === 'string' ? resolvedArgs.query.slice(0, 200) : undefined,
           offset: typeof resolvedArgs.offset === 'number' ? resolvedArgs.offset : undefined,
-        })
+          limit: typeof resolvedArgs.limit === 'number' ? resolvedArgs.limit : undefined,
+          includeDisabled: typeof resolvedArgs.include_disabled === 'boolean' ? resolvedArgs.include_disabled : undefined,
+        }, signal)
         return { success: true, output: report }
       }
       case 'get_skill': {
@@ -702,8 +748,56 @@ export class ToolDispatcher {
         }
         const skillName = resolvedArgs.name as string
         if (!skillName) return { success: false, output: '', error: 'name обязательный параметр' }
-        const instructions = await callbacks.onGetSkill(skillName)
+        const section = typeof resolvedArgs.section === 'string' && resolvedArgs.section.trim()
+          ? resolvedArgs.section.trim().slice(0, 120)
+          : undefined
+        const instructions = await callbacks.onGetSkill(skillName, { section }, signal)
         return { success: true, output: instructions }
+      }
+      // ── read_chat: чтение чата, прикреплённого к ТЕКУЩЕМУ запросу ──
+      // Схема этого тула приходит в ран только при наличии вложения
+      // kind='chat' (main фильтрует тулсет). Здесь — только нормализация
+      // аргументов; allowlist chat_id проверяет main (аргументам модели не
+      // доверяем) и отвечает ошибкой на чужой id.
+      case 'read_chat': {
+        if (!callbacks?.onReadChat) {
+          return {
+            success: false,
+            output: '',
+            error: 'read_chat доступен только когда пользователь прикрепил чат к текущему запросу',
+          }
+        }
+        const mode = typeof resolvedArgs.mode === 'string' && resolvedArgs.mode ? resolvedArgs.mode : 'overview'
+        const num = (value: unknown): number | undefined =>
+          typeof value === 'number' && Number.isFinite(value) ? value : undefined
+        const str = (value: unknown): string | undefined =>
+          typeof value === 'string' && value.trim() ? value : undefined
+        try {
+          const result = await callbacks.onReadChat({
+            params: {
+              chat_id: str(resolvedArgs.chat_id),
+              // Список режимов и валидацию держит main (READ_CHAT_MODES в
+              // shared/readChat): здесь не дублируем и не тянем импорт в
+              // воркер — неизвестный режим вернётся ошибкой из main.
+              mode: mode as import('../../shared/readChat').ReadChatMode,
+              query: str(resolvedArgs.query),
+              message_id: str(resolvedArgs.message_id),
+              from: num(resolvedArgs.from),
+              to: num(resolvedArgs.to),
+              tool: str(resolvedArgs.tool),
+              limit: num(resolvedArgs.limit),
+              offset: num(resolvedArgs.offset),
+              max_chars: num(resolvedArgs.max_chars),
+            },
+          })
+          if (!result.success) return { success: false, output: '', error: result.error ?? 'read_chat failed' }
+          return {
+            success: true,
+            output: result.next_offset ? `${result.output}\n\n[Следующая страница: offset=${result.next_offset}]` : result.output,
+          }
+        } catch (e) {
+          return { success: false, output: '', error: (e as Error).message }
+        }
       }
       case 'manage_chats': {
         if (!callbacks?.onManageChats) return { success: false, output: '', error: 'manage_chats unavailable in this context' }
@@ -817,7 +911,8 @@ export class ToolDispatcher {
             amount: resolvedArgs.amount as number | undefined,
             tabId: resolvedArgs.tab_id as string | undefined,
             reason: resolvedArgs.reason as string | undefined,
-            capability: resolvedArgs.capability as 'browser_control' | 'image_generation' | undefined,
+            capability: resolvedArgs.capability as 'browser_control' | 'image_generation' | 'skill' | 'mcp' | undefined,
+            extensionId: typeof resolvedArgs.id === 'string' ? resolvedArgs.id : undefined,
             ms: resolvedArgs.ms as number | undefined,
           })
           if (!result.success) {

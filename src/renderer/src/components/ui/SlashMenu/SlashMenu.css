@@ -1,4 +1,4 @@
-﻿.slash-menu {
+.slash-menu {
   position: fixed;
   z-index: 9999;
   border-radius: 14px;
@@ -7,8 +7,8 @@
   backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
   padding: 6px;
-  max-height: 300px;
-  overflow-y: auto;
+  max-height: min(420px, calc(100vh - 16px));
+  overflow: hidden;
   box-shadow: 0 8px 32px rgba(var(--shadow-rgb), 0.5);
   font-size: 12px;
   visibility: hidden;
@@ -16,8 +16,8 @@
   flex-direction: column;
 }
 
-.slash-menu::-webkit-scrollbar { width: 3px; }
-.slash-menu::-webkit-scrollbar-thumb { background: var(--overlay-4); border-radius: 2px; }
+.slash-menu ::-webkit-scrollbar { width: 3px; }
+.slash-menu ::-webkit-scrollbar-thumb { background: var(--overlay-4); border-radius: 2px; }
 
 /* ── Хедер: заголовок + счётчик + клавиши ─────────────────────────────────── */
 .slash-menu-head {
@@ -28,10 +28,6 @@
   margin-bottom: 2px;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
-  position: sticky;
-  top: 0;
-  background: inherit;
-  z-index: 1;
 }
 .slash-menu-head-title {
   font-size: 10px;
@@ -53,12 +49,81 @@
   font-size: 10px;
   color: var(--overlay-6);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
+/* ── Вкладки категорий ────────────────────────────────────────────────────── */
+.slash-menu-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 8px 4px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.slash-menu-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: var(--overlay-2, transparent);
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 0.1s, color 0.1s;
+}
+.slash-menu-tab:hover { background: var(--overlay-3); color: var(--text-secondary); }
+.slash-menu-tab--active {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.slash-menu-tab-count {
+  font-size: 10px;
+  opacity: 0.7;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Тело: список + карточка подробностей ─────────────────────────────────── */
+.slash-menu-body {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  gap: 4px;
+}
 .slash-menu-list {
   display: flex;
   flex-direction: column;
   gap: 1px;
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.slash-menu-group-wrap { display: flex; flex-direction: column; }
+.slash-menu-group {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 7px 10px 3px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.7px;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  background: var(--glass-bg, rgba(18,18,28,0.97));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.slash-menu-empty {
+  padding: 14px 12px;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: center;
 }
 
 /* ── Строка команды: двухэтажная (имя+чипы аргументов / описание) ─────────── */
@@ -101,6 +166,10 @@
   color: color-mix(in srgb, var(--accent) 85%, transparent);
   background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
+.slash-menu-icon--system { color: color-mix(in srgb, var(--accent) 85%, transparent); }
+.slash-menu-icon--skills { color: #a78bfa; background: rgba(167, 139, 250, 0.12); }
+.slash-menu-icon--commands { color: #60a5fa; background: rgba(96, 165, 250, 0.12); }
+.slash-menu-icon--plugins { color: #34d399; background: rgba(52, 211, 153, 0.12); }
 
 .slash-menu-main {
   display: flex;
@@ -157,16 +226,20 @@
 .slash-menu-item--active .slash-menu-desc { color: var(--text-secondary); }
 
 .slash-menu-source {
+  margin-left: auto;
   flex-shrink: 0;
-  font-size: 9px;
-  font-weight: 700;
+  max-width: 120px;
+  font-size: 10px;
+  font-weight: 600;
   color: var(--text-muted);
   background: var(--overlay-3);
   border-radius: 4px;
-  padding: 1px 4px;
-  min-width: 14px;
+  padding: 1px 6px;
   text-align: center;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .slash-menu-source--user {
   color: #60a5fa;
@@ -176,3 +249,145 @@
   color: #34d399;
   background: rgba(52, 211, 153, 0.12);
 }
+.slash-menu-source--builtin {
+  color: var(--text-muted);
+  background: var(--overlay-3);
+}
+
+/* ── Карточка подробностей команды ────────────────────────────────────────── */
+.slash-menu-detail {
+  width: 264px;
+  flex-shrink: 0;
+  border-left: 1px solid var(--border);
+  padding: 8px 8px 8px 12px;
+  margin-left: 4px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.slash-menu-detail--empty {
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+.slash-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.slash-detail-label {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary, var(--text-secondary));
+  word-break: break-all;
+}
+.slash-detail-type {
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--overlay-3);
+  color: var(--text-muted);
+}
+.slash-detail-type--skills { color: #a78bfa; background: rgba(167, 139, 250, 0.12); }
+.slash-detail-type--commands { color: #60a5fa; background: rgba(96, 165, 250, 0.12); }
+.slash-detail-type--plugins { color: #34d399; background: rgba(52, 211, 153, 0.12); }
+.slash-detail-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.slash-detail-section {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.slash-detail-title {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.slash-detail-value {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+.slash-detail-meta, .slash-detail-hint {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+.slash-detail-usage {
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  background: var(--overlay-2, transparent);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 6px;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+.slash-detail-args {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.slash-detail-arg--req { color: #f87171; font-weight: 600; }
+.slash-detail-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.slash-detail-tool {
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  font-size: 10px;
+  color: var(--text-muted);
+  background: var(--overlay-3);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+.slash-detail-footer {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.slash-detail-path {
+  font-size: 10px;
+  color: var(--overlay-6);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  direction: rtl;
+  text-align: left;
+}
+.slash-detail-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--overlay-3);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+.slash-detail-open:hover { background: var(--overlay-4); }

@@ -6,18 +6,16 @@ import { assertContextChat, getContextPreferences, setContextPreferences, filter
 import { invalidateHistoryCache } from './historyCache'
 import type { ContextInspection, ContextPreferences } from '../../shared/types/contextControls'
 import {
-  createChat, getAllChats, getMessages, getMessagesPage, saveMessage, 
-  deleteChat, renameChat, pinMessage, unpinMessage, initDB, getDB,
+  createChat, getAllChats, getMessages, getMessagesPage,
+  deleteChat, renameChat, pinMessage, unpinMessage, initDB,
   archiveChat, pinChat, setChatColor, exportChat,
-  getChatSummary, setChatSummary,
-  getChatMode, getChatWorkdirContext,
+  getChatMode,
   getChatModel, setChatModel,
   getChatReasoning, setChatReasoning,
   getChatModes, setChatModes, setChatPlanningMode, setChatImageMode, setChatAskMode,
   
   getChatDraft, setChatDraft, getUserMessageContents,
   clearChatLastUsage,
-  getAllProjects,
 
   
   
@@ -30,39 +28,31 @@ import {
   recoverInterruptedTaskSummaries,
 } from '../../core/db'
 
-import { onCompactionTrigger } from '../../core/memory/extractor'
 import { setGlobalMemorySettingsStore } from '../../core/memory/globalMemorySettings'
 import { SYSTEM_PROMPT_CACHE_BREAK } from '../../core/prompts/buildSystemPrompt'
 import {} from '../../core/prompts/sections/secretsSection'
 import {} from '../services/protectedVarsStore'
-import { AIClient } from '../../core/ai/AIClient'
 import {} from '../services/tokenStore'
 import {} from '../../shared/planParser'
 import {} from '../../shared/finalAnswer'
 import { stripAttachTokens } from '../../shared/attachmentMarkdown'
-import { DEFAULT_SETTINGS, IPC_EVENTS } from '../../shared/constants'
+import { IPC_EVENTS } from '../../shared/constants'
 import {} from '../managers/NotificationManager'
 import {} from '../services/approvalAllowlist'
 import {} from '../managers/ActivityManager'
 import {} from '../managers/GitSyncManager'
 
 import { v4 as uuid } from 'uuid'
+
 import {
-  applyRollingWindowAsync, getContextSettings, estimateMessagesTokensAsync,
-  estimateTokens, getModelContextWindow,
-} from '../../core/context/contextManager'
-import {
-  buildSnapshotFromEstimate, calibrationKey, getModelPriceInfo,
-  importCalibration, setCalibrationListener,
+  getModelPriceInfo, importCalibration, setCalibrationListener,
 } from '../../core/tokens/usageTracker'
-import { buildContextToolSchemas } from './contextToolSchemas'
 import { getChatCost, deleteChatCosts, installUsageAccounting } from '../services/usageLedger'
 import {} from '../../core/tokens/gatewayModelsCache'
 import { clearFileCache } from '../../core/context/fileReadCache'
-import { projectRequestHistory } from '../../core/context/historyCompressor'
 import { ptyManager } from '../managers/PtyManager'
 import { log } from '../../core/logger'
-import { onChatDeleted, getAssistantsSettings, setActiveAssistantMemoryAllowed } from '../assistants/bridge'
+import { onChatDeleted, setActiveAssistantMemoryAllowed } from '../assistants/bridge'
 import {} from '../../core/skills/skillManager'
 import {} from '../../core/skills/skillInstructions'
 import {} from '../../core/mcp/McpManager'
@@ -70,9 +60,7 @@ import { getPluginManager } from '../../core/plugins/pluginManager'
 import type { Message, AgentSettings, ChatMode, QueueItemMeta, Attachment, SteerAttachmentMeta } from '../../shared/types'
 import { toSteerAttachmentMeta } from '../../shared/steer'
 import { DEFAULT_AGENT_SETTINGS } from '../../shared/types'
-import { parseCompactArgs } from '../../shared/slashCommands'
-import { buildContextHistory, countToolCalls } from './chatContextHelpers'
-import { loadAssistantState } from '../../core/context/assistantState'
+import { countToolCalls } from './chatContextHelpers'
 import { buildContextUsagePayload } from '../../shared/contextUsage'
 import { forgetContextUsage, getLastContextUsage, rememberContextUsage } from './contextUsageCache'
 import { slimMessagesForUI } from './slimMessages'
@@ -84,6 +72,7 @@ import {
   type ActiveRun, type QueuedSend,
 } from './chatShared'
 import { registerProjectsIPC } from './projects.ipc'
+import { registerChatTransferIPC } from './chatTransfer.ipc'
 import { registerCheckpointIPC } from './chatCheckpoint.ipc'
 import { registerForkIPC } from './chatFork.ipc'
 import {} from './mentions.ipc'
@@ -95,11 +84,16 @@ import { registerTaskSummaryIPC } from './taskSummary.ipc'
 import { getSystemPrompt } from './chatSystemPrompt'
 import { processAttachmentsAndStream } from './chatAttachments'
 import { runChatSend, chatSendHandler } from './chatSendEngine'
-import { compactDividerCreatedAt, createCompactDivider, emitChatCompacted, getLiveMessages, persistTailToolTrim } from './chatCompaction'
+import { runChatCompact, runSuggestedCompact, cancelChatCompact } from './chatCompactRun'
+import { getCompactCleanupPreview } from './chatCompactPreview'
+import { restoreCompact } from './chatCompactRestore'
+import { emitChatCompacted } from './chatCompaction'
+import { canRestoreCompact } from '../../core/db/compactHistory'
+import { measureChatContext } from './chatContextMeasure'
 import {
   broadcastGoal, buildFinalIters, buildLiveIters, cancelledDelegatedStarts,
   
-  dismissPendingInteractions, drainQueue, emitQueueUpdate, failRunCleanup,
+  dismissPendingInteractions, emitQueueUpdate, failRunCleanup,
   
   setChatSendImpl, setChatStopImpl, updateForegroundBusy,
 } from './chatRunSupport'
@@ -157,6 +151,8 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
 
   // ── Проекты (рабочие директории) — вынесены в projects.ipc.ts ────────
   registerProjectsIPC(mainWindow)
+  // ── Портативный перенос чата (.syntee-chat) — chatTransfer.ipc.ts ────
+  registerChatTransferIPC(mainWindow)
 
   ipcMain.handle('chat:create', async (_, isIncognito = false, mode: ChatMode = 'code', projectId?: string, model?: { modelId?: string; modelProvider?: string; reasoningValue?: string }) => {
     return createChat(isIncognito, mode, projectId, model)
@@ -362,63 +358,25 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
       const win = mainWindow.getWindow()
       if (!win || activeRuns.has(chatId) || activeRunMeta.has(chatId)) return { done: false }
 
-      const storeData: Record<string, unknown> = {}
-      const storeKeys = [
-        'apiKey', 'apiEndpoint', 'providers', 'modelAssignments', 'customModels', 'mainModel',
-        'temperature', 'maxTokens', 'reasoningValue', 'agentSettings', 'agentPermissions', 'projectPermissions', 'chatApprovalAllowlist', 'integrations',
-        'voiceId', 'embeddingModel',
-        'imageProviderId', 'imageModelId', 'imageDefaultSize', 'imageDefaultQuality',
-        'contextSettings',
-      ]
-      for (const k of storeKeys) {
-        const v = store.get(k)
-        if (v !== undefined) storeData[k] = v
-      }
-
-      const chatModel = getChatModel(chatId)
-      const main = (storeData.modelAssignments as Array<{ role: string; modelId: string; providerId: string }> | undefined)
-        ?.find(a => a.role === 'main')
-      const modelId = chatModel?.modelId || main?.modelId || (storeData.mainModel as string | undefined) || DEFAULT_SETTINGS.mainModel
-      const providerId = chatModel?.modelProvider ?? main?.providerId ?? ''
-
-      const ctxSettings = getContextSettings(storeData)
-      if (!ctxSettings.tokenCounterEnabled) return { done: false }
-
-      const contextWindow = getModelContextWindow(storeData, 'main', { modelId, providerId })
-      const calibration = calibrationKey(providerId, modelId)
-      const sysPrompt = await getSystemPrompt(store, chatId)
+      // Единый замер: тот же, что использует порог автосжатия
+      // (chatCompactRun → measureChatContext). Раньше кольцо и автосжатие
+      // считали разными формулами и показывали разные числа для одного чата.
+      const measured = await measureChatContext(store, chatId)
+      if (!measured.settings.tokenCounterEnabled) return { done: false }
       if (contextCalculations.get(chatId) !== calculation || win.isDestroyed()
         || activeRuns.has(chatId) || activeRunMeta.has(chatId)) return { done: false }
-
-      // Загружаем историю (как в chat:send) — для incognito-чатов она пуста.
-      // Live-подмножество: сообщения после последнего divider'а (старые
-      // summarized не грузятся в модель — их заменяет summary в system prompt).
-      const liveMessages = filterContextHistory(chatId, getMessagesAfterLatestCompactCached(chatId))
-      const rawHistory = buildContextHistory(liveMessages)
-      const assistants = getAssistantsSettings()
-      const archive = assistants.enabled && assistants.janitorEnabled
-        ? loadAssistantState(app.getPath('userData'), chatId)?.janitorArchive : undefined
-      const estimatedHistory = projectRequestHistory(rawHistory, assistants, calibration, archive)
-
-      const toolSchemas = buildContextToolSchemas(store, chatId, estimatedHistory)
-      const snapshot = buildSnapshotFromEstimate(estimatedHistory, contextWindow, {
-        systemPrompt: sysPrompt,
-        includeToolSchemas: true,
-        toolSchemas,
-        calibrationKey: calibration,
-      })
 
       const payload = {
         ...buildContextUsagePayload({
           chatId,
-          snapshot,
+          snapshot: measured.snapshot,
           source: 'estimate' as const,
           scope: 'next_request' as const,
-          providerId,
-          modelId,
-          pricing: getModelPriceInfo(providerId, modelId),
-          historyMessages: liveMessages.length,
-          toolCallsCount: countToolCalls(liveMessages),
+          providerId: measured.providerId,
+          modelId: measured.modelId,
+          pricing: getModelPriceInfo(measured.providerId, measured.modelId),
+          historyMessages: measured.liveMessages.length,
+          toolCallsCount: countToolCalls(measured.liveMessages),
         }),
         ...getChatCost(chatId),
       }
@@ -839,12 +797,16 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
   /**
    * chat:compact — ручное сжатие контекста чата через slash-команду /compact.
    *
-   * Аргументы команды: `[full|last] [фокус...]` (разбор — parseCompactArgs).
+   * Аргументы команды: `[full|last|smart|light] [фокус...]` (разбор — parseCompactArgs).
    *   full — сжать ВСЮ live-историю в summary: tail пустой, модель начинает
    *          с «нового чата + резюме» (фокус-текст без режима — тоже full);
    *   last — сжать всё, кроме последнего сообщения (сегмента); если это
    *          мега-ход — его tool-результаты ужимаются токен-капом (10% окна,
    *          последние 8 дословно) и персистентно пишутся в БД;
+   *   smart — свежий связный хвост + relevance-гейт (как автосжатие);
+   *   light — лёгкая очистка ИНСТРУМЕНТОВ без AI-резюме (повторы,
+   *          перечитывания, устаревшие результаты → архив с [recall:id]);
+   *          divider не ставится, граница live-истории не двигается;
    *   фокус — свободный текст, приоритет при отборе деталей в резюме.
    *
    * Делает то же, что и авто-компакция внутри chat:send, но с
@@ -858,331 +820,90 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
    * параллельно с другим ходом.
    */
   ipcMain.handle('chat:compact', async (event, chatId: string, args?: string) => {
-    // Sidechat-чаты (incognito, префикс 'sidechat:') — эфемерны:
-    // история не в БД, summary не сохраняется — компакция бессмысленна.
-    if (chatId.startsWith('sidechat:')) {
-      return { error: 'Компакция недоступна для параллельного side-чата.' }
-    }
-    if (activeRuns.has(chatId) || activeRunMeta.has(chatId)) {
-      return { error: 'Чат активен — дождитесь завершения ответа перед сжатием.' }
-    }
-    if (compactRuns.has(chatId)) {
-      return { error: 'Сжатие уже идёт — дождитесь завершения.' }
-    }
-
-    // Итог компакции для терминального run-статуса в finally
-    // (done/cancelled/error) — сайдбар-бейдж после завершения сжатия.
-    let compactOutcome: 'done' | 'cancelled' | 'error' = 'done'
-
-    try {
-      const storeData: Record<string, unknown> = {}
-      const storeKeys = [
-        'apiKey', 'apiEndpoint', 'providers', 'modelAssignments', 'customModels',
-        'temperature', 'maxTokens', 'reasoningValue', 'agentSettings', 'agentPermissions', 'projectPermissions', 'chatApprovalAllowlist', 'integrations',
-        'voiceId', 'embeddingModel',
-        'imageProviderId', 'imageModelId', 'imageDefaultSize', 'imageDefaultQuality',
-        'contextSettings',
-      ]
-      for (const k of storeKeys) {
-        const v = store.get(k)
-        if (v !== undefined) storeData[k] = v
-      }
-      const ctxSettings = getContextSettings(storeData)
-
-      // Manual compaction still needs full-history statistics for UI.
-      const history = getMessagesCached(chatId)
-      const liveMessages = getLiveMessages(history)
-      const rawHistory = buildContextHistory(liveMessages)
-      if (rawHistory.length === 0) {
-        return { error: 'Чат пуст — нечего сжимать.' }
-      }
-
-      let storedSummary = ''
-      try { storedSummary = getChatSummary(chatId) } catch { /* ok */ }
-
-      const realContextWindow = getModelContextWindow(storeData)
-      const rollingSettings = { ...ctxSettings, contextLimitTokens: realContextWindow }
-      // Ключ калибровки оценки для пост-сжатого снапшота (см. context:calculate).
-      const calibration = calibrationKey(
-        (storeData.modelAssignments as Array<{ role: string; providerId?: string }> | undefined)?.find(a => a.role === 'main')?.providerId,
-        (storeData.modelAssignments as Array<{ role: string; modelId?: string }> | undefined)?.find(a => a.role === 'main')?.modelId,
-      )
-
-      // AbortController для отмены /compact пользователем (Stop-кнопка).
-      // chat:compact:cancel зовёт controller.abort() → streamChat разрывает
-      // стрим и onDone'ит с partial-текстом; summaryFn возвращает partial;
-      // applyRollingWindowAsync возвращает CompressResult; но пост-awaits
-      // guard'ы ниже НЕ пускают запись summary/divider в БД — чат остаётся
-      // байт-идентичным состоянию до компакции.
-      const controller = new AbortController()
-      compactRuns.set(chatId, controller)
-      updateForegroundBusy()
-      // Статус для сайдбара/табов: чат «сжимает контекст» (спиннер в списке
-      // чатов). Терминальный статус эмитится в finally ниже.
-      emitRunStatus(mainWindow.getWindow(), chatId, 'compacting')
-
-      const summaryFn = async (systemPrompt: string, userContent: string): Promise<string> => {
-        const aiClient = new AIClient(store, { chatId, source: 'compaction' })
-        let result = ''
-        // Сигнал рендереру: начало стрима резюме (сброс накопленного текста
-        // в compacting-индикаторе). Только manual /compact — авто-компакция
-        // идёт перед AI-ответом, индикатора нет, стримить бессмысленно.
-        const sender = event.sender
-        if (!sender.isDestroyed()) {
-          sender.send(IPC_EVENTS.CHAT_COMPACT_STREAM, { chatId, start: true })
-        }
-        const streamOpts = {
-          onToken: (t: string) => {
-            result += t
-            if (!sender.isDestroyed()) {
-              sender.send(IPC_EVENTS.CHAT_COMPACT_STREAM, { chatId, chunk: t })
-            }
-          },
-          onDone: () => {},
-          onError: () => {},
-        }
-        try {
-          await aiClient.streamChat(
-            [{ role: 'user', content: userContent }],
-            streamOpts,
-            'summary',
-            systemPrompt,
-            controller.signal,
-          )
-          // streamChat вызывает onError() и возвращается БЕЗ throw —
-          // result остаётся пустым. Проверяем и бросаем, чтобы catch
-          // переключил на main-модель, а при повторном пустом результате —
-          // applyRollingWindowAsync активировал механический fallback.
-          if (!result) throw new Error('summary model returned empty')
-        } catch {
-          // Если summary-модель не сработала — fallback на main (модель чата)
-          if (controller.signal.aborted) throw new Error('aborted')
-          result = ''
-          await aiClient.streamChat(
-            [{ role: 'user', content: userContent }],
-            streamOpts,
-            'main',
-            systemPrompt,
-            controller.signal,
-          )
-          if (!result) throw new Error('main model returned empty')
-        }
-        return result
-      }
-
-      // forceCompress=true — форсируем сжатие даже если порог токенов
-      // не достигнут (пользователь явно попросил /compact). Tail выбирается
-      // по целым обменам (не разрезая Message); если вся live-история —
-      // свежий хвост (1 сообщение, повторный /compact, /compact last на
-      // одном обмене) — вернёт compressed=false → сообщим пользователю.
-      const tokensBefore = await estimateMessagesTokensAsync(rawHistory)
-      // /compact [full|last] [фокус...] — режим + свободный фокус для резюме.
-      const { mode: compactMode, focus } = parseCompactArgs(args)
-      log('[chat:compact] chatId=%s mode=%s focus=%s', chatId, compactMode, focus ? `"${focus.slice(0, 80)}"` : '—')
-      const result = await applyRollingWindowAsync(rawHistory, rollingSettings, summaryFn, storedSummary || undefined, true, compactMode, focus || undefined)
-      if (!result.compressed) {
-        compactOutcome = 'error'
-        return { error: 'Сжимать нечего — вся история уже в свежем хвосте контекста.' }
-      }
-
-      // Пост-сжатый footprint = tail + summary (summary живёт в system prompt
-      // следующих запросов). Без слагаемого summary «сэкономлено ~X» в
-      // divider'е и toast'е завышено.
-      const tokensAfter = await estimateMessagesTokensAsync(result.messages)
-        + (result.summaryContent ? estimateTokens(result.summaryContent) : 0)
-
-      // ═══════ Guard от user-initiated cancel ═══════
-      // Если пользователь нажал Stop во время LLM-стрима summaryFn,
-      // controller.signal.aborted=true. В этом случае НЕ применяем
-      // результат к чату: не пишем summary, не вставляем divider, не шлём
-      // CONTEXT_USAGE/CHAT_COMPACTED. Чат остаётся байт-идентичен
-      // состоянию до компакции (прежнее summary в chat_summaries на месте,
-      // новый divider не вставлен, getLiveMessages следующего chat:send
-      // вернёт то же live-подмножество что и раньше).
-      //
-      // Проверку делаем ДВАЖДЫ — перед транзакцией и внутри неё перед
-      // commit — чтобы закрыть race-окно между setChatSummary и
-      // saveMessage(divider) (abort прилетает между двумя writes).
-      if (controller.signal.aborted) {
-        log('[chat:compact] aborted chatId=%s — summary & divider NOT applied', chatId)
-        compactOutcome = 'cancelled'
-        return { cancelled: true, error: 'Сжатие отменено' }
-      }
-
-      // Видимый разделитель «Контекст сжат» ставится на ГРАНИЦУ middle|tail
-      // (createdAt = первый tail Message минус 1) — ровно как в авто-компакции
-      // внутри runChatSend. Раньше здесь стоял createdAt = Date.now(): следующее
-      // чтение live-истории (created_at > divider.created_at) отсекало ВСЁ,
-      // включая tail, который applyRollingWindowAsync только что сохранил
-      // (/compact last → последний обмен, /compact → свежий хвост).
-      // При этом в summary tail тоже не попадал (middle его исключает) —
-      // последние сообщения исчезали из контекста модели молча. Теперь:
-      //   middle → summary (в system prompt)
-      //   tail   → остаётся live ПОСЛЕ divider'а и грузится в контекст как есть
-      const divider = createCompactDivider(chatId, {
-        removedCount: result.removedCount,
-        tokensBefore,
-        tokensAfter,
-        summaryContent: result.summaryContent ?? '',
-        createdAt: compactDividerCreatedAt(result.messages, liveMessages),
-        modeLabel: focus ? `${compactMode} + фокус` : compactMode,
-      })
-
-      // Атомарная транзакция: summary + divider коммитятся вместе. Если abort
-      // прилетит между двумя writes — rollback отменит оба. Defense-in-depth
-      // поверх основного guard'а выше.
-      const db = getDB()
-      const tx = db.transaction(() => {
-        if (result.summaryContent) setChatSummary(chatId, result.summaryContent)
-        // Персистентный трим tail'а: без него ужатые tool-результаты жили бы
-        // только в текущем контексте — следующий chat:send пересобрал бы из БД
-        // полный вес мега-хода. saveMessage ниже инвалидирует кэш истории.
-        const trimmedMsgs = persistTailToolTrim(result.messages, liveMessages)
-        if (trimmedMsgs > 0) {
-          log('[chat:compact] chatId=%s: персистентный трим tool_steps в %d Message', chatId, trimmedMsgs)
-        }
-        saveMessage(divider)
-      })
-      if (controller.signal.aborted) {
-        log('[chat:compact] aborted (pre-tx) chatId=%s — summary & divider NOT applied', chatId)
-        compactOutcome = 'cancelled'
-        return { cancelled: true, error: 'Сжатие отменено' }
-      }
-      tx()
-
-      // Пишем summary в chat_summaries (перезаписывает старое, как при
-      // авто-компакции). Это нужно для будущего system prompt AI.
-      // (Выше уже выполнено в транзакции; этот блок памяти extraction
-      // запускаем только если summary реально записан.)
-      if (result.summaryContent) {
-        // Захватываем в константу: внутри async-замыкания ниже TS теряет
-        // narrowing по result.summaryContent (string | undefined).
-        const summaryText = result.summaryContent
-        // Фаза 3: compaction-триггер памяти — sync summary → memory_items
-        // (episodic). Fire-and-forget — не блокируем /compact.
-        ;(async () => {
-          try {
-            let compactionProjectId: string | undefined
-            const wctx = (() => { try { return getChatWorkdirContext(chatId) } catch { return null } })()
-            if (wctx?.workdir) {
-              const found = getAllProjects().find(p => p.workdir === wctx.workdir)
-              compactionProjectId = found?.id
-            }
-            await onCompactionTrigger(store, {
-              chatId,
-              summary: summaryText,
-              projectId: compactionProjectId,
-            })
-          } catch (e) {
-            log('[chat:compact] memory extraction failed: %s', (e as Error).message)
-          }
-        })()
-      }
-
-      // Сообщения НЕ удаляем из БД. AI-контекст ограничен live-подмножеством
-      // (после divider'а) + summary в system prompt.
-      log('[chat:compact] chatId=%s: removed=%d сообщ., trimmed=%d tool-рез., tokens %d→%d (saved %d)',
-        chatId, result.removedCount, result.trimmedToolResults ?? 0, tokensBefore, tokensAfter, tokensBefore - tokensAfter)
-
-      // Сброс last_usage — иначе context:calculate пересоберёт real-снапшот
-      // из устаревшего promptTokens (до-сжатия), и индикатор контекста
-      // покажет старое значение. Эмитим пост-сжатый estimate честно как
-      // 'estimate' (в UI «≈»): provider usage после сжатия ещё не существует.
-      clearChatLastUsage(chatId)
-      forgetContextUsage(chatId)
-      if (ctxSettings.tokenCounterEnabled) {
-        try {
-          const contextWindow = realContextWindow
-          const sysPrompt = await getSystemPrompt(store, chatId)
-          const snapshot = buildSnapshotFromEstimate(result.messages, contextWindow, {
-            systemPrompt: sysPrompt,
-            currentMsgTokens: 0,
-            includeToolSchemas: true,
-            toolSchemas: buildContextToolSchemas(store, chatId, result.messages),
-            calibrationKey: calibration,
-          })
-          const win = mainWindow.getWindow()
-          const payload = {
-            ...buildContextUsagePayload({
-              chatId,
-              snapshot,
-              source: 'estimate' as const,
-              scope: 'next_request' as const,
-              compressed: true,
-              // Кол-во сообщений должно соответствовать breakdown.history —
-              // он посчитан по result.messages (tail). Раньше здесь стоял
-              // liveMessages.length (до-сжатия) и ринг показывал «5k tok (40 сообщ.)»,
-              // хотя 5k — это токены tail'а.
-              historyMessages: result.messages.length,
-              toolCallsCount: countToolCalls(history),
-            }),
-            ...getChatCost(chatId),
-          }
-          rememberContextUsage(payload)
-          win?.webContents.send(IPC_EVENTS.CONTEXT_USAGE, payload)
-        } catch (e) {
-          log('[chat:compact] post-compact CONTEXT_USAGE emit failed: %s', (e as Error).message)
-        }
-      }
-
-      const win = mainWindow.getWindow()
-      emitChatCompacted(win, {
-        chatId,
-        dividerMessageId: divider.id,
-        removedCount: result.removedCount,
-        tokensBefore,
-        tokensAfter,
-        trigger: 'manual',
-      })
-
-      return {
-        messages: slimMessagesForUI(getMessages(chatId)),
-        stats: {
-          removedCount: result.removedCount,
-          tokensBefore,
-          tokensAfter,
-          tokensSaved: Math.max(0, tokensBefore - tokensAfter),
-          dividerMessageId: divider.id,
-          mode: compactMode,
-          focus: focus || undefined,
-        },
-      }
-    } catch (e) {
-      log('[chat:compact] error chatId=%s: %s', chatId, (e as Error).message)
-      compactOutcome = 'error'
-      return { error: `Ошибка сжатия контекста: ${(e as Error).message}` }
-    } finally {
-      // Всегда убираем AbortController из map — даже на cancel/error/early-return.
-      // Без этого повторный /compact после cancel думал бы что он ещё активен.
-      compactRuns.delete(chatId)
-      updateForegroundBusy()
-      // Терминальный статус для сайдбара (гасим «compacting»-спиннер, ставим
-      // бейдж ✓/✗/— как unread). Эмитим ПОСЛЕ compactRuns.delete, чтобы
-      // renderer не видел «compacting» у уже свободного чата.
-      emitRunStatus(mainWindow.getWindow(), chatId, compactOutcome)
-      // Запускаем накопленные запросы из очереди (если во время сжатия пришли
-      // новые chat:send — они стояли в chatQueues, т.к. compactRuns.has
-      // блокировал их старт). drainQueue безопасен при пустой очереди.
-      drainQueue(mainWindow.getWindow(), chatId)
-    }
+    // Вся логика живёт в chatCompactRun.ts — её же вызывает умное автосжатие
+    // после успешного хода агента (scheduleSmartCompact в chatSendEngine).
+    // Повторный запуск во время идущего сжатия отклоняется слотом compactRuns:
+    // состояние первой операции при этом НЕ трогается.
+    return runChatCompact({
+      store,
+      chatId,
+      args,
+      win: mainWindow.getWindow(),
+      sender: event.sender,
+      trigger: 'manual',
+    })
   })
 
-  // ── chat:compact:cancel — отмена ручной компакции по Stop-кнопке ──────
+  /**
+   * chat:compactSuggested — «умная» кнопка «Сжать сейчас» (карточка-напоминание
+   * и панель кольца контекста).
+   *
+   * Режим выбирает main по замеру контекста: сначала бесплатная чистка
+   * инструментов, полная smart-компакция — только если чистки не хватило до
+   * autoAt (или чистить было нечего). Renderer лишь показывает подпись,
+   * посчитанную по тем же порогам, — чтобы кнопка не разошлась с тем, что
+   * реально произойдёт (вес системного промпта и схем знает только main).
+   *
+   * Явный /compact <режим> по-прежнему идёт через chat:compact и уважает
+   * выбранный пользователем режим.
+   */
+  ipcMain.handle('chat:compactSuggested', async (_event, chatId: string) => {
+    return runSuggestedCompact({ store, chatId, win: mainWindow.getWindow() })
+  })
+
+  /**
+   * chat:compactPreview — что даст лёгкая очистка инструментов прямо сейчас.
+   *
+   * Кнопка сжатия в кольце контекста больше не судит только по числу токенов:
+   * она показывает ожидаемую экономию, а если чистить нечего — честное
+   * «Инструменты очищены ✓». Анализ кэшируется и сбрасывается вместе с
+   * кэшем истории чата.
+   */
+  ipcMain.handle('chat:compactPreview', async (_event, chatId: string) => {
+    return getCompactCleanupPreview(store, chatId)
+  })
+
+  // ── chat:compact:cancel — отмена идущей компакции (Stop, карточка, индикатор) ──
   // Прерывает LLM-стрим резюме (controller.abort) БЕЗ применения частичного
   // результата. chat:compact сам выйдет через guard `if (aborted)` и вернёт
-  // {cancelled:true} — renderer покажет toast и сбросит isCompacting.
-  // Идемпотентно: повторный cancel для уже завершённого/несуществующего
-  // run'а возвращает {cancelled:false} — UI это игнорирует.
+  // {cancelled:true}. Идемпотентно: cancel для завершённой/несуществующей
+  // операции возвращает {cancelled:false}. Отмена во время коммита (фаза
+  // 'saving') отклоняется — прерывать синхронную транзакцию поздно.
   ipcMain.handle('chat:compact:cancel', (_, chatId?: string) => {
     if (!chatId) return { cancelled: false }
-    const controller = compactRuns.get(chatId)
-    if (!controller) return { cancelled: false }
-    controller.abort()
-    // Удаление из map сделает сам chat:compact в своём finally; здесь
-    // не трогаем — иначе abort потеряет ссылку на controller до того,
-    // как chat:compact проверит signal.aborted.
-    log('[chat:compact:cancel] aborted chatId=%s', chatId)
-    return { cancelled: true }
+    return cancelChatCompact(chatId)
+  })
+
+  // ── chat:compact:canRestore — можно ли откатить это сжатие ────────────────
+  // Кнопка «Вернуть контекст» в разделителе показывается только когда в
+  // chat_compact_history есть не откатанная запись И divider ещё существует.
+  ipcMain.handle('chat:compact:canRestore', (_, chatId: string, dividerMessageId: string) => {
+    if (!chatId || !dividerMessageId) return false
+    // Во время активного рана/сжатия откат запрещён: история меняется на ходу.
+    if (activeRuns.has(chatId) || activeRunMeta.has(chatId) || compactRuns.has(chatId)) return false
+    return canRestoreCompact(chatId, dividerMessageId)
+  })
+
+  // ── chat:compact:restore — вернуть контекст до сжатия ─────────────────────
+  // Сообщения при сжатии не удалялись, поэтому откат = вернуть резюме, убрать
+  // divider и восстановить ужатые tool_steps (см. chatCompactRestore.ts).
+  ipcMain.handle('chat:compact:restore', (_, chatId: string, dividerMessageId?: string) => {
+    if (!chatId) return { error: 'Не указан чат' }
+    if (activeRuns.has(chatId) || activeRunMeta.has(chatId) || compactRuns.has(chatId)) {
+      return { error: 'Чат занят — дождитесь завершения операции.' }
+    }
+    const result = restoreCompact(chatId, dividerMessageId)
+    if (result.messages) {
+      emitChatCompacted(mainWindow.getWindow(), {
+        chatId,
+        dividerMessageId: dividerMessageId ?? '',
+        removedCount: 0,
+        tokensBefore: 0,
+        tokensAfter: 0,
+        trigger: 'restore',
+      })
+    }
+    return result
   })
 
   registerForkIPC()

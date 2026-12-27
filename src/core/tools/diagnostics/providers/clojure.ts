@@ -2,7 +2,7 @@
 
 import { resolve } from 'path'
 import { runDiagnosticCommand, isCommandAvailable } from '../runner'
-import { hasAnyMarker, hasFileMatching } from './_utils'
+import { hasAnyMarker, hasFileMatching, filterEntriesByFiles, commandFailure } from './_utils'
 import type { DiagnosticProvider, DiagnosticEntry } from '../types'
 
 // clj-kondo JSON: { findings: [{ filename, row, col, level, message, type }] }
@@ -33,6 +33,7 @@ function parseCljKondoJson(stdout: string): DiagnosticEntry[] {
 
 export const clojureProvider: DiagnosticProvider = {
   name: 'clojure',
+  executesProjectCode: true,
 
   detect(dir) {
     return hasAnyMarker(dir, ['project.clj', 'deps.edn', 'shadow-cljs.edn']) ||
@@ -41,18 +42,26 @@ export const clojureProvider: DiagnosticProvider = {
 
   async run(dir, files?) {
     // 1. clj-kondo (project-level linter)
-    if (await isCommandAvailable('clj-kondo --version')) {
+    if (await isCommandAvailable('clj-kondo --version', dir)) {
       const res = await runDiagnosticCommand(
         'clj-kondo --lint . --format json',
         dir, 120_000,
       )
       if (!res.failed) {
-        return { entries: parseCljKondoJson(res.stdout) }
+        const parsed = parseCljKondoJson(res.stdout)
+        // clj-kondo всегда линтит проект целиком; раньше результат не
+        // фильтровался и в ответ на один файл прилетали чужие находки.
+        const entries = files?.length ? filterEntriesByFiles(parsed, dir, files) : parsed
+        const failure = commandFailure(res, 'clj-kondo', parsed.length)
+        if (!failure) {
+          return { entries, checkedFiles: files?.length ? files.map(f => resolve(dir, f)) : undefined }
+        }
+        return { entries, failed: failure }
       }
     }
 
     // 2. Fallback: clojure -M -e "(load-file ...)" per-file (syntax only)
-    if (files && files.length > 0 && await isCommandAvailable('clojure --version')) {
+    if (files && files.length > 0 && await isCommandAvailable('clojure --version', dir)) {
       const entries: DiagnosticEntry[] = []
       for (const f of files) {
         const fp = resolve(dir, f).replace(/\\/g, '/')
@@ -77,6 +86,7 @@ export const clojureProvider: DiagnosticProvider = {
 
     return {
       entries: [],
+      unavailable: true,
       note: 'clj-kondo not installed — Clojure diagnostics skipped. Install: https://github.com/clj-kondo/clj-kondo',
     }
   },

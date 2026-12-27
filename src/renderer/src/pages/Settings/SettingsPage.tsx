@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, memo, useMemo } from 'react'
 import { createPortal } from 'react-dom'
-import { motion, AnimatePresence } from 'framer-motion'
+import { motion, AnimatePresence, useReducedMotion } from 'framer-motion'
 import { useShallow } from 'zustand/react/shallow'
 import { useSettingsStore } from '../../store/settings.store'
 import { useUIStore, DEFAULT_THEME_SCHEDULE } from '../../store/ui.store'
@@ -28,7 +28,12 @@ import Select from '../../components/ui/Select/Select'
 import SegmentedControl from '../../components/ui/SegmentedControl/SegmentedControl'
 import Stepper from '../../components/ui/Stepper/Stepper'
 import { SectionTitle, Field, Group, ConfirmButton, GROUP_TOGGLE_EVENT } from '../../components/settings/SettingsPrimitives'
+import VoiceInputButton from '../../components/ui/VoiceInputButton/VoiceInputButton'
+import type { SttProviderId, VoiceLanguage, VoiceModelId, VoiceModelInfo } from '../../../../shared/voice'
 import { MSG_ANIM_VARIANTS } from '../../components/ui/MessageBubble/MessageBubble'
+import { CompletionGlow } from '../../components/ui/MessageBubble/CompletionGlow'
+import { defaultCompletionEffect, normalizeCompletionEffect, type CompletionEffect } from '../../store/completionEffect'
+import { isValidHex, normalizeHex } from '../../utils/colorUtils'
 import { playNavigateSound, setSoundVolume as setSoundVolumeModule, setSoundAssignmentsFlag } from '../../utils/sounds'
 import { applyFontToDOM, applyMonoToDOM, injectCustomFonts, applyAccentToDOM, applyGlassToDOM, applyDensityToDOM, applyGradientAccentToDOM, applyCustomThemeToDOM, applyBgImageToDOM, applyRainbowAccentToDOM, applyFontSizeToDOM } from '../../App'
 import type { CustomFont } from '../../App'
@@ -151,12 +156,22 @@ const FIELD_INDEX: { section: Section; id: string; label: string; keywords?: str
   { section: 'appearance', id: 'showTime', label: 'Время сообщений', keywords: ['время', 'таймстамп'] },
   { section: 'appearance', id: 'userMarkdown', label: 'Markdown в своих сообщениях', keywords: ['markdown', 'разметка'] },
   { section: 'appearance', id: 'sendEffect', label: 'Эффект отправки', keywords: ['эффект', 'ripple'] },
+  { section: 'appearance', id: 'completionEffect', label: 'Эффект завершения ответа', keywords: ['волна', 'завершение', 'эффект', 'шейдер', 'прилив', 'аврора', 'перелив', 'анимация', 'ответ', 'completion', 'glow'] },
   // Голос
   { section: 'voice', id: 'wakeWord', label: 'Wake word', keywords: ['вейк', 'слово', 'активация'] },
   { section: 'voice', id: 'voiceId', label: 'Голос ассистента', keywords: ['голос', 'tts', 'озвучка'] },
-  { section: 'voice', id: 'sttProvider', label: 'Распознавание речи', keywords: ['stt', 'whisper', 'распознавание', 'микрофон'] },
-  { section: 'voice', id: 'sttModelSize', label: 'Размер модели Whisper', keywords: ['whisper', 'модель', 'tiny', 'base'] },
+  { section: 'voice', id: 'sttProvider', label: 'Движок распознавания речи', keywords: ['stt', 'распознавание', 'микрофон', 'gigaam', 'whisper', 'groq'] },
+  { section: 'voice', id: 'sttLocalModel', label: 'Локальная модель распознавания', keywords: ['модель', 'gigaam', 'whisper', 'vad'] },
+  { section: 'voice', id: 'sttLanguage', label: 'Язык распознавания', keywords: ['язык', 'ru', 'en'] },
+  { section: 'voice', id: 'sttLive', label: 'Живое распознавание', keywords: ['живое', 'поток', 'partial'] },
+  { section: 'voice', id: 'sttVad', label: 'Определение речи (VAD)', keywords: ['vad', 'тишина', 'пауза'] },
+  { section: 'voice', id: 'sttAutoStopMs', label: 'Авто-стоп по паузе', keywords: ['автостоп', 'пауза'] },
+  { section: 'voice', id: 'sttTextMode', label: 'Обработка текста', keywords: ['текст', 'пунктуация'] },
   { section: 'voice', id: 'groqApiKey', label: 'Groq API key', keywords: ['groq', 'ключ'] },
+  { section: 'voice', id: 'sttApiBaseUrl', label: 'Адрес STT-сервера', keywords: ['api', 'сервер', 'url', 'openai'] },
+  { section: 'voice', id: 'sttApiKey', label: 'STT API key', keywords: ['ключ', 'api'] },
+  { section: 'voice', id: 'sttApiModel', label: 'Модель STT API', keywords: ['модель', 'api'] },
+  { section: 'voice', id: 'voice-test', label: 'Проверить распознавание', keywords: ['тест', 'проверка', 'голос'] },
   // Агент
   { section: 'agent', id: 'enableThinking', label: 'Режим размышлений', keywords: ['мышление', 'thinking', 'мысли'] },
   { section: 'agent', id: 'toolOutputMode', label: 'Вывод инструментов', keywords: ['инструменты', 'тул', 'вывод'] },
@@ -186,6 +201,7 @@ const FIELD_INDEX: { section: Section; id: string; label: string; keywords?: str
   { section: 'data', id: 'clearMemory', label: 'Очистить память Syntee', keywords: ['память', 'сброс'] },
   // Уведомления
   { section: 'notifications', id: 'notifEnabled', label: 'Показывать уведомления', keywords: ['уведомления', 'нотификации'] },
+  { section: 'notifications', id: 'notifMode', label: 'Способ отображения уведомлений', keywords: ['уведомления', 'системные', 'оверлей', 'тост'] },
   { section: 'notifications', id: 'activityMonitor', label: 'Показывать активность ИИ', keywords: ['активность', 'информер'] },
   // Хоткеи
   { section: 'hotkeys', id: 'hk-mainWindow', label: 'Открыть/скрыть окно', keywords: ['окно', 'показать'] },
@@ -200,8 +216,13 @@ const FIELD_INDEX: { section: Section; id: string; label: string; keywords?: str
   { section: 'context', id: 'ctx-toolMaxChars', label: 'Макс. символов на тул-результат', keywords: ['обрезка', 'символы', 'тул'] },
   { section: 'context', id: 'ctx-rolling', label: 'Сжатие истории (Rolling Window)', keywords: ['компакция', 'сжатие', 'rolling', 'резюме'] },
   { section: 'context', id: 'ctx-rollingTriggerPct', label: 'Триггер сжатия', keywords: ['процент', 'триггер', 'порог'] },
-  { section: 'context', id: 'ctx-rollingKeepFirst', label: 'Сохранять первых сообщений', keywords: ['сообщения', 'история'] },
-  { section: 'context', id: 'ctx-rollingKeepLast', label: 'Сохранять последних сообщений', keywords: ['сообщения', 'история'] },
+  { section: 'context', id: 'ctx-compactMode', label: 'Режим умного сжатия', keywords: ['авто', 'автоматически', 'подсказки', 'вручную', 'компакция', 'сжатие', 'контекст'] },
+  { section: 'context', id: 'ctx-contextProfile', label: 'Профиль автоконтекста', keywords: ['профиль', 'экономия', 'экономный', 'сбалансированный', 'максимальный', 'бюджет', 'контекст', 'режим'] },
+  { section: 'context', id: 'ctx-contextShadow', label: 'Расширенный теневой расчёт', keywords: ['теневой', 'расчёт', 'оптимизация', 'оценка', 'контекст', 'пороги'] },
+  { section: 'context', id: 'ctx-compactReminders', label: 'Напоминать о сжатии', keywords: ['напоминание', 'уведомление', 'подсказка', 'контекст'] },
+  { section: 'context', id: 'ctx-compactThresholds', label: 'Пороги сжатия', keywords: ['порог', 'токены', 'адаптивно', 'порог сжатия', 'компакция'] },
+  { section: 'context', id: 'ctx-showCompactResult', label: 'Показывать результат сжатия', keywords: ['результат', 'резюме', 'разделитель'] },
+  { section: 'context', id: 'ctx-compactRelevance', label: 'Учитывать релевантность', keywords: ['релевантность', 'приоритет', 'сжатие'] },
   { section: 'context', id: 'ctx-tokenCounter', label: 'Счётчик токенов', keywords: ['токены', 'счётчик', 'кольцо', 'контекст'] },
   { section: 'context', id: 'ctx-diffJournal', label: 'Diff журнал правок', keywords: ['diff', 'журнал', 'правки'] },
   { section: 'context', id: 'ctx-fileMap', label: 'File Map', keywords: ['карта', 'файлы'] },
@@ -895,6 +916,230 @@ const AVATAR_STYLES: { id: string; label: string; icon: IconName | null }[] = [
   { id: 'emoji',  label: 'Эмодзи', icon: 'bot' },
   { id: 'none',   label: 'Нет',    icon: 'x' },
 ]
+
+// ── Эффект завершения ответа: два WebGL-шейдера — «Прилив» и «Аврора» ──
+type CompletionStyle = CompletionEffect['style']
+
+const COMPLETION_STYLE_OPTIONS: { value: CompletionStyle; label: string }[] = [
+  { value: 'tide',   label: 'Прилив' },
+  { value: 'aurora', label: 'Аврора' },
+]
+const COMPLETION_DIRECTION_OPTIONS: { value: CompletionEffect['direction']; label: string }[] = [
+  { value: 'up',   label: 'Снизу вверх' },
+  { value: 'down', label: 'Сверху вниз' },
+]
+const COMPLETION_DEFAULT_CUSTOM_COLOR = '#7dd3fc'
+
+function isDefaultCompletionEffect(e: CompletionEffect): boolean {
+  return (
+    e.enabled === defaultCompletionEffect.enabled &&
+    e.style === defaultCompletionEffect.style &&
+    e.direction === defaultCompletionEffect.direction &&
+    e.color === defaultCompletionEffect.color &&
+    e.intensity === defaultCompletionEffect.intensity &&
+    e.duration === defaultCompletionEffect.duration
+  )
+}
+
+/** Красивый компактный предпросмотр эффекта завершения ответа. */
+function CompletionEffectPreview({ effect }: { effect: CompletionEffect }) {
+  const reducedMotion = useReducedMotion() === true
+  const [manualRun, setManualRun] = useState(0)
+  const [endedSignature, setEndedSignature] = useState<string | null>(null)
+
+  // Подпись текущих параметров: при любом изменении эффект перезапускается,
+  // а после onEnd — останавливается (сравниваем с endedSignature).
+  const signature = `${effect.style}|${effect.direction}|${effect.color}|${effect.intensity}|${effect.duration}|${manualRun}`
+  const canPlay = effect.enabled && !reducedMotion
+  const active = canPlay && endedSignature !== signature
+
+  const replay = () => {
+    if (!canPlay) return
+    setEndedSignature(null)
+    setManualRun(n => n + 1)
+  }
+
+  return (
+    <div className="completion-preview">
+      <div className="completion-preview__stage">
+        <div className="completion-preview__avatar" aria-hidden="true">S</div>
+        <div className="completion-preview__bubble">
+          <span className="completion-preview__line" style={{ width: '86%' }} />
+          <span className="completion-preview__line" style={{ width: '68%' }} />
+          <span className="completion-preview__line" style={{ width: '45%' }} />
+          {active && (
+            <CompletionGlow
+              key={signature}
+              effect={effect}
+              onEnd={() => setEndedSignature(signature)}
+            />
+          )}
+          {!effect.enabled && (
+            <span className="completion-preview__overlay">Эффект выключен</span>
+          )}
+        </div>
+      </div>
+      <div className="completion-preview__actions">
+        <button
+          type="button"
+          className="completion-preview__play"
+          onClick={replay}
+          disabled={!canPlay}
+        >
+          <span className="completion-preview__play-glyph" aria-hidden="true">▶</span>
+          Воспроизвести
+        </button>
+      </div>
+      {reducedMotion && (
+        <span className="completion-preview__hint">Анимации отключены в системе</span>
+      )}
+    </div>
+  )
+}
+
+/** Настройка эффекта завершения ответа: выключатель, стиль, направление, цвет, интенсивность, длительность. */
+function CompletionEffectPanel({ effect, onChange }: {
+  effect: CompletionEffect
+  onChange: (next: CompletionEffect) => void
+}) {
+  const [lastCustomHex, setLastCustomHex] = useState(
+    effect.color !== 'accent' ? effect.color : COMPLETION_DEFAULT_CUSTOM_COLOR,
+  )
+  const [hexDraft, setHexDraft] = useState<string | null>(null)
+
+  const patch = (p: Partial<CompletionEffect>) => {
+    onChange(normalizeCompletionEffect({ ...effect, ...p }))
+  }
+
+  const customColor = effect.color !== 'accent' ? effect.color : lastCustomHex
+  const colorMode = effect.color === 'accent' ? 'accent' : 'custom'
+
+  const pickColorMode = (mode: string) => {
+    setHexDraft(null)
+    if (mode === 'accent') {
+      patch({ color: 'accent' })
+      return
+    }
+    setLastCustomHex(customColor)
+    patch({ color: customColor })
+  }
+
+  const handleHexChange = (raw: string) => {
+    setHexDraft(raw)
+    if (isValidHex(raw)) {
+      const normalized = normalizeHex(raw)
+      setLastCustomHex(normalized)
+      patch({ color: normalized })
+    }
+  }
+
+  return (
+    <div className="completion-effect">
+      <div className="completion-effect__bar">
+        <span className="completion-effect__bar-label">Показывать эффект после ответа ассистента</span>
+        <Toggle aria-label="Эффект завершения ответа" value={effect.enabled} onChange={v => patch({ enabled: v })} />
+      </div>
+
+      <div className="completion-effect__body">
+        <div className="completion-effect__controls">
+          <div className="completion-effect__row">
+            <span className="completion-effect__row-label">Стиль</span>
+            <SegmentedControl
+              value={effect.style}
+              onChange={v => patch({ style: v as CompletionStyle })}
+              options={COMPLETION_STYLE_OPTIONS}
+            />
+          </div>
+
+          <div className="completion-effect__row">
+            <span className="completion-effect__row-label">Направление</span>
+            <SegmentedControl
+              value={effect.direction}
+              onChange={v => patch({ direction: v as CompletionEffect['direction'] })}
+              options={COMPLETION_DIRECTION_OPTIONS}
+            />
+          </div>
+
+          <div className="completion-effect__row">
+            <span className="completion-effect__row-label">Цвет</span>
+            <SegmentedControl
+              value={colorMode}
+              onChange={pickColorMode}
+              options={[
+                { value: 'accent', label: 'Акцент темы' },
+                { value: 'custom', label: 'Свой цвет' },
+              ]}
+            />
+          </div>
+
+          {colorMode === 'custom' && (
+            <div className="completion-effect__color-row">
+              <input
+                type="color"
+                className="completion-effect__color"
+                value={customColor}
+                onChange={e => {
+                  const v = e.target.value
+                  setLastCustomHex(v)
+                  setHexDraft(null)
+                  patch({ color: v })
+                }}
+                aria-label="Пользовательский цвет эффекта"
+              />
+              <input
+                type="text"
+                className="settings-input settings-input--sm completion-effect__hex"
+                value={hexDraft ?? customColor}
+                maxLength={7}
+                spellCheck={false}
+                autoComplete="off"
+                onChange={e => handleHexChange(e.target.value)}
+                onBlur={() => setHexDraft(null)}
+                aria-label="HEX-цвет эффекта"
+              />
+            </div>
+          )}
+
+          <div className="completion-effect__slider">
+            <div className="completion-effect__slider-head">
+              <span className="completion-effect__row-label">Интенсивность</span>
+              <span className="completion-effect__value">{effect.intensity}%</span>
+            </div>
+            <input
+              type="range"
+              min={10}
+              max={100}
+              step={5}
+              value={effect.intensity}
+              onChange={e => patch({ intensity: Number(e.target.value) })}
+              className="settings-slider"
+              aria-label="Интенсивность эффекта"
+            />
+          </div>
+
+          <div className="completion-effect__slider">
+            <div className="completion-effect__slider-head">
+              <span className="completion-effect__row-label">Длительность</span>
+              <span className="completion-effect__value">{(effect.duration / 1000).toFixed(1)} с</span>
+            </div>
+            <input
+              type="range"
+              min={0.6}
+              max={3}
+              step={0.1}
+              value={effect.duration / 1000}
+              onChange={e => patch({ duration: Math.round(Number(e.target.value) * 1000) })}
+              className="settings-slider"
+              aria-label="Длительность эффекта"
+            />
+          </div>
+        </div>
+
+        <CompletionEffectPreview effect={effect} />
+      </div>
+    </div>
+  )
+}
 // 36 встроенных тем (25 тёмных + 11 светлых) — данные из builtinThemes.ts
 // (единый источник: карточки здесь, шаблоны редактора тем, проверка isBuiltin).
 const THEMES = BUILTIN_THEMES.map(t => ({ id: t.id, label: t.label, group: t.group, colors: t.card }))
@@ -1228,6 +1473,11 @@ const AppearanceSection = memo(function AppearanceSection({ settings, onSet }: {
   const systemSyncLight = (settings['systemSyncLight'] as string) || 'light'
   const fontSizeUI = (settings['fontSizeUI'] as number) ?? 14
   const fontSizeChat = (settings['fontSizeChat'] as number) ?? 14
+  // Единый объект настроек эффекта завершения ответа (нормализуем на чтение).
+  const completionEffect = useMemo(
+    () => normalizeCompletionEffect(settings['completionEffect']),
+    [settings],
+  )
 
   // Клик по карточке: встроенная → theme=id; кастомная → activeCustomThemeId + theme='custom'.
   // (Старый код для неактивной кастомной карточки писал uuid в theme — чиним.)
@@ -1267,9 +1517,10 @@ const AppearanceSection = memo(function AppearanceSection({ settings, onSet }: {
       (settings['avatarStyle'] as string || 'hex') !== 'hex' ||
       (settings['showTime'] as string || 'hover') !== 'hover' ||
       !!settings['userMarkdown'] ||
-      settings['sendEffect'] === false
+      settings['sendEffect'] === false ||
+      !isDefaultCompletionEffect(completionEffect)
     )
-  }, [settings])
+  }, [settings, completionEffect])
 
   const handleAppearanceReset = useCallback(() => {
     onSet('theme', 'dark')
@@ -1287,6 +1538,7 @@ const AppearanceSection = memo(function AppearanceSection({ settings, onSet }: {
     onSet('showTime', 'hover')
     onSet('userMarkdown', false)
     onSet('sendEffect', true)
+    onSet('completionEffect', { ...defaultCompletionEffect })
   }, [onSet])
 
   const commitAccent = useCallback((c: string) => {
@@ -2037,6 +2289,18 @@ const AppearanceSection = memo(function AppearanceSection({ settings, onSet }: {
       <Field id="sendEffect" label="Эффект отправки" description="Ripple-вспышка на кнопке при отправке">
         <Toggle value={settings['sendEffect'] !== false} onChange={v => onSet('sendEffect', v)} />
       </Field>
+
+      <Field
+        id="completionEffect"
+        label="Эффект завершения ответа"
+        description="Два живых шейдера — прилив и аврора — переливаются по сообщению после ответа"
+        block
+      >
+        <CompletionEffectPanel
+          effect={completionEffect}
+          onChange={next => onSet('completionEffect', next)}
+        />
+      </Field>
       </Group>
 
       <Group id="appearance-sounds" icon="volume" title="Звуки">
@@ -2046,110 +2310,136 @@ const AppearanceSection = memo(function AppearanceSection({ settings, onSet }: {
   )
 })
 
+/** Выбранная локальная модель — с миграцией легаси-ключа sttModelSize. */
+function resolveSelectedModelId(settings: Record<string, unknown>): VoiceModelId {
+  const v = settings['sttLocalModel']
+  if (v === 'gigaam-v4-ctc-int8' || v === 'whisper-tiny' || v === 'whisper-base') return v
+  if (settings['sttModelSize'] === 'base') return 'whisper-base'
+  return 'gigaam-v4-ctc-int8'
+}
+
 const VoiceSection = memo(function VoiceSection({ settings, onSet }: { settings: Record<string, unknown>; onSet: (k: string, v: unknown) => void }) {
-  const sttProvider = (settings['sttProvider'] as 'local' | 'groq') || 'local'
-  const sttModelSize = (settings['sttModelSize'] as 'tiny' | 'base') || 'tiny'
+  const provider = ((settings['sttProvider'] as SttProviderId) ?? 'local')
+  const selectedModel = resolveSelectedModelId(settings)
+  const language = ((settings['sttLanguage'] as VoiceLanguage) ?? 'ru')
+  const live = settings['sttLive'] !== false
+  const vad = settings['sttVad'] !== false
+  const autoStopMs = Number(settings['sttAutoStopMs']) || 0
+  const textMode = settings['sttTextMode'] === 'verbatim' ? 'verbatim' : 'clean'
 
-  // ── Статус модели Whisper (скачана/скачивается/не скачана) ──
-  const [modelStatus, setModelStatus] = useState<{ status: string; cached: boolean; displaySize: string } | null>(null)
-  const [downloading, setDownloading] = useState(false)
-  const [downloadProgress, setDownloadProgress] = useState(0)
-  const [downloadError, setDownloadError] = useState<string | null>(null)
+  // ── Менеджер моделей: список, прогресс, установка/удаление ──
+  const [models, setModels] = useState<VoiceModelInfo[]>([])
+  const [downloading, setDownloading] = useState<{ id: VoiceModelId; percent: number; message: string } | null>(null)
+  const [modelError, setModelError] = useState<string | null>(null)
+  const [testText, setTestText] = useState('')
+  const [testPartial, setTestPartial] = useState('')
 
-  // Запрос статуса при монтировании / смене размера модели.
-  const refreshStatus = useCallback(() => {
-    if (sttProvider !== 'local') return
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const api = (window as any).syntee
-    api?.voice?.status?.(sttModelSize).then((s: { status: string; cached: boolean; displaySize: string }) => {
-      setModelStatus(s)
-    }).catch(() => {})
-  }, [sttProvider, sttModelSize])
-
-  useEffect(() => { refreshStatus() }, [refreshStatus])
-
-  // Подписка на live-обновления статуса (при фоновом скачивании/преварме).
-  useEffect(() => {
-    if (sttProvider !== 'local') return
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const api = (window as any).syntee
-    if (!api?.voice) return
-    const unsubProgress = api.voice.onProgress?.((info: { stage: string; progress?: number; message?: string }) => {
-      if (info.stage === 'loading-model') {
-        setDownloading(true)
-        setDownloadError(null)
-        if (typeof info.progress === 'number') setDownloadProgress(info.progress)
-        if (info.progress === 100) setDownloading(false)
-      }
-      // Сообщения об ошибках приходят без stage (type:'error' в voice.ipc.ts
-      // пересылает { stage: undefined, message: "..." }). Раньше они
-      // игнорировались — юзер видел «Ошибка загрузки» без деталей.
-      if (info.message && !info.stage) {
-        setDownloadError(info.message)
-        setDownloading(false)
-      }
-    })
-    const unsubStatus = api.voice.onStatus?.((info: { status: string; cached: boolean; displaySize: string }) => {
-      setModelStatus(info)
-      if (info.status === 'ready' || info.status === 'idle') {
-        setDownloading(false)
-        setDownloadError(null)
-      }
-    })
-    return () => { unsubProgress?.(); unsubStatus?.() }
-  }, [sttProvider])
-
-  const handleDownload = useCallback(async () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const api = (window as any).syntee
-    if (!api?.voice?.download) return
-    setDownloading(true)
-    setDownloadProgress(0)
-    setDownloadError(null)
+  const refresh = useCallback(async () => {
     try {
-      const res = await api.voice.download(sttModelSize)
-      if (res?.ok) {
-        setDownloadProgress(100)
-        refreshStatus()
-      }
-    } catch { /* ошибка пришла через progress */ }
-    finally { setDownloading(false) }
-  }, [sttModelSize, refreshStatus])
+      setModels(await window.syntee.voice.models.list())
+    } catch { /* движок недоступен (например, окно без preload) */ }
+  }, [])
 
-  const statusBadge = (() => {
-    if (!modelStatus) return null
-    const isReady = modelStatus.cached || modelStatus.status === 'ready'
-    if (downloading) {
-      return (
-        <div className="voice-model-status voice-model-status--downloading">
-          <span className="voice-model-spinner" />
-          <span>Скачивание... {downloadProgress > 0 ? `${downloadProgress}%` : ''}</span>
-        </div>
-      )
+  useEffect(() => { void refresh() }, [refresh])
+
+  useEffect(() => {
+    const unsub = window.syntee.voice.onProgress(p => {
+      if (p.stage === 'download' || p.stage === 'verify' || p.stage === 'load') {
+        if (p.modelId) {
+          setDownloading({ id: p.modelId, percent: p.progress ?? 0, message: p.message || 'Загрузка…' })
+        }
+        return
+      }
+      if (p.stage === 'done') {
+        setDownloading(null)
+        setModelError(null)
+        void refresh()
+      } else if (p.stage === 'error') {
+        setDownloading(null)
+        setModelError(p.message || 'Не удалось загрузить модель')
+        void refresh()
+      } else if (p.stage === 'remove') {
+        void refresh()
+      }
+    })
+    return unsub
+  }, [refresh])
+
+  const handleDownload = useCallback(async (id: VoiceModelId) => {
+    setModelError(null)
+    setDownloading({ id, percent: 0, message: 'Подготовка…' })
+    try {
+      const res = await window.syntee.voice.models.download(id)
+      if (!res.ok) setModelError(res.error || 'Не удалось скачать модель')
+    } catch (e) {
+      setModelError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setDownloading(null)
+      void refresh()
     }
-    if (isReady) {
-      return (
-        <div className="voice-model-status voice-model-status--ready">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
-          <span>Скачана ({modelStatus.displaySize})</span>
-        </div>
-      )
+  }, [refresh])
+
+  const handleRemove = useCallback(async (id: VoiceModelId) => {
+    setModelError(null)
+    try {
+      const res = await window.syntee.voice.models.remove(id)
+      if (!res.ok) setModelError(res.error || 'Не удалось удалить модель')
+    } catch (e) {
+      setModelError(e instanceof Error ? e.message : String(e))
+    } finally {
+      void refresh()
     }
-    if (modelStatus.status === 'error' || downloadError) {
-      return (
-        <div className="voice-model-status voice-model-status--error">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-          <span>Ошибка загрузки</span>
-        </div>
-      )
-    }
+  }, [refresh])
+
+  const localModels = models.filter(m => m.kind !== 'vad')
+  const vadModel = models.find(m => m.kind === 'vad')
+  // Подписи в селекте — короткие: полное описание модели видно в списке ниже.
+  const modelOptions = localModels.length > 0
+    ? localModels.map(m => ({
+        value: m.id,
+        label: m.label,
+        hint: `${m.sizeLabel}${m.installed ? ' · установлена' : ''}`,
+      }))
+    : [
+        { value: 'gigaam-v4-ctc-int8', label: 'GigaAM v4 CTC E2E (INT8)', hint: '~242 МБ' },
+        { value: 'whisper-tiny', label: 'Whisper Tiny', hint: '~150 МБ' },
+        { value: 'whisper-base', label: 'Whisper Base', hint: '~290 МБ' },
+      ]
+
+  const renderModelRow = (m: VoiceModelInfo) => {
+    const dl = downloading && downloading.id === m.id ? downloading : null
     return (
-      <div className="voice-model-status voice-model-status--idle">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-        <span>Не скачана{modelStatus.displaySize ? ` (${modelStatus.displaySize})` : ''}</span>
+      <div className="voice-model-row" key={m.id}>
+        <div className="voice-model-row-info">
+          <div className="voice-model-row-title">
+            {m.label}
+            <span className="voice-model-row-size">{m.sizeLabel}</span>
+          </div>
+          <div className="voice-model-row-desc">{m.description}</div>
+        </div>
+        <div className="voice-model-row-actions">
+          {dl ? (
+            <div className="voice-model-progress" title={`${dl.percent}%`}>
+              <div className="voice-model-progress-bar" style={{ width: `${Math.max(2, dl.percent)}%` }} />
+            </div>
+          ) : m.installed ? (
+            <>
+              <div className="voice-model-status voice-model-status--ready">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                <span>Установлена</span>
+              </div>
+              <button className="voice-model-remove-btn" onClick={() => void handleRemove(m.id)}>Удалить</button>
+            </>
+          ) : (
+            <button className="voice-model-download-btn" onClick={() => void handleDownload(m.id)}>
+              <AppIcon name="download" size="xs" />
+              Скачать
+            </button>
+          )}
+        </div>
       </div>
     )
-  })()
+  }
 
   return (
     <>
@@ -2168,63 +2458,128 @@ const VoiceSection = memo(function VoiceSection({ settings, onSet }: { settings:
         </Field>
       </Group>
 
-      <SectionTitle description="Движок для кнопки микрофона в строке ввода">Голосовой ввод в чате</SectionTitle>
+      <SectionTitle description="Единый движок: локальные модели, Groq или свой STT-сервер">Распознавание речи</SectionTitle>
 
-      <Group id="voice-stt" icon="mic" title="Распознавание речи">
-        <Field id="sttProvider" label="Провайдер STT">
+      <Group id="voice-stt" icon="mic" title="Движок и язык">
+        <Field id="sttProvider" label="Где распознавать" description="Локально — приватно и без интернета. API — быстрее на слабом ПК, но аудио уходит на сервер.">
           <Select
-            value={sttProvider}
+            value={provider}
             onChange={v => onSet('sttProvider', v)}
             options={[
-              { value: 'local', label: 'Локальный Whisper', hint: 'оффлайн, без лимитов' },
-              { value: 'groq', label: 'Groq Whisper API', hint: 'нужен ключ' },
+              { value: 'local', label: 'Локально', hint: 'офлайн, GigaAM / Whisper' },
+              { value: 'groq', label: 'Groq API', hint: 'whisper-large-v3' },
+              { value: 'api', label: 'Свой сервер', hint: 'OpenAI-совместимый' },
             ]}
           />
         </Field>
-        {sttProvider === 'local' && (
-          <>
-            <Field id="sttModelSize" label="Размер модели Whisper" description="Меньше — быстрее и экономнее. tiny по умолчанию, base точнее на русском.">
-              <Select
-                value={sttModelSize}
-                onChange={v => onSet('sttModelSize', v)}
-                options={[
-                  { value: 'tiny', label: 'tiny', hint: '~40MB, быстро — рекомендуется' },
-                  { value: 'base', label: 'base', hint: '~140MB, точнее на русском' },
-                ]}
-              />
-            </Field>
-            {/* Блок статуса модели + кнопка скачать */}
-            <div className="voice-model-block">
-              {statusBadge}
-              {!downloading && !(modelStatus?.cached || modelStatus?.status === 'ready') && (
-                <motion.button className="voice-model-download-btn" onClick={handleDownload} whileHover={whileHoverWide} whileTap={whileTapWide} transition={springHover}>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                  Скачать модель
-                </motion.button>
-              )}
-              {downloading && (
-                <div className="voice-model-progress">
-                  <div className="voice-model-progress-bar" style={{ width: `${downloadProgress}%` }} />
-                </div>
-              )}
-              {downloadError && (
-                <div className="voice-model-error-text" title={downloadError}>
-                  {downloadError}
-                </div>
-              )}
-            </div>
-            <div className="settings-info-note">
-              Модель кэшируется локально и скачивается один раз. После этого распознавание
-              работает полностью оффлайн. Фоновая загрузка начинается автоматически при старте
-              приложения — здесь можно скачать вручную или проверить статус.
-            </div>
-          </>
-        )}
-        {sttProvider === 'groq' && (
+        <Field id="sttLanguage" label="Язык" description="Фиксированный язык точнее; «авто» поддерживают Whisper и большинство API.">
+          <Select
+            value={language}
+            onChange={v => onSet('sttLanguage', v)}
+            options={[
+              { value: 'ru', label: 'Русский' },
+              { value: 'en', label: 'English' },
+              { value: 'auto', label: 'Авто', hint: 'Whisper / API' },
+            ]}
+          />
+        </Field>
+        <Field id="sttTextMode" label="Обработка текста" description="«Чистый» убирает артефакты движка и лишние повторы, но не меняет смысл.">
+          <Select
+            value={textMode}
+            onChange={v => onSet('sttTextMode', v)}
+            options={[
+              { value: 'clean', label: 'Чистый', hint: 'пунктуация, анти-повторы' },
+              { value: 'verbatim', label: 'Дословный', hint: 'как распознано' },
+            ]}
+          />
+        </Field>
+      </Group>
+
+      {provider === 'local' && (
+        <Group id="voice-models" icon="cpu" title="Локальные модели">
+          <Field id="sttLocalModel" label="Модель распознавания" description="GigaAM v4 — точнее на русском и с пунктуацией. Whisper — если GigaAM не подходит по скорости.">
+            <Select value={selectedModel} onChange={v => onSet('sttLocalModel', v)} options={modelOptions} />
+          </Field>
+          <div className="voice-model-block voice-model-block--list">
+            {models.length === 0 ? (
+              <div className="voice-model-status voice-model-status--idle"><span>Проверяю модели…</span></div>
+            ) : (
+              localModels.map(renderModelRow)
+            )}
+            {vadModel && renderModelRow(vadModel)}
+            {modelError && <div className="voice-model-error-text">{modelError}</div>}
+          </div>
+          <div className="settings-info-note">
+            Модели скачиваются один раз и проверяются по sha256. Распознавание идёт на CPU
+            (GigaAM v4: ~0.25 с на 10 с речи) и выгружается из памяти после 10 минут простоя.
+            Модель определяется автоматически при первом нажатии микрофона, если ещё не установлена.
+          </div>
+        </Group>
+      )}
+
+      <Group id="voice-live" icon="activity" title="Живая диктовка">
+        <Field id="sttLive" label="Живое распознавание" description="Показывать предварительный текст, пока вы говорите, и вставлять его по паузам.">
+          <Toggle value={live} onChange={v => onSet('sttLive', v)} />
+        </Field>
+        <Field id="sttVad" label="Определение речи (VAD)" description="Silero VAD отделяет голос от тишины и шума и режет длинную диктовку по паузам — так модель не «галлюцинирует» на паузах.">
+          <Toggle value={vad} onChange={v => onSet('sttVad', v)} />
+        </Field>
+        <Field id="sttAutoStopMs" label="Авто-стоп по паузе" description="Останавливать запись самой после паузы (секунды). 0 — только вручную. Работает при включённом VAD.">
+          <input
+            className="settings-input"
+            style={{ width: 90 }}
+            type="number"
+            min={0}
+            step={0.5}
+            value={autoStopMs ? autoStopMs / 1000 : 0}
+            onChange={e => onSet('sttAutoStopMs', Math.max(0, Number(e.target.value) || 0) * 1000)}
+          />
+        </Field>
+      </Group>
+
+      {provider === 'groq' && (
+        <Group id="voice-groq" icon="downloadCloud" title="Groq Whisper API">
           <Field id="groqApiKey" label="Groq API key" description="Ключ с console.groq.com/keys. Хранится локально, отправляется только на api.groq.com.">
             <input className="settings-input" type="password" value={(settings['groqApiKey'] as string) || ''} onChange={e => onSet('groqApiKey', e.target.value)} placeholder="gsk_..." />
           </Field>
-        )}
+          <Field id="sttApiModel" label="Модель" description="whisper-large-v3 — точнее, whisper-large-v3-turbo — дешевле и быстрее.">
+            <input className="settings-input" value={(settings['sttApiModel'] as string) || ''} onChange={e => onSet('sttApiModel', e.target.value)} placeholder="whisper-large-v3" />
+          </Field>
+        </Group>
+      )}
+
+      {provider === 'api' && (
+        <Group id="voice-api" icon="downloadCloud" title="Свой STT-сервер">
+          <Field id="sttApiBaseUrl" label="Адрес сервера" description="Например https://host/v1 или полный .../audio/transcriptions. Подойдёт любой OpenAI-совместимый сервер.">
+            <input className="settings-input" value={(settings['sttApiBaseUrl'] as string) || ''} onChange={e => onSet('sttApiBaseUrl', e.target.value)} placeholder="https://example.com/v1" />
+          </Field>
+          <Field id="sttApiKey" label="API key" description="Отправляется только на указанный сервер.">
+            <input className="settings-input" type="password" value={(settings['sttApiKey'] as string) || ''} onChange={e => onSet('sttApiKey', e.target.value)} placeholder="sk-..." />
+          </Field>
+          <Field id="sttApiModel" label="Модель" description="Имя модели на сервере, например whisper-1 или gigaam-v3.">
+            <input className="settings-input" value={(settings['sttApiModel'] as string) || ''} onChange={e => onSet('sttApiModel', e.target.value)} placeholder="whisper-1" />
+          </Field>
+        </Group>
+      )}
+
+      <Group id="voice-test" icon="flaskConical" title="Проверка">
+        <div className="voice-test-row" data-field-id="voice-test">
+          <VoiceInputButton
+            variant="wide"
+            label="Проверить распознавание"
+            onPartial={t => { setTestPartial(t); if (t) setTestText('') }}
+            onComplete={t => { setTestPartial(''); setTestText(t) }}
+          />
+          <div className="voice-test-result">
+            {testPartial ? (
+              <span className="voice-test-result--partial">{testPartial}</span>
+            ) : testText ? (
+              <span>{testText}</span>
+            ) : (
+              <span className="voice-test-result--hint">Нажмите и продиктуйте фразу — результат появится здесь.</span>
+            )}
+          </div>
+        </div>
       </Group>
 
       <div className="settings-info-note">
@@ -2897,10 +3252,30 @@ const SHOW_WHEN_LABELS: Record<string, string> = {
 const NotificationsSection = memo(function NotificationsSection({ settings, onSet }: { settings: Record<string, unknown>; onSet: (k: string, v: unknown) => void }) {
   const notifConfig = (settings['notifications'] as {
     enabled: boolean
+    mode?: 'native' | 'overlay'
     types: Record<string, { enabled: boolean; showWhen: string }>
   }) || { enabled: true, types: {} }
 
   const activityConfig = (settings['activityMonitor'] as { enabled: boolean }) || { enabled: false }
+
+  // Способ показа: состояние приходит из main — там же решение, доступен ли
+  // overlay на этой платформе (Linux всегда системные уведомления).
+  const [modeState, setModeState] = useState<import('../../../../shared/types').NotificationModeState | null>(null)
+  const { add: toast } = useToast()
+
+  useEffect(() => {
+    let cancelled = false
+    window.syntee.notification?.getState?.()
+      .then((state) => { if (!cancelled) setModeState(state) })
+      .catch(() => { /* браузерный режим / старый preload */ })
+    return () => { cancelled = true }
+  }, [])
+
+  // До ответа main не показываем переключатель: на Linux он не имеет смысла,
+  // а мигать «оверлей → системные» при открытии настроек незачем.
+  const overlayAvailable = modeState?.overlayAvailable ?? false
+  const nativeSupported = modeState?.nativeSupported ?? true
+  const mode = notifConfig.mode === 'overlay' ? 'overlay' : 'native'
 
   const updateType = (typeId: string, field: 'enabled' | 'showWhen', value: unknown) => {
     const types = { ...(notifConfig.types ?? {}) }
@@ -2912,20 +3287,77 @@ const NotificationsSection = memo(function NotificationsSection({ settings, onSe
     onSet('notifications', { ...notifConfig, enabled: !notifConfig.enabled })
   }
 
+  const updateMode = (value: string) => {
+    onSet('notifications', { ...notifConfig, mode: value === 'overlay' ? 'overlay' : 'native' })
+  }
+
   const toggleActivity = () => {
     onSet('activityMonitor', { enabled: !activityConfig.enabled })
   }
 
+  const sendTestNotification = () => {
+    window.syntee.notification?.test?.()
+      .then((state) => {
+        setModeState(state)
+        toast(
+          state.effectiveMode === 'native'
+            ? 'Отправлено системное уведомление'
+            : 'Отправлено уведомление в оверлее',
+          'success',
+        )
+      })
+      .catch(() => toast('Не удалось отправить уведомление', 'error'))
+  }
+
   return (
     <>
-      <SectionTitle description="Overlay-уведомления и информер активности агента">
+      <SectionTitle description="Системные (Windows / Linux) или оверлей Syntee, информер активности агента">
         Уведомления
       </SectionTitle>
 
       <Group id="notifications-general" icon="bell" title="Общие">
-        <Field id="notifEnabled" label="Показывать уведомления" description="Глобальный вкл/выкл overlay-уведомлений">
+        <Field id="notifEnabled" label="Показывать уведомления" description="Глобальный вкл/выкл уведомлений агента">
           <Toggle value={notifConfig.enabled} onChange={toggleGlobal} />
         </Field>
+
+        {overlayAvailable ? (
+          <Field
+            id="notifMode"
+            label="Способ отображения"
+            description={
+              mode === 'native'
+                ? 'Стандартные уведомления ОС: Action Center в Windows, libnotify в Linux'
+                : 'Оверлей Syntee поверх всех окон: карточки с кнопками действий'
+            }
+          >
+            <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+              <Select
+                value={mode}
+                onChange={updateMode}
+                options={[
+                  { value: 'native', label: 'Системные (рекомендуется)' },
+                  { value: 'overlay', label: 'Оверлей Syntee' },
+                ]}
+                minWidth={240}
+              />
+              <button type="button" className="settings-btn" onClick={sendTestNotification}>
+                Проверить
+              </button>
+            </div>
+          </Field>
+        ) : (
+          <Field
+            id="notifModeNative"
+            label="Способ отображения"
+            description={
+              nativeSupported
+                ? 'Системные уведомления рабочего стола (libnotify). Оверлей доступен только в Windows'
+                : 'Системные уведомления недоступны в этом окружении — уведомления показывает только приложение'
+            }
+          >
+            <span style={{ opacity: 0.6, fontSize: 13 }}>Системные</span>
+          </Field>
+        )}
       </Group>
 
       {notifConfig.enabled && (
@@ -2968,5 +3400,6 @@ const NotificationsSection = memo(function NotificationsSection({ settings, onSe
     </>
   )
 })
+
 
 

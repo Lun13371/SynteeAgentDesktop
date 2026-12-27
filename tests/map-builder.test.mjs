@@ -424,7 +424,7 @@ function loadMapBuilder({ store, indexer, sidecar, semantic, projects }) {
     './mapStore': store,
     './mapResolver': resolverShim,
     './mapSemantic': semantic,
-    './mapAnalytics': { invalidateAnalytics: () => {} },
+    './mapAnalytics': { invalidateAnalytics: () => {}, clearAnalyticsCache: () => {} },
   }
   return transpile('src/core/projectMap/mapBuilder.ts', shim)
 }

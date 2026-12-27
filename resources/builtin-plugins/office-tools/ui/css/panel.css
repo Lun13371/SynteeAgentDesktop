@@ -299,3 +299,59 @@ body {
   font: inherit;
 }
 .ot-num:focus { outline: none; border-color: var(--accent); }
+
+/* ── 2.0: панель правок — проверка, находки, история версий ── */
+.ot-toolbar { display: flex; gap: 8px; margin-top: 8px; }
+.ot-outline-item { display: flex; align-items: center; gap: 6px; }
+.ot-outline-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ot-send-block { flex: none; opacity: 0.55; }
+.ot-outline-item:hover .ot-send-block { opacity: 1; }
+
+.ot-findings { margin-top: 8px; }
+.ot-finding {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  font-size: 12.5px;
+}
+.ot-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.ot-finding-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ot-finding-count {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-2);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0 6px;
+}
+.ot-finding-note { font-size: 11px; color: var(--text-2); margin-top: 4px; }
+.ot-ok { color: #2e7d32; margin-top: 6px; }
+
+.ot-hist-list { border: 1px solid var(--border); border-radius: 10px; background: var(--bg-2); overflow: hidden; }
+.ot-hist-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.ot-hist-row:last-child { border-bottom: none; }
+.ot-hist-meta { flex: 1; min-width: 0; }
+.ot-hist-date { font-size: 12.5px; }
+.ot-hist-size { font-size: 11px; color: var(--text-2); }
+.ot-hist-btns { display: flex; gap: 8px; flex: none; }
+.ot-diff {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-2);
+  font-family: Consolas, 'Courier New', monospace;
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow: auto;
+}

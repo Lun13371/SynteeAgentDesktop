@@ -140,15 +140,24 @@ export const DEFAULT_SETTINGS = {
   emotionModel: 'gpt-5-mini',
   voiceId: 'alloy',
   wakeWord: 'синти',
-  // ─── Голосовой ввод (STT) в инпут-баре ──
-  // sttProvider: 'local' — локальный Whisper через @huggingface/transformers
-  //   (оффлайн, без лимитов/ключей), 'groq' — Groq Whisper API (нужен groqApiKey).
-  sttProvider: 'local' as 'local' | 'groq',
-  // Размер модели локального Whisper: 'tiny' (~40MB, DEFAULT — быстро,
-  // экономно, достаточно для коротких запросов) или 'base' (~140MB, точнее
-  // на русском но тяжелее). small убрана — слишком тяжёлая для desktop.
-  sttModelSize: 'tiny' as 'tiny' | 'base',
-  // API key для Groq fallback (https://console.groq.com/keys).
+  // ─── Голосовой ввод (STT) ──
+  // Единый движок (src/core/voice). Провайдер: 'local' — ONNX-модели на
+  // устройстве (GigaAM v4 по умолчанию), 'groq' — Groq Whisper API,
+  // 'api' — любой OpenAI-совместимый сервер распознавания.
+  // Легаси-ключ sttModelSize больше не пишется, но читается при миграции.
+  // ⚠️ Значения продублированы здесь (а не импортом из shared/voice), чтобы
+  // этот модуль оставался без импортов: тесты транспилируют его отдельно.
+  // Держать в синхроне с VOICE_SETTINGS_DEFAULTS в shared/voice.ts.
+  sttProvider: 'local' as 'local' | 'groq' | 'api',
+  sttLocalModel: 'gigaam-v4-ctc-int8' as 'gigaam-v4-ctc-int8' | 'whisper-tiny' | 'whisper-base',
+  sttLanguage: 'ru' as 'ru' | 'en' | 'auto',
+  sttLive: true,
+  sttVad: true,
+  sttAutoStopMs: 0,
+  sttTextMode: 'clean' as 'verbatim' | 'clean',
+  sttApiBaseUrl: '',
+  sttApiKey: '',
+  sttApiModel: '',
   groqApiKey: '',
   themeSchedule: { enabled: false, lightFrom: '08:00', darkFrom: '20:00' },
   agentPermissions: {
@@ -207,13 +216,17 @@ export const DEFAULT_SETTINGS = {
   // ─── Skills ──
   // Per-skill состояние по id скилла. Само тело скилла читается из .md-файла.
   skillsState: {} as Record<string, import('./types').SkillState>,
-  // ─── Уведомления (overlay) ──
-  // Глобальный вкл/выкл + per-type конфиг: enabled + showWhen
+  // ─── Уведомления ──
+  // Глобальный вкл/выкл + способ показа + per-type конфиг: enabled + showWhen
+  // mode: 'native'  — системные уведомления ОС (Windows Action Center,
+  //                   Linux libnotify). ДЕФОЛТ для обеих платформ.
+  //       'overlay' — собственный overlay-хаб Syntee (Windows-only).
   // showWhen: 'inactive' — только когда главное окно свёрнуто/неактивно,
   //          'always' — показывать всегда (даже поверх активного окна),
   //          'minimized' — только когда окно явно свёрнуто.
   notifications: {
     enabled: true,
+    mode: 'native' as 'native' | 'overlay',
     types: {
       ai_response: { enabled: true, showWhen: 'inactive' as const },
       agent_done: { enabled: true, showWhen: 'inactive' as const },
@@ -253,6 +266,15 @@ export const IPC_EVENTS = {
   CHAT_FILES_RESTORED: 'chat:files:restored',
   CHAT_COMPACTED: 'chat:compacted',
   CHAT_COMPACT_STREAM: 'chat:compact-stream',
+  /**
+   * Единое состояние операции сжатия контекста:
+   * CompactStatePayload { chatId, active, runId?, trigger?, phase?, tokensBefore? }.
+   * Приходит на входе, на каждой смене фазы и на выходе. Renderer НЕ держит
+   * собственных догадок «идёт ли сжатие» — только отражает это событие.
+   */
+  CHAT_COMPACT_STATE: 'chat:compact-state',
+  /** Умное автосжатие: { chatId, active } — начало/конец фонового сжатия. */
+  CHAT_SMART_COMPACT: 'chat:smart-compact',
   CONTEXT_USAGE: 'context:usage',
   MEMORY_MEMORIZED: 'memory:memorized',
   AGENT_ACTION: 'agent:action',
@@ -277,6 +299,9 @@ export const IPC_EVENTS = {
   MCP_SERVERS_CHANGED: 'mcp:servers-changed',
   // Skills: пуш при изменении .syntee/skills/ (watcher обнаружил новые/удалённые .md)
   SKILLS_UPDATED: 'skills:updated',
+  // Источники проекта: в папке проекта появились новые источники
+  // (MCP-серверы/скиллы/команды/плагины) — payload: ProjectSourcesNewEvent.
+  PROJECT_SOURCES_NEW: 'projects:sources-new',
   // Plugins: список/статус/тулы плагинов изменились — renderer перезагружает
   // список целиком (он небольшой). PLUGINS_LOGS — стрим журнала плагина.
   // PLUGINS_UI_MESSAGE — сообщение плагина в его iframe-панель.

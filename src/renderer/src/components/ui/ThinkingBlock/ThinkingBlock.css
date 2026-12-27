@@ -104,18 +104,13 @@
 .tb-chevron--open { transform: rotate(180deg); }
 
 /* ── Тело (раскрытое) ─────────────────────────────────────────── */
-/* Условный рендер: body создаётся только при open=true (TSX {open && ...}).
-   Раньше framer-motion делал height:0→'auto' (JS-измерения каждый кадр).
-   CSS grid замена сломала это (body всегда в DOM → лаги скролла).
-   Теперь: CSS opacity animation на mount — плавное появление без JS. */
+/* Условный рендер: body создаётся только при open=true (закрытый блок = 0
+   узлов в DOM). Раскрытие и сворачивание анимирует AnimatePresence в TSX:
+   height 0 ↔ auto + opacity — раньше тело просто удалялось, и блок
+   рассуждения схлопывался рывком. margin-top держим не на теле: при
+   схлопывании в 0 он оставлял бы ступеньку, отступ даёт .tb-body-inner. */
 .tb-body {
-  margin-top: 2px;
   overflow: hidden;
-  animation: tb-body-enter 0.24s cubic-bezier(0.4, 0, 0.2, 1);
-}
-@keyframes tb-body-enter {
-  from { opacity: 0; }
-  to   { opacity: 1; }
 }
 
 /* Внутренний скролл-контейнер — фиксированный max-height + border-left.
@@ -127,13 +122,15 @@
 .tb-body-inner {
   min-height: 0;
   max-height: 260px;
-  /* Внутренний reasoning-скролл нужен только в обычном сообщении.
-     В ToolChain внешний .tc2-iters уже скроллится сам. */
+  /* Свой предел высоты у рассуждения: длинные мысли не растягивают
+     сообщение, прокручивается только сам текст рассуждения. */
   overflow-y: auto;
   overflow-x: hidden;
   padding: 6px 0 6px 20px;
   border-left: 2px solid var(--overlay-3);
   contain: content;
+  /* Колесо внутри рассуждения не утаскивает за собой сообщение/чат. */
+  overscroll-behavior: contain;
 }
 .tb-body-inner::-webkit-scrollbar { width: 2px; }
 .tb-body-inner::-webkit-scrollbar-track { background: transparent; }

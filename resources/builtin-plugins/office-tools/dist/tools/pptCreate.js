@@ -1,9 +1,10 @@
-// pptCreate — тул ppt_create: .pptx из JSON-спеки + ppt_spec_docs
+// pptCreate — тул ppt_create: .pptx из JSON-спеки
 const state = require('../state')
 const paths = require('../lib/paths')
 const settings = require('../lib/settings')
 const recent = require('../lib/recent')
 const widgets = require('../ui/widgets')
+const registry = require('./registry')
 
 /** ctx для spec-сборщика: картинки/медиа читаются через fs хоста (base64). */
 async function makeCtx() {
@@ -21,7 +22,7 @@ async function makeCtx() {
 async function createPptFile({ path: p, name, spec, template, open }) {
   const api = state.api
   if (!spec || !Array.isArray(spec.slides)) {
-    throw new Error('spec.slides (массив слайдов) обязателен. Формат спеки: тул ppt_spec_docs')
+    throw new Error('spec.slides (массив слайдов) обязателен. Формат спеки: office_help {topic:"ppt_spec"}')
   }
   // Тема/шаблон: параметр тула выигрывает над spec.template
   if (template) spec.template = template
@@ -60,34 +61,25 @@ async function createPptFile({ path: p, name, spec, template, open }) {
 }
 
 function registerPptTools(syntee) {
-  syntee.registerTool({
+  registry.defineCore([{
     name: 'ppt_create',
-    description:
-      'Create a PowerPoint .pptx presentation from a JSON spec. DESIGN TEMPLATES: pass template (theme id like "midnight"/"corporate-blue"/"sunset" — see ppt_templates for all 10, or a path to a .pptx/.potx template file) to auto-apply masters, backgrounds, default text/chart colors and fonts. Also supports: slide layouts (16x9/4x3/wide/custom), themes (fonts), custom slide MASTERS, per-slide backgrounds (color/image), hidden slides, speaker NOTES, slide numbers, text with full styling (bold/italic/color/font/size, bullets, line spacing, shadows, outlines, vertical text), tables (fills, borders, merged cells, zebra, auto-paging), images (contain/cover/crop, rotation, circle crop), 180+ SHAPES with text inside, NATIVE EDITABLE CHARTS (bar/line/pie/doughnut/area/scatter/bubble/radar/3d/combo), media (video/audio/YouTube embed), slide TRANSITIONS (fade/push/wipe/zoom…, auto-advance). Call ppt_spec_docs first for the exact spec format and design patterns.',
+    description: 'Create a NEW PowerPoint .pptx from a JSON spec (to edit an existing deck use ppt_read + ppt_text/ppt_slide/ppt_object — they keep the design). DESIGN TEMPLATES: pass template (built-in theme id like "midnight"/"corporate-blue"/"sunset" — catalog via ppt_templates — or a path to a .pptx/.potx file) to auto-apply masters, backgrounds, text/chart colours and fonts. Spec supports slide layouts, custom masters, backgrounds, hidden slides, speaker notes, slide numbers, styled text with bullets, tables, images, 180+ shapes, NATIVE EDITABLE CHARTS (bar/line/pie/doughnut/area/scatter/bubble/radar/3d/combo), media, transitions. Full spec + design patterns: office_help {topic:"ppt_spec"}.',
     parameters: {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'Absolute output .pptx path. Omit to auto-save into the configured save dir' },
         name: { type: 'string', description: 'File name without extension (used when path omitted)' },
-        template: { type: 'string', description: 'Design template: built-in theme id ("midnight", "corporate-blue", "sunset", "minimal", "forest", "elegant", "startup", "mono", "ocean", "warm-earth" — full list: ppt_templates) or path to .pptx/.potx template file (palette+fonts extracted). Overrides spec.template' },
+        template: { type: 'string', description: 'Design template: built-in theme id (midnight, corporate-blue, sunset, minimal, forest, elegant, startup, mono, ocean, warm-earth) or path to a .pptx/.potx template file. Overrides spec.template' },
         spec: {
           type: 'object',
-          description: 'Presentation spec: { layout?, title?, author?, theme?, masters?, template?, slides: [{ background?, hidden?, notes?, transition?, objects: [...] }] }. See ppt_spec_docs',
+          description: 'Presentation spec: { layout?, title?, author?, theme?, masters?, template?, slides: [{ background?, hidden?, notes?, transition?, objects: [...] }] }. See office_help {topic:"ppt_spec"}',
         },
         open: { type: 'boolean', description: 'Open the file in MS PowerPoint after creation (default false)' },
       },
       required: ['spec'],
     },
     handler: createPptFile,
-  })
-
-  syntee.registerTool({
-    name: 'ppt_spec_docs',
-    description:
-      'Returns the full reference for the ppt_create JSON spec format: all object types (text/table/image/shape/chart/media), styling options, masters, transitions, chart options, and design patterns for beautiful presentations. Read it before building presentations.',
-    parameters: { type: 'object', properties: {} },
-    handler: async () => require('../lib/ppt/specDoc').specDoc(),
-  })
+  }])
 }
 
 module.exports = { registerPptTools, createPptFile }

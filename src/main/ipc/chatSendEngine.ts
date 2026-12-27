@@ -17,10 +17,12 @@ import {
 } from '../../core/db'
 import { getDelegatedRequest } from '../../core/db/delegatedChats'
 import { getContextPreferences, filterContextHistory } from '../../core/db/contextControls'
-import { extractMemoriesFromConversation, saveMemory } from '../../core/memory/MemoryEngine'
-import { saveMemoryItem, bumpMemoryHit, searchAllSources } from '../../core/memory/MemoryStore'
+import { extractMemoriesFromConversation } from '../../core/memory/MemoryEngine'
+import { saveMemoryItem } from '../../core/memory/MemoryStore'
+import { runRecall } from './memoryRecall'
+import { appendTaskDecision, appendTaskFiles, upsertTaskFromTodo } from '../../core/memory/projectTasks'
 import { getGlobalMemoryEnabled, getMemorySettings } from '../../core/memory/globalMemorySettings'
-import { onCompactionTrigger, extractAndSaveFacts } from '../../core/memory/extractor'
+import { onCompactionTrigger } from '../../core/memory/extractor'
 import { extractAndSaveOutcomes } from '../../core/memory/outcomeExtractor'
 import { incrementalUpdateDecision, incrementalUpdateConversation } from '../../core/memory/graphBuilder'
 import { getSubagentRole, buildSubagentSystemPrompt } from '../../shared/subagent-roles'
@@ -32,6 +34,8 @@ import { getAccessToken } from '../services/tokenStore'
 import { getGatewayAuthToken, forceRefreshGatewayToken } from '../services/gatewayClient'
 import { getCodexAccessToken, getCodexAccountId, forceRefreshCodexToken } from '../services/codexAuth'
 import { getToolSchemas, GET_MAIN_CHAT_MESSAGES_SCHEMA, savePlanToFileSync } from '../../core/tools'
+import { READ_CHAT_SCHEMA } from '../../shared/toolSchemas/chats'
+import { executeReadChat } from './readChat'
 import { projectMapQuery } from '../../core/tools/projectMap'
 import { extractFinalPlan } from '../../shared/planParser'
 import { stripFinalMarkers } from '../../shared/finalAnswer'
@@ -48,6 +52,7 @@ import { attachBrowserWorkerBroker, disposeBrowserWorkerBroker } from '../../cor
 import { attachMcpWorkerBroker } from '../../core/mcp/mcpWorkerBroker'
 import { projectRequestHistory } from '../../core/context/historyCompressor'
 import { loadAssistantState } from '../../core/context/assistantState'
+import { repairArchiveFromDb } from './archiveRepair'
 import {
   applyRollingWindowAsync, getContextSettings, estimateTokens, estimateMessagesTokensAsync,
   getModelContextWindow,
@@ -62,17 +67,19 @@ import { getFileCacheSnapshot, mergeFileCache } from '../../core/context/fileRea
 import { getMessagesAfterLatestCompactCached } from './historyCache'
 import { buildContextHistory, countToolCalls, formatReplyQuote } from './chatContextHelpers'
 import { buildContextUsagePayload, type ContextUsageBreakdown, type ContextUsagePayload } from '../../shared/contextUsage'
-import { rememberContextUsage } from './contextUsageCache'
+import { getLastContextUsage, rememberContextUsage } from './contextUsageCache'
+import { prepareContinuation, type Continuation } from './contextContinuity'
+import { contextBudget } from '../../core/context/contextGovernor'
+import { scheduleSmartCompact, yieldCompactSlotForSend } from './chatCompactRun'
 import { slimMessageForUI } from './slimMessages'
 import { log, withLogPrivacy } from '../../core/logger'
 import { perfMark, perfEvent, perfPhaseAsync } from '../../core/performanceDiagnostics'
 import { getMcpManager } from '../../core/mcp/McpManager'
 import { getPluginManager } from '../../core/plugins/pluginManager'
-import { getSkillManager } from '../../core/skills/skillManager'
-import { getSkillInstructions } from '../../core/skills/skillInstructions'
+
 import { resolveActive } from '../services/protectedVarsStore'
 import { secretPlaceholder } from '../../core/prompts/sections/secretsSection'
-import { classifyDiagnosticOutcome, isExplicitTaskContinuation, isVerificationCommand } from '../../shared/types/taskSummary'
+import { classifyDiagnosticOutcome, diagnosticCheckFromMeta, isExplicitTaskContinuation, isVerificationCommand } from '../../shared/types/taskSummary'
 import { DEFAULT_AGENT_SETTINGS } from '../../shared/types'
 import type { Message, AgentSettings, ChatMode, QueueItemMeta, Attachment, AttachmentProcessingResult, ReplyTarget, Dot, DotConfig, Provider } from '../../shared/types'
 import type { OrchestrationModel, OrchestrationProgress, OrchestrationRun, OrchestrationSelection } from '../../shared/orchestration'
@@ -85,7 +92,9 @@ import { executeManageChats } from '../services/delegatedChats'
 import { cleanupOrphanDraftFiles } from './mentions.ipc'
 // Разбитые модули chat.ipc (рефакторинг — код перенесён как есть).
 import { emitTaskSummary } from './taskSummary.ipc'
-import { buildExtensionsReport, getSystemPrompt } from './chatSystemPrompt'
+import { getSystemPrompt } from './chatSystemPrompt'
+import { extensionToolReply } from './extensionTools'
+import { isExtensionGranted } from '../../core/extensions/grants'
 import { processAttachmentsAndStream } from './chatAttachments'
 import { createCompactDivider, emitChatCompacted, getLiveMessages, persistTailToolTrim } from './chatCompaction'
 import { autoNameChat, isChatTitleDefault } from './chatAutoTitle'
@@ -97,7 +106,8 @@ import {
 import {
   activeRuns, activeRunMeta, chatQueues, compactRuns,
   confirmCallbacks, questionCallbacks, emitRunStatus, scheduleIdleExtraction,
-  cancelIdleExtraction, getChatTitleForNotif, type ActiveRun, type QueuedSend,
+  cancelIdleExtraction, runTurnMemoryExtraction, getChatTitleForNotif,
+  type ActiveRun, type QueuedSend,
 } from './chatShared'
 
 // ── Pending attachment paths ─────────────────────────────────────────────────
@@ -111,6 +121,21 @@ import {
 // и отбрасываются — чтобы файлы-сироты не «спасались» вечно.
 const PENDING_ATTACH_TTL_MS = 30 * 60_000
 const pendingAttachmentPaths = new Map<string, Map<string, number>>()
+
+/**
+ * id чатов, прикреплённых пользователем к запросу (вложение kind='chat').
+ * Ссылка на себя отбрасывается. Возвращает пустой массив в обычных
+ * запросах — read_chat тогда не появится в тулсете вообще.
+ */
+function collectAttachedChatIds(attachments: Attachment[] | undefined, currentChatId: string): string[] {
+  const ids = new Set<string>()
+  for (const att of attachments ?? []) {
+    if (att?.kind !== 'chat' || !att.chatId) continue
+    if (att.chatId === currentChatId) continue
+    ids.add(att.chatId)
+  }
+  return [...ids]
+}
 
   /**
    * Реальный запуск воркера для chat:send. Вынесено из ipcMain.handle чтобы
@@ -334,9 +359,7 @@ async function runChatSendScoped(
       for (const [key, value] of Object.entries(secretValuesMap)) {
         if (!value || value.length < 2) continue
         const placeholder = secretPlaceholder(key)
-        while (result.includes(value)) {
-          result = result.replace(value, placeholder)
-        }
+        result = result.split(value).join(placeholder)
       }
       return result
     }
@@ -356,7 +379,10 @@ async function runChatSendScoped(
       ? getLiveMessages(history)
       : filterContextHistory(params.chatId, getMessagesAfterLatestCompactCached(params.chatId, userMsg.id), userMsg.id)
     perfEvent('chat.history.load', perfMark() - historyStarted)
-    const rawHistory = buildContextHistory(liveMessages)
+    const rawHistory = buildContextHistory(liveMessages, {
+      toolTruncEnabled: ctxSettings.toolTruncEnabled,
+      toolMaxChars: ctxSettings.toolMaxChars,
+    })
     // §secrets — маскируем tool-результаты в истории: шаги в БД хранят output
     // тулов, и до фикса onStep-маскировки туда попадали сырые значения секретов
     // → история «возвращала» их модели на следующих ходах. Роль 'tool' —
@@ -374,13 +400,27 @@ async function runChatSendScoped(
 
     const assistantsSettingsSnapshot = getAssistantsSettings()
     const calibration = calibrationKey(mainAssignment?.providerId, mainAssignment?.modelId)
+    // ── Один движок сжатия ────────────────────────────────────────────────
+    // Пока включено умное автосжатие (smartAutoCompact), этот (legacy) путь
+    // в pre-send ОТКЛЮЧЁН: две независимые компании сжатия на одном чате
+    // давали двойную работу и непредсказуемый учёт токенов — pre-send резал
+    // историю по 85% окна СЫРОЙ оценки, а фон следом сжимал тем же по
+    // реальному замеру. Роль «когда сжимать» теперь одна: getCompactThresholds
+    // + scheduleSmartCompact после хода. Legacy остаётся рабочим для тех, у
+    // кого smart-режим выключен (и для incognito-чатов, куда фон не заходит).
+    const legacyRollingActive = ctxSettings.rollingEnabled
+      && !ctxSettings.smartAutoCompact
+      && rawHistory.length > 0
+    if (ctxSettings.rollingEnabled && ctxSettings.smartAutoCompact && rawHistory.length > 0) {
+      log('[chat:send] pre-send rolling window пропущен: включено умное автосжатие (chatId=%s)', params.chatId)
+    }
     // Repeated results should not trigger a paid automatic summary. Keep the
     // original history for the worker, which projects the final request itself.
-    const duplicateOnlyHistory = ctxSettings.rollingEnabled
+    const duplicateOnlyHistory = legacyRollingActive
       ? projectRequestHistory(rawHistory, assistantsSettingsSnapshot, calibration) : undefined
     let processedHistory = rawHistory
     let contextCompressed = false
-    if (ctxSettings.rollingEnabled && rawHistory.length > 0) {
+    if (legacyRollingActive) {
       const realContextWindow = getModelContextWindow(storeData)
       const rollingSettings = { ...ctxSettings, contextLimitTokens: realContextWindow }
 
@@ -545,7 +585,8 @@ async function runChatSendScoped(
     const sendSystemPrompt = localModelAnswer || params.sideChatParentId
       ? undefined
       : await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill, undefined,
-        !!params.imageMode || params.slashCommand?.name === 'image' || getChatModes(dbChatId).imageMode)
+        !!params.imageMode || params.slashCommand?.name === 'image' || getChatModes(dbChatId).imageMode,
+        params.content)
 
     // Request-scoped состояние этого запуска. Каждый chat:send имеет свой
     // собственный экземпляр — буферы не пересекаются между запусками.
@@ -638,6 +679,7 @@ async function runChatSendScoped(
       run.lastOutputAt = now
     }
 
+    let continuation: Continuation | undefined
     const sendDone = (
       fullText: string,
       thinkingText?: string,
@@ -802,17 +844,49 @@ async function runChatSendScoped(
         // Commit final row and recovery-buffer removal together. The message
         // cache/chat touch callback runs after the transaction in the DB helper.
         saveMessageAndDeleteStreamingBuffer(assistantMsg)
+        if (continuation && finishReason !== 'stopped' && finishReason !== 'error') {
+          try {
+            const stats = continuation.finish(assistantMsg)
+            const usage = getLastContextUsage(params.chatId)
+            if (stats && usage && ctxSettings.tokenCounterEnabled) {
+              const payload = { ...usage, continuity: stats }
+              rememberContextUsage(payload)
+              win?.webContents.send(IPC_EVENTS.CONTEXT_USAGE, payload)
+            }
+          } catch { log('[context] recovery measurement skipped') }
+          continuation = undefined
+        }
       } else {
         deleteStreamingBuffer(assistantMsgId)
       }
       if (!params.incognito && !localModelAnswer) {
-        // Fast-path: regex-извлечение для явного «запомни X» / «меня зовут X»
-        // (мгновенно, без LLM). Фаза 3 добавляет LLM-extract на idle/compaction.
+        // Fast-path: явное «запомни X» / «меня зовут X».
+        // Пишем сразу в унифицированное хранилище memory_items (а не только в
+        // legacy `memories`, которое recall_memory не видит), как user_explicit
+        // → pinned: защищено от авто-перезаписи и decay.
         const facts = extractMemoriesFromConversation(params.content, fullText)
-        facts.forEach(f => saveMemory(f))
+        for (const f of facts) {
+          // Ключ нормализуем: «запомни X» и «запомни X, пожалуйста» должны
+          // обновлять одну запись, а не плодить копии.
+          const normalizedKey = String(f.key).toLowerCase().replace(/\s+/g, ' ').replace(/[.,;:!?]+$/g, '').trim().slice(0, 60)
+          void saveMemoryItem({
+            title: String(f.value).slice(0, 80),
+            content: f.value,
+            kind: 'user_fact',
+            scope: 'global',
+            category: f.category,
+            key: normalizedKey,
+            source: f.source === 'user_explicit' ? 'user_explicit' : 'agent_tool',
+            confidence: f.confidence,
+            importance: 0.9,
+            pinned: f.source === 'user_explicit',
+            status: 'active',
+            chatId: params.chatId,
+          }).catch(e => log('[chat] explicit memory save failed: %s', (e as Error).message))
+        }
 
-        // Фаза 3: планируем idle-extraction через 10 минут. Сбрасывается
-        // при новом chat:send. Extract делает LLM-вызов на fast-модели.
+        // Извлечение фактов + (отложенно) уроков из agent_logs.
+        // Дедуп по turnKey (id assistant-сообщения) — в chatShared.
         try {
           let idleProjectId: string | undefined
           const wctx = (() => { try { return getChatWorkdirContext(params.chatId) } catch { return null } })()
@@ -820,24 +894,25 @@ async function runChatSendScoped(
             const found = getAllProjects().find(p => p.workdir === wctx.workdir)
             idleProjectId = found?.id
           }
-          scheduleIdleExtraction(store, params.chatId, params.content, fullText, idleProjectId)
 
-          // End-of-task триггер: если в этом turn'е НЕ было tool_calls —
-          // задача завершена. Запускаем extract немедленно (без 10мин idle),
-          // чтобы итоги задачи попали в память сразу. Параллельно с idle-extract
-          // (который добавит факты если за 10мин будет ещё turn).
-          const hadToolCalls = Array.isArray(steps) && steps.some(
-            (s: unknown) => typeof s === 'object' && s !== null && (s as { type: string }).type === 'tool_call'
-          )
-          if (!hadToolCalls && params.content.trim().length >= 20 && !params.content.startsWith('/')) {
-            extractAndSaveFacts(store, {
+          const longEnough = params.content.trim().length >= 20 && !params.content.startsWith('/')
+          if (longEnough) {
+            // Факты извлекаем СРАЗУ для любого содержательного turn'а —
+            // включая агентные задачи с инструментами (правки файлов,
+            // рефакторинг, исправление ошибок). Раньше немедленный триггер
+            // срабатывал только при `!hadToolCalls`, т.е. самая содержательная
+            // работа разработки проходила мимо него.
+            cancelIdleExtraction(params.chatId)
+            void runTurnMemoryExtraction(store, {
               chatId: params.chatId,
               userMessage: params.content,
               assistantMessage: fullText,
               projectId: idleProjectId,
+              turnKey: assistantMsgId,
             })
-              .then(r => log('[chat] end-of-task extraction: chatId=%s extracted=%d', params.chatId, r.extracted))
-              .catch(e => log('[chat] end-of-task extraction failed: %s', (e as Error).message))
+            // Idle-таймер: outcome-extraction из agent_logs по простою.
+            // Тот же turn факты повторно в LLM не отправит (turnKey занят).
+            scheduleIdleExtraction(store, params.chatId, params.content, fullText, idleProjectId, assistantMsgId)
           }
         } catch { /* ok — extract опционален */ }
       }
@@ -935,6 +1010,15 @@ async function runChatSendScoped(
       // drainQueue сам эмитит CHAT_QUEUE_UPDATED (очередь стала короче,
       // а следующий элемент переехал в activeRunMeta).
       drainQueue(win, params.chatId)
+
+      // Умное автосжатие: ход завершён, чат свободен — если контекст
+      // перевалил за рабочий порог, фоном сожмём историю (см. chatCompactRun).
+      // Проверка отложенная: если пользователь сразу пишет дальше, сжатие
+      // отменится по guard'ам (активный ран / очередь).
+      scheduleSmartCompact(store, params.chatId, win, {
+        incognito: params.incognito,
+        finishReason,
+      })
     }
     run.sendDone = sendDone
 
@@ -977,18 +1061,33 @@ async function runChatSendScoped(
         const found = getAllProjects().find(p => p.workdir === chatWorkdir)
         mcpProjectId = found?.id
       }
+      // §extensions-access: сервер с выключенным тумблером не попадает в
+      // mcpTools, поэтому в статическом снимке его тулов нет. Доступ к такому
+      // серверу открывается только подтверждением пользователя в этом чате.
       mcpTools = mgr.getActiveToolsForChat({
         projectWorkdir: chatWorkdir,
         projectId: mcpProjectId,
         isIncognito: isIncognitoRun,
       })
       // Approval map: для каждого активного тула — требует ли подтверждение.
-      if (mcpTools.length) {
-        const configs = new Map(mgr.getAllServers({ projectWorkdir: chatWorkdir, projectId: mcpProjectId }).map(c => [c.id, c]))
-        for (const tool of mcpTools) {
-          const config = configs.get(tool.serverId)
-          mcpApprovalMap[tool.name] = config ? mgr.requiresApproval(config, tool.name) : true
+      const configs = new Map(mgr.getAllServers({ projectWorkdir: chatWorkdir, projectId: mcpProjectId }).map(c => [c.id, c]))
+      // §extensions-access: сервер, доступ к которому пользователь подтвердил в
+      // этом чате, отдаёт тулы и при выключенном тумблере — иначе грант терялся
+      // бы на следующем сообщении и агент просил бы заново.
+      const grantedIds = [...configs.values()]
+        .filter(server => isExtensionGranted(params.chatId, 'mcp', server.id))
+        .map(server => server.id)
+      if (grantedIds.length) {
+        const known = new Set(mcpTools.map(tool => tool.name))
+        for (const tool of mgr.getToolsForGrantedServers(grantedIds, { projectWorkdir: chatWorkdir, projectId: mcpProjectId })) {
+          if (known.has(tool.name)) continue
+          known.add(tool.name)
+          mcpTools.push(tool)
         }
+      }
+      for (const tool of mcpTools) {
+        const config = configs.get(tool.serverId)
+        mcpApprovalMap[tool.name] = config ? mgr.requiresApproval(config, tool.name) : true
       }
     } catch (e) {
       // MCP недоступен — работаем без него, чат не должен падать из-за этого.
@@ -1052,6 +1151,16 @@ async function runChatSendScoped(
     const briefingContinuity = !localModelAnswer && assistantsSettingsSnapshot.enabled && assistantsSettingsSnapshot.briefingEnabled
       ? await getBriefingContinuityWithin(chatWorkdir)
       : ''
+    // Архив оригиналов ограничен по числу записей: если лимит упёрся, часть
+    // записей вытеснена, а `[recall:id]` в истории остались. Возвращаем их из
+    // снимков отката БД до старта воркера (он читает архив с диска).
+    if (assistantsSettingsSnapshot.enabled && assistantsSettingsSnapshot.janitorEnabled && !isIncognitoRun) {
+      try {
+        repairArchiveFromDb(params.chatId)
+      } catch (e) {
+        log('[chat:send] archive repair failed: %s', (e as Error).message)
+      }
+    }
     const worker = new Worker(workerPath, {
       workerData: {
         storeData,
@@ -1116,10 +1225,25 @@ async function runChatSendScoped(
     })
     const mcpServersByTool = new Map(mcpTools.map(tool => [tool.name, tool.serverId]))
     attachMcpWorkerBroker(worker, async (toolName, args, signal) => {
-      const serverId = mcpServersByTool.get(toolName)
-      if (!serverId || run.doneSent) return { success: false, output: '', error: 'MCP-инструмент недоступен в этом запуске' }
-      return getMcpManager().callToolByName(toolName, args, {
-        serverId, projectWorkdir: chatWorkdir, projectId: mcpProjectId, signal,
+      if (run.doneSent) return { success: false, output: '', error: 'MCP-инструмент недоступен в этом запуске' }
+      const manager = getMcpManager()
+      let serverId = mcpServersByTool.get(toolName)
+      let allowDisabled = false
+      if (!serverId) {
+        // Тул мог быть добавлен посреди рана через request_access
+        // (capability="mcp"): такого тула нет в стартовом снимке.
+        const rawName = toolName.startsWith('mcp__') ? toolName.slice(5).split('__')[0] : ''
+        const sanitize = (name: string) => name.replace(/[^A-Za-z0-9_]/g, '_')
+        const server = rawName
+          ? manager.getAllServers({ projectWorkdir: chatWorkdir, projectId: mcpProjectId })
+            .find(item => sanitize(item.name) === rawName)
+          : undefined
+        if (!server) return { success: false, output: '', error: 'MCP-инструмент недоступен в этом запуске' }
+        serverId = server.id
+        allowDisabled = isExtensionGranted(params.chatId, 'mcp', serverId)
+      }
+      return manager.callToolByName(toolName, args, {
+        serverId, projectWorkdir: chatWorkdir, projectId: mcpProjectId, signal, allowDisabled,
       })
     })
     run.worker = worker
@@ -1366,11 +1490,30 @@ async function runChatSendScoped(
               const output = rawStep.content.slice(0, 4000)
               const toolName=String(rawStep.toolName||'')
               if (toolName === 'get_diagnostics') {
-                const unknown = /DIAGNOSTICS_UNKNOWN|check DID NOT run completely|не удалось определить/i.test(output)
-                const errorCount = output.match(/Found\s+(\d+)\s+errors?/i)?.[1]
-                const hasErrors = (errorCount !== undefined && Number(errorCount) > 0) || /\[.+\] ERROR /i.test(output)
-                const status = classifyDiagnosticOutcome({ supported: !unknown, completed: rawStep.success === true && !unknown, executionFailed: unknown, findingsFailed: hasErrors })
-                task.checks.unshift({ id: uuid(), title: 'Диагностика', status, detail: output.replace(/DIAGNOSTICS_UNKNOWN:\s*/g, '').slice(0, 6000), messageId: assistantMsgId })
+                // Структурированный итог тула: статус больше не восстанавливается
+                // регулярками по тексту (новый формат PARTIAL/Counts не совпадал с
+                // старыми шаблонами, и сводка могла показать «пройдено» при сбое).
+                const meta = rawStep.diagnostic as import('../../shared/types/diagnostics').DiagnosticReportMeta | undefined
+                let status: 'passed' | 'failed' | 'unknown'
+                let detail: string
+                if (meta && typeof meta.status === 'string') {
+                  const parsed = diagnosticCheckFromMeta(meta)
+                  status = parsed.status
+                  detail = `${parsed.summary}\n${output}`.slice(0, 6000)
+                } else {
+                  const incomplete = /DIAGNOSTICS_UNKNOWN|UNSUPPORTED|UNAVAILABLE|PARTIAL|check DID NOT run completely|не удалось определить/i.test(output)
+                  const counts = output.match(/Counts:\s*(\d+)\s+error|Found\s+(\d+)\s+errors?/i)
+                  const parsedErrors = counts ? Number(counts[1] ?? counts[2]) : undefined
+                  const hasErrors = (parsedErrors !== undefined && parsedErrors > 0) || /\[.+\] ERROR /i.test(output)
+                  status = classifyDiagnosticOutcome({
+                    supported: !/DIAGNOSTICS_UNKNOWN|UNSUPPORTED/i.test(output),
+                    completed: rawStep.success === true && !incomplete,
+                    executionFailed: incomplete,
+                    findingsFailed: hasErrors,
+                  })
+                  detail = output.replace(/DIAGNOSTICS_UNKNOWN:\s*/g, '').slice(0, 6000)
+                }
+                task.checks.unshift({ id: uuid(), title: 'Диагностика', status, detail, messageId: assistantMsgId })
               }
               if (toolName === 'run_command') {
                 const args = run.toolCallArgsCache.get(String(rawStep.callId || ''))?.args
@@ -1637,15 +1780,27 @@ async function runChatSendScoped(
           win?.webContents.send('agent:status', { msgId: msg.msgId, chatId: msg.chatId, text: msg.text })
           break
 
-        case 'todo_update':
+        case 'todo_update': {
           run.bufferedTodo = msg.items as typeof run.bufferedTodo
           run.checkpointDirty = true
+          // Project Tasks: прогресс плана агента (completed/remaining/next)
+          // сохраняется на уровне проекта — новый чат сможет продолжить работу.
+          try {
+            if (!params.incognito) {
+              upsertTaskFromTodo({
+                projectId: chatProjectId,
+                chatId: params.chatId,
+                items: (msg.items as Array<{ text: string; status: string }>) ?? [],
+              })
+            }
+          } catch (e) { log('[chat] project task sync failed: %s', (e as Error).message) }
           if (summaryTaskId && msg.msgId === assistantMsgId) {
             const state = getTaskSummaryState(params.chatId); const task = state.tasks.find(t => t.id === summaryTaskId)
             if (task) { task.todo = run.bufferedTodo.slice(0, 100).map(x => ({ text: String(x.text).slice(0, 300), status: x.status })); task.updatedAt = Date.now(); const next = upsertTaskSummary(task); broadcastTaskSummary?.(params.chatId, next) }
           }
           win?.webContents.send('agent:todo', { msgId: msg.msgId, chatId: msg.chatId, items: msg.items })
           break
+        }
 
         case 'orchestration_progress': {
           // §orchestration — прогресс фаз one-turn оркестрации. Одно событие на
@@ -1853,6 +2008,31 @@ async function runChatSendScoped(
             if (!run.doneSent) worker.postMessage({ type: 'manage_chats_reply', replyId: msg.replyId,
               result: { success: false, output: '', error: String(e) } })
           })
+          break
+        }
+        // ── read_chat: чтение чата, прикреплённого к ЭТОМУ запросу ──
+        // allowlist берём из вложений запроса (attachedChatIds), НЕ из msg:
+        // аргументы модели не доверенные. Ран уже завершён/сменён — reply
+        // не отправляем (модели отвечать некуда).
+        case 'read_chat': {
+          void (async () => {
+            const reply = (result: import('../../shared/readChat').ReadChatResult): void => {
+              if (!run.doneSent) worker.postMessage({ type: 'read_chat_reply', replyId: msg.replyId, result })
+            }
+            if (!readChatEnabled || activeRuns.get(params.chatId) !== run) {
+              reply({ success: false, output: '', error: 'read_chat недоступен: к этому запросу не прикреплён ни один чат.' })
+              return
+            }
+            try {
+              const result = await executeReadChat(
+                (msg.payload ?? {}) as import('../../shared/readChat').ReadChatParams,
+                { allowedChatIds: attachedChatIds, currentChatId: params.chatId },
+              )
+              reply(result)
+            } catch (e) {
+              reply({ success: false, output: '', error: e instanceof Error ? e.message : String(e) })
+            }
+          })()
           break
         }
         // ── Dots: manage_dots-тул агента (round-trip worker → DotManager) ──
@@ -2147,58 +2327,10 @@ async function runChatSendScoped(
           break
         }
 
-        case 'list_extensions': {
-          ;(async () => {
-            try {
-              const report = await buildExtensionsReport(params.chatId, msg.options as Parameters<typeof buildExtensionsReport>[1])
-              worker.postMessage({
-                type: 'list_extensions_reply',
-                replyId: msg.replyId,
-                report,
-              })
-            } catch (e) {
-              worker.postMessage({
-                type: 'list_extensions_reply',
-                replyId: msg.replyId,
-                report: `Ошибка получения расширений: ${(e as Error).message}`,
-              })
-            }
-          })()
+        case 'list_extensions':
+        case 'get_skill':
+          worker.postMessage(extensionToolReply(params.chatId, msg))
           break
-        }
-
-        case 'get_skill': {
-          ;(async () => {
-            try {
-              const skillName = msg.skillName as string
-              const wctx = (() => {
-                try { return getChatWorkdirContext(params.chatId) } catch { return {} as ReturnType<typeof getChatWorkdirContext> }
-              })()
-              const workdir = wctx.workdir
-              let skillProjectId: string | undefined
-              if (workdir) {
-                const found = getAllProjects().find(p => p.workdir === workdir)
-                skillProjectId = found?.id
-              }
-              const allSkills = getSkillManager().getAllWithState({
-                projectWorkdir: workdir,
-                projectId: skillProjectId,
-              })
-              worker.postMessage({
-                type: 'get_skill_reply',
-                replyId: msg.replyId,
-                instructions: getSkillInstructions(allSkills, skillName),
-              })
-            } catch (e) {
-              worker.postMessage({
-                type: 'get_skill_reply',
-                replyId: msg.replyId,
-                instructions: `Ошибка: ${(e as Error).message}`,
-              })
-            }
-          })()
-          break
-        }
 
         case 'rate_limit':
           run.bufferedRateLimitSec = msg.waitSec as number
@@ -2259,6 +2391,9 @@ async function runChatSendScoped(
           const filePath = msg.path as string
           if (filePath) {
             noteBriefingChanges(chatWorkdir, [filePath])
+            try {
+              if (!params.incognito) appendTaskFiles(chatProjectId ?? '', params.chatId, [filePath])
+            } catch (e) { log('[chat] project task files failed: %s', (e as Error).message) }
             win?.webContents.send('file:changed', { path: filePath })
           }
           break
@@ -2285,6 +2420,9 @@ async function runChatSendScoped(
               })
               // Knowledge graph: heuristic extract из project_decision/convention
               if ((item.kind === 'project_decision' || item.kind === 'convention') && item.projectId) {
+                try {
+                  appendTaskDecision(item.projectId, String(msg.chatId ?? ''), item.title || item.content.slice(0, 120))
+                } catch { /* задача могла быть завершена — не критично */ }
                 try {
                   const r = incrementalUpdateDecision(item)
                   log('[chat:send] graph decision update: nodes=%d edges=%d', r.nodes, r.edges)
@@ -2335,59 +2473,29 @@ async function runChatSendScoped(
         case 'recall_memory': {
           ;(async () => {
             try {
-              const requestedScope = msg.scope as 'global' | 'project' | 'all' | undefined
-              if (!getMemorySettings().enabled) {
-                worker.postMessage({ type: 'recall_memory_reply', replyId: msg.replyId, success: false, results: [], error: 'Память Syntee выключена пользователем: чтение запрещено.' })
-                return
-              }
-              if (!getGlobalMemoryEnabled() && requestedScope === 'global') {
-                worker.postMessage({ type: 'recall_memory_reply', replyId: msg.replyId, success: false, results: [], error: 'Глобальная память выключена пользователем: чтение запрещено. Проектная память — отдельная область.' })
-                return
-              }
-              const effectiveScope = requestedScope
-              const results = await searchAllSources({
-                query: msg.query as string,
-                kind: msg.kind as 'user_fact' | 'project_decision' | 'convention' | 'conversation' | 'agent_outcome' | undefined,
-                scope: effectiveScope,
+              // Режимы search/read/resume/tasks/recent + активные задачи при
+              // «продолжить» — единая реализация в memoryRecall.ts (используется
+              // и субагентами в AgentManager).
+              const reply = await runRecall({
+                query: msg.query as string | undefined,
+                mode: msg.mode as string | undefined,
+                id: msg.id as string | undefined,
+                kind: msg.kind as string | undefined,
+                scope: msg.scope as string | undefined,
                 projectId: msg.projectId as string | undefined,
                 limit: msg.limit as number | undefined,
-                sources: msg.sources as 'all' | ('memory' | 'messages' | 'summaries' | 'agent_logs' | 'pinned')[] | undefined,
+                sources: msg.sources as string[] | undefined,
                 crossProject: msg.crossProject as boolean | undefined,
               })
-              // Feedback loop: bump access_count + importance для memory_items,
-              // которые попали в результаты. Часто вспоминаемые факты получают
-              // boost и защищены от decayPrune (access_count > 0).
-              try {
-                const hitIds = results
-                  .filter(r => r.source === 'memory' && r.item?.id)
-                  .map(r => r.item!.id)
-                if (hitIds.length > 0) {
-                  const bumped = bumpMemoryHit(hitIds)
-                  if (bumped > 0) log('[chat] memory feedback: bumped %d items (recall query="%s")', bumped, (msg.query as string).slice(0, 50))
-                }
-              } catch (e) {
-                log('[chat] memory feedback bump failed: %s', (e as Error).message)
+              if (reply.success && reply.results.length > 0) {
+                log('[chat] recall ok: %d results (mode=%s query="%s")', reply.results.length, String(msg.mode ?? 'search'), String(msg.query ?? '').slice(0, 50))
               }
               worker.postMessage({
                 type: 'recall_memory_reply',
                 replyId: msg.replyId,
-                success: true,
-                results: results.map(r => ({
-                  source: r.source,
-                  title: r.item?.title ?? null,
-                  content: r.content,
-                  score: r.score,
-                  // memory-specific:
-                  kind: r.item?.kind,
-                  scope: r.item?.scope,
-                  key: r.item?.key ?? null,
-                  // chat-specific:
-                  chatId: r.chatId,
-                  chatTitle: r.chatTitle,
-                  messageId: r.messageId,
-                  role: r.role,
-                  date: r.date,
-                })),
+                success: reply.success,
+                results: reply.results,
+                ...(reply.error ? { error: reply.error } : {}),
               })
             } catch (e) {
               worker.postMessage({
@@ -2412,13 +2520,14 @@ async function runChatSendScoped(
                 {
                   action: msg.action as
                     | 'search' | 'semantic' | 'callers' | 'callees' | 'file' | 'overview'
-                    | 'god' | 'communities' | 'path' | 'explain' | 'affected',
+                    | 'god' | 'communities' | 'path' | 'explain' | 'affected' | 'affected_files',
                   query: msg.query as string | undefined,
                   // Второй узел для action=path + обход/бюджет. Без этих полей
                   // `path` всегда отвечал «requires query and to», хотя агент их присылал.
                   to: msg.to as string | undefined,
                   path: msg.path as string | undefined,
                   nodeId: msg.nodeId as string | undefined,
+                  paths: msg.paths as string[] | undefined,
                   limit: msg.limit as number | undefined,
                   depth: msg.depth as number | undefined,
                   relations: msg.relations as Array<'calls' | 'references' | 'imports'> | undefined,
@@ -2506,6 +2615,7 @@ async function runChatSendScoped(
               modelId: workerUsage.modelId,
             }),
             ...getChatCost(params.chatId),
+            ...(continuation?.prefix ? { continuity: continuation.stats } : {}),
           }
           rememberContextUsage(payload)
           win?.webContents.send(IPC_EVENTS.CONTEXT_USAGE, payload)
@@ -2711,6 +2821,20 @@ ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}
       mcpTools: params.incognito ? undefined : mcpTools,
       pluginTools: params.incognito ? undefined : pluginTools,
     })
+    // ── read_chat — только для чатов, прикреплённых пользователем ИМЕННО к
+    //    этому запросу (вложение kind='chat'). Список разрешённых id
+    //    фиксируется здесь и живёт один ран: следующим сообщением без
+    //    вложения инструмента в тулсете уже нет, исторические вложения
+    //    доступа не восстанавливают. Инкогнито — без исключений.
+    const attachedChatIds = collectAttachedChatIds(params.attachments, params.chatId)
+    const readChatEnabled = attachedChatIds.length > 0
+      && !params.incognito
+      && !isToolDisabled('read_chat', getToolSettings(store))
+    if (readChatEnabled) {
+      // Push ДО фильтров ниже: одна и та же политика (side-чат / allowed-tools)
+      // действует и для read_chat, без отдельной ветки.
+      sideToolSchemas.push(READ_CHAT_SCHEMA as (typeof sideToolSchemas)[number])
+    }
     if (params.sideChatParentId) {
       // Side-чат (доп-чат) — read-only набор: только чтение файлов/поиск +
       // get_main_chat_messages. Никаких run_command/edit_file/write_file и т.д.
@@ -2723,6 +2847,7 @@ ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}
         'find_files',
         'search_code',
         'update_todo',
+        'read_chat',
       ])
       sideToolSchemas = sideToolSchemas.filter(
         (s) => SIDE_CHAT_READONLY_TOOLS.has((s as { function: { name: string } }).function.name),
@@ -2792,6 +2917,30 @@ ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}
         broadcastGoal(params.chatId, saved)
       }
     })
+    if (!run.doneSent && memoryAllowed && memorySettings.enabled && memorySettings.chat && (storedSummary || contextCompressed)
+      && chatWorkdir && !params.sideChatParentId && !params.slashCommand && !run.imageParts?.length
+      && !params.oneShotSkill && !orchestrationRun && !ctxSettings.contextShadow && ctxSettings.rollingEnabled
+      && !isToolDisabled('read_file', getToolSettings(store)) && !isToolDisabled('read_files', getToolSettings(store))
+      && (!params.oneShotAllowedTools || params.oneShotAllowedTools.includes('read_file'))) {
+      try {
+        // Most turns don't follow a compression. Only count the request again
+        // when there is a relevant boundary to recover from.
+        const budget = () => {
+          const window = getModelContextWindow(storeData)
+          const limits = contextBudget(window, ctxSettings)
+          const initial = computeRequestContextSnapshot([{ role: 'system', content: systemPrompt }, ...processedHistory,
+            { role: 'user', content: effectiveContent }], window, sideToolSchemas, calibration)
+          return Math.min(20_000, Math.floor(limits.tail * 0.4), limits.light - initial.estimated - 512)
+        }
+        continuation = await prepareContinuation({ chatId: params.chatId, query: params.content, live: processedHistory,
+          lastAnswerAt: contextCompressed ? 0 : liveMessages.reduce((t, m) => m.role === 'assistant' ? Math.max(t, m.createdAt) : t, 0),
+          workdir: chatWorkdir, projectId: chatProjectId, settings: agentSettings, storeData, budget, mask: maskSecretsInHistory })
+        // Evidence isn't the user's request. Keep it out of explicit constraints,
+        // working-memory writes, task extraction and the persistent transcript.
+        if (continuation?.prefix) processedHistory = [...processedHistory, { role: 'user', content: continuation.prefix }]
+      } catch { log('[context] continuation unavailable; using regular history') }
+    }
+    if (run.doneSent) return { userMsg, assistantMsgId }
     if (ctxSettings.tokenCounterEnabled) {
       // Калибровка привязана к паре provider:model. Ключ передаём явно: в main
       // параллельно живут разные чаты с разными моделями.
@@ -2823,6 +2972,7 @@ ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}
           toolCallsCount: countToolCalls(history),
         }),
         ...getChatCost(params.chatId),
+        ...(continuation?.prefix ? { continuity: continuation.stats } : {}),
       }
       rememberContextUsage(payload)
       win?.webContents.send(IPC_EVENTS.CONTEXT_USAGE, payload)
@@ -3047,6 +3197,15 @@ export async function chatSendHandler(store: Store, mainWindow: IpcMainWindow, p
     // запуске (ниже) activeRuns.set может задержаться (runChatSend выполняется
     // синхронно только до первого await), а activeRunMeta устанавливается
     // синхронно тут — надёжный индикатор занятости слота.
+    //
+    // Фоновое (auto) сжатие НЕ заставляет сообщение ждать: пользователь важнее
+    // оптимизации. Прерываем его до коммита и ждём освобождения слота (с
+    // таймаутом) — иначе сообщение уходило в очередь и висело, пока модель
+    // дописывала резюме. Ручной /compact, наоборот, не трогаем: его запустил
+    // сам пользователь и ждёт результата.
+    if (compactRuns.has(params.chatId)) {
+      await yieldCompactSlotForSend(params.chatId)
+    }
     if (activeRuns.has(params.chatId) || activeRunMeta.has(params.chatId) || compactRuns.has(params.chatId)) {
       log('[chat:send] chatId=%s уже работает (или идёт сжатие) — ставим в очередь', params.chatId)
       emitRunStatus(win, params.chatId, 'queued', assistantMsgId)

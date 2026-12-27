@@ -160,3 +160,34 @@
   background: var(--overlay-5);
   color: var(--text-primary);
 }
+
+/* ── Расширенные типы графиков ── */
+.chart-gauge-value {
+  font-size: 30px;
+  font-weight: 700;
+  fill: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-spark-value {
+  font-size: 11px;
+  font-weight: 600;
+  fill: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-svg--spark {
+  max-height: 72px;
+}
+
+.chart-treemap-label {
+  font-size: 11px;
+  font-weight: 600;
+  fill: #fff;
+}
+
+.chart-treemap-value {
+  font-size: 11px;
+  fill: rgba(255, 255, 255, 0.85);
+  font-variant-numeric: tabular-nums;
+}

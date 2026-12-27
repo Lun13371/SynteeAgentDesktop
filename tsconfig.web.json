@@ -1,6 +1,13 @@
 {
   "extends": "@electron-toolkit/tsconfig/tsconfig.web.json",
-  "include": ["src/renderer/src/**/*", "src/shared/**/*"],
+  "include": [
+    "src/renderer/src/**/*", "src/shared/**/*", "src/preload/index.ts",
+    "src/core/context/contextManager.ts", "src/core/context/contextGovernor.ts",
+    "src/core/context/summaryQuality.ts", "src/core/tokens/usageTracker.ts",
+    "src/core/tokens/ModelContextLimits.ts", "src/core/tokens/modelCatalog.ts",
+    "src/core/tokens/gatewayModelsCache.ts", "src/core/tokens/ModelPricing.ts",
+    "src/core/marketplace/curatedMcp.ts", "src/core/marketplace/curatedSkills.ts"
+  ],
   "compilerOptions": {
     "composite": true,
     "emitDeclarationOnly": true,

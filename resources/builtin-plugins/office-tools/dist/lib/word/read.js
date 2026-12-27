@@ -438,18 +438,163 @@ function extractImages(blocks, docxPath, imageDir) {
 }
 
 /**
+ * Все формулы OMML в куске XML → массив LaTeX-строк (в порядке появления).
+ * Нужно для word_read: разбор OOXML отдаёт лишь «сырой» текст m:t, по
+ * которому невозможно проверить формулу (x=-b±b2-4ac2a).
+ */
+function mathLatexList(xml) {
+  const { ommlToLatex } = require('./math')
+  const out = []
+  const re = /<m:oMath(?:\s[^>]*)?>[\s\S]*?<\/m:oMath>/g
+  let m
+  while ((m = re.exec(String(xml || '')))) out.push(ommlToLatex(m[0]))
+  return out
+}
+
+/**
  * Чтение .docx. Файл читается напрямую через require('fs').
- * @param {object} [opts] { imageDir } — куда извлекать встроенные картинки
- *   (по умолчанию os.tmpdir()/office-tools-media).
- * @returns {Promise<object|string>} — зависит от mode. В 'full' и 'structure'
- *   картинки — файлами (path), в 'full' добавляется список res.images.
+ * Режимы 2.0 (адресуемые id блоков WordprocessingML):
+ *   outline — заголовки с id + версия + статистика (по умолчанию);
+ *   blocks  — список блоков с id и превью (пагинация from/count);
+ *   block   — один блок по id целиком (id из outline/blocks/search);
+ *   search  — поиск текста по блокам, возвращает id;
+ *   text    — простой текст (mammoth); stats — статистика;
+ *   full    — полная JSON-спека (для word_create, пересборка);
+ *   structure — компактная структура (mammoth, совместимость).
+ * @param {object} [opts] { imageDir, id, from, count, query }
  */
 async function readDocument(path, mode, opts) {
-  const m = mode || 'structure'
-  if (!['structure', 'text', 'full', 'stats'].includes(m)) {
-    throw new Error('Неизвестный режим: ' + m + ' (structure | text | full | stats)')
+  const m = mode || 'outline'
+  opts = opts || {}
+  const KNOWN = ['outline', 'blocks', 'block', 'search', 'structure', 'text', 'full', 'stats']
+  if (!KNOWN.includes(m)) {
+    throw new Error('Неизвестный режим: ' + m + ' (' + KNOWN.join(' | ') + ')')
   }
   const buffer = fs.readFileSync(path)
+  const version = require('../core/safefile').versionOf(buffer)
+  let ok = false
+  try {
+    const res = await readInner(path, m, opts, buffer, version)
+    ok = true
+    return res
+  } finally {
+    // Каждое успешное чтение фиксирует версию файла: иначе после внешнего
+    // сохранения (Word/COM) правки навсегда упирались в «документ изменён
+    // после последнего чтения», а повторный word_read не помогал.
+    if (ok) {
+      try { await require('../core/docstate').touch(path, version, { kind: 'word' }) } catch { /* журнал не критичен */ }
+    }
+  }
+}
+
+async function readInner(path, m, opts, buffer, version) {
+
+  if (['outline', 'blocks', 'block', 'search'].includes(m)) {
+    const O = require('./ooxml')
+    const X = require('../core/xml')
+    const ids = require('../core/ids')
+    const docXml = require('../core/ooxml').Package.fromBuffer(buffer).text('word/document.xml')
+    if (!docXml) throw new Error('В файле нет word/document.xml — это не .docx')
+    const scan = O.scanBody(docXml)
+    if (m === 'outline') {
+      return {
+        version,
+        outline: scan.blocks.filter(b => b.type === 'heading').map(b => ({ id: b.id, level: b.heading, text: b.text.slice(0, 160) })),
+        blocksTotal: scan.blocks.length,
+        stats: scanStats(scan),
+        page: O.readPageProps(scan.sectPr ? scan.sectPr.xml : ''),
+      }
+    }
+    if (m === 'blocks') {
+      const from = Math.max(0, Number(opts.from) || 0)
+      const count = Math.min(200, Math.max(1, Number(opts.count) || 40))
+      const slice = scan.blocks.slice(from, from + count)
+      return {
+        version,
+        total: scan.blocks.length,
+        from,
+        count: slice.length,
+        blocks: slice.map(b => ({
+          id: b.id,
+          type: b.type,
+          ...(b.type === 'heading' ? { level: b.heading } : {}),
+          ...(b.type === 'table' ? { rows: b.rows, cols: b.cols } : {}),
+          ...(b.images ? { images: b.images } : {}),
+          ...(b.hasMath ? { math: true, mathText: mathLatexList(docXml.slice(b.start, b.end)).join(' ; ') } : {}),
+          text: b.text.length > 120 ? b.text.slice(0, 120) + '…' : b.text,
+        })),
+        ...(from + slice.length < scan.blocks.length ? { next_from: from + slice.length } : {}),
+      }
+    }
+    if (m === 'search') {
+      const q = String(opts.query || '').trim()
+      if (!q) throw new Error('search: параметр query обязателен')
+      const needle = q.toLowerCase()
+      const hits = []
+      for (const b of scan.blocks) {
+        // Ищем и по видимому тексту, и по LaTeX формул: иначе формулу
+        // («x² − 5x + 6») нельзя найти по её содержимому.
+        const math = b.hasMath ? mathLatexList(docXml.slice(b.start, b.end)).join(' ; ') : ''
+        const hay = (b.text + (math ? ' ' + math : '')).toLowerCase()
+        const idx = hay.indexOf(needle)
+        if (idx < 0) continue
+        const hayFull = b.text + (math ? ' ' + math : '')
+        hits.push({
+          id: b.id,
+          type: b.type,
+          at: idx,
+          text: hayFull.slice(Math.max(0, idx - 40), idx + needle.length + 60),
+          ...(math ? { math: true, mathText: math } : {}),
+        })
+      }
+      return { version, query: q, total: hits.length, matches: hits.slice(0, 50) }
+    }
+    // block
+    if (!opts.id) throw new Error('block: параметр id обязателен (возьми из word_read mode outline/blocks)')
+    const r = ids.resolve(scan.blocks, opts.id)
+    if (!r) throw new Error('Блок "' + opts.id + '" не найден. Перечитай документ — возможно, он изменился.')
+    const b = r.item
+    const slice = docXml.slice(b.start, b.end)
+    if (b.type === 'table') {
+      const O2 = require('./ooxml')
+      const grid = O2.tableGrid(slice)
+      return {
+        version,
+        id: b.id,
+        type: 'table',
+        rows: grid.rows.length,
+        cols: grid.cols,
+        cells: grid.rows.map(r2 => r2.cells.map(c => c.text)),
+        ...(r.moved ? { note: 'индекс сдвинулся, блок найден по содержимому' } : {}),
+      }
+    }
+    const runs = X.elements(slice, 'w:r').map(run => {
+      const hasMathRun = /<m:oMath\b/.test(run.xml)
+      const mathLatex = hasMathRun ? mathLatexList(run.xml).join(' ; ') : ''
+      return {
+        // формула в run отдаётся LaTeX-ом: «x=-b±b2-4ac2a» из m:t ничего не
+        // говорит о правильности формулы
+        text: hasMathRun ? mathLatex : O.paragraphText(run.xml),
+        props: runPropsSummary(run.xml),
+        ...(hasMathRun ? { math: true } : {}),
+      }
+    }).filter(x => x.text)
+    // Формула может идти без w:r (m:oMath прямо в абзаце) — тогда показываем
+    // её как один math-run, чтобы в ответе не было «просто странного текста»
+    if (!runs.length && b.hasMath) runs.push({ text: mathLatexList(slice).join(' ; '), math: true })
+    return {
+      version,
+      id: b.id,
+      type: b.type,
+      ...(b.type === 'heading' ? { level: b.heading } : {}),
+      style: b.style || null,
+      text: b.text,
+      ...(runs.length ? { runs } : {}),
+      ...(b.images ? { images: b.images } : {}),
+      ...(b.hasMath ? { math: true, mathText: mathLatexList(slice).join(' ; ') } : {}),
+      ...(r.moved ? { note: 'индекс сдвинулся, блок найден по содержимому' } : {}),
+    }
+  }
 
   // Формулы: mammoth выбрасывает m:oMath — заменяем на плейсхолдеры,
   // читаем OMML напрямую и восстанавливаем latex в блоках (roundtrip).
@@ -476,20 +621,56 @@ async function readDocument(path, mode, opts) {
   const page = m === 'full' ? readPageSetup(buffer) : undefined
   const stats = blocksStats(blocks, page)
 
-  if (m === 'stats') return { stats }
+  if (m === 'stats') return { stats, version }
 
   if (m === 'full') {
-    // page setup сохраняется для пересборки через word_edit / word_create
-    return { spec: { content: blocks, ...(page ? { page } : {}) }, stats, ...(images.length ? { images } : {}) }
+    // page setup сохраняется для пересборки через word_create
+    return { spec: { content: blocks, ...(page ? { page } : {}) }, stats, version, ...(images.length ? { images } : {}) }
   }
 
-  // structure
+  // structure — компактная структура (mammoth). Для правок используй outline/blocks.
   const outline = []
   const structBlocks = blocks.map((b, index) => {
     if (b.type === 'heading') outline.push({ level: b.level, text: b.text })
     return { index, type: b.type, preview: previewOf(b) }
   })
-  return { outline, blocks: structBlocks, stats }
+  return { outline, blocks: structBlocks, stats, version }
 }
 
-module.exports = { readDocument, htmlToBlocks, parseHtml, blocksStats, readPageSetup, readFootnotes, extractImages }
+/** Статистика по разбору OOXML (быстро, без mammoth). */
+function scanStats(scan) {
+  let paragraphs = 0
+  let words = 0
+  let tables = 0
+  let images = 0
+  for (const b of scan.blocks) {
+    if (b.type === 'table') tables++
+    else paragraphs++
+    images += b.images || 0
+    words += String(b.text || '').split(/\s+/).filter(Boolean).length
+  }
+  return { paragraphs, words, tables, images }
+}
+
+/** Краткая сводка run-свойств для word_read mode block. */
+function runPropsSummary(runXml) {
+  const out = {}
+  const rPr = require('../core/xml').elements(runXml, 'w:rPr')[0]
+  if (!rPr) return out
+  const xml = rPr.xml
+  if (/<w:b\/>|<w:b w:val="(?:1|true)"/.test(xml)) out.bold = true
+  if (/<w:i\/>|<w:i w:val="(?:1|true)"/.test(xml)) out.italic = true
+  if (/<w:u\b/.test(xml)) out.underline = true
+  if (/<w:strike\b/.test(xml)) out.strike = true
+  const sz = /<w:sz w:val="(\d+)"/.exec(xml)
+  if (sz) out.size = Number(sz[1])
+  const color = /<w:color w:val="([^"]+)"/.exec(xml)
+  if (color) out.color = color[1]
+  const font = /<w:rFonts[^>]*w:ascii="([^"]+)"/.exec(xml)
+  if (font) out.font = font[1]
+  const va = /<w:vertAlign w:val="(\w+)"/.exec(xml)
+  if (va) out[va[1] === 'superscript' ? 'superscript' : 'subscript'] = true
+  return out
+}
+
+module.exports = { readDocument, htmlToBlocks, parseHtml, blocksStats, readPageSetup, readFootnotes, extractImages, scanStats }

@@ -51,6 +51,9 @@ export class ActivityManager {
     if (!this.getConfig().enabled) {
       this.hideImmediately()
     } else if (this.activeChats.size > 0 && this.shouldShow()) {
+      // Виджет живёт в overlay-хабе. Если уведомления работают нативно, хаб
+      // не прогрет при старте — прогреваем лениво, иначе первый показ теряется.
+      this.overlay.warmupHub()
       this.overlay.showHub()
       this.overlay.sendHub('activity:show', {})
     }

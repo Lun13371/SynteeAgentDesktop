@@ -12,6 +12,32 @@ export type NotificationType =
 
 export type NotificationPriority = 'info' | 'success' | 'warning' | 'urgent'
 
+/**
+ * Способ показа уведомлений.
+ *
+ *  native  — системные уведомления ОС (Windows Action Center / Linux libnotify).
+ *            Стандарт для обеих платформ, дефолт.
+ *  overlay — собственный overlay-хаб Syntee (полноэкранное прозрачное окно с
+ *            карточками, блюром и кнопками действий). Только Windows:
+ *            на Linux click-through прозрачное окно поверх всех рабочих столов
+ *            работает нестабильно, поэтому там всегда native.
+ */
+export type NotificationMode = 'native' | 'overlay'
+
+/** Runtime-состояние уведомлений (для страницы настроек). */
+export interface NotificationModeState {
+  /** process.platform: 'win32' | 'linux' | 'darwin' | ... */
+  platform: string
+  /** Что выбрано в настройках (может не совпадать с effectiveMode). */
+  configuredMode: NotificationMode
+  /** Что реально используется с учётом платформы и поддержки ОС. */
+  effectiveMode: NotificationMode
+  /** Доступен ли overlay-режим на этой платформе (только Windows). */
+  overlayAvailable: boolean
+  /** Поддерживает ли ОС нативные уведомления. */
+  nativeSupported: boolean
+}
+
 export interface NotificationAction {
   id: string
   label: string

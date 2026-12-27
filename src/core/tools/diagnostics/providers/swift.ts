@@ -48,6 +48,7 @@ function parseSwiftlintJson(stdout: string): DiagnosticEntry[] {
 
 export const swiftProvider: DiagnosticProvider = {
   name: 'swift',
+  executesProjectCode: true,
 
   detect(dir) {
     return existsSync(join(dir, 'Package.swift')) ||

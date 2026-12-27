@@ -105,7 +105,9 @@ function createPoolWindow(): BrowserWindow {
     },
   })
 
-  // КРИТИЧНО: скрытые окна троттлят JS-таймеры/rAF до ~1/сек
+  // КРИТИЧНО: скрытые окна троттлят JS-таймеры/rAF до ~1/сек — во время
+  // рендера страницы троттлинг снят. После обработки окно паркуется
+  // (about:blank + троттлинг обратно) — см. parkWindow().
   win.webContents.setBackgroundThrottling(false)
   win.webContents.setAudioMuted(true)
 
@@ -120,6 +122,27 @@ function createPoolWindow(): BrowserWindow {
   })
 
   return win
+}
+
+/**
+ * Парковка свободного окна пула между запросами.
+ *
+ * Раньше окно оставалось на последней обработанной странице с навсегда снятым
+ * троттлингом: чужой JS (таймеры, rAF, вебсокеты, аналитика) продолжал
+ * крутиться в скрытом окне до idle-уничтожения (2 мин) и переиспользовался
+ * вместе с этим состоянием. Теперь окно уходит на about:blank (скрипты
+ * страницы умирают, её память освобождается) и получает фоновый троттлинг —
+ * скрытое окно не жжёт CPU/GPU в простое. Cookies остаются в session
+ * (cf_clearance не теряется — челлендж заново не проходим).
+ */
+function parkWindow(win: BrowserWindow): void {
+  try {
+    if (win.isDestroyed()) return
+    win.webContents.setBackgroundThrottling(true)
+    win.webContents.loadURL('about:blank').catch(() => { /* окно могли уничтожить во время навигации */ })
+  } catch {
+    /* already destroyed */
+  }
 }
 
 /** Запускает таймер idle-уничтожения пула. */
@@ -147,6 +170,11 @@ async function acquireWindow(): Promise<BrowserWindow> {
   if (poolWin && !poolWin.isDestroyed()) {
     if (!poolBusy) {
       poolBusy = true
+      // Окно могло вернуться из парковки (about:blank + троттлинг) — на время
+      // рендера троттлинг снимаем, иначе SPA не успеет отрендериться.
+      try {
+        if (!poolWin.isDestroyed()) poolWin.webContents.setBackgroundThrottling(false)
+      } catch { /* already destroyed */ }
       return poolWin
     }
     // Окно занято — ждём в очереди
@@ -191,7 +219,9 @@ function releaseWindow(): void {
   if (next) {
     next()
   } else {
-    // Очередь пуста — запускаем idle-таймер
+    // Очередь пуста — паркуем окно (страница умирает, троттлинг возвращается)
+    // и запускаем idle-таймер на полное уничтожение пула.
+    if (poolWin && !poolWin.isDestroyed()) parkWindow(poolWin)
     startIdleTimer()
   }
 }

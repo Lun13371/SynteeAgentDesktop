@@ -40,6 +40,8 @@ export interface Project {
   contextFiles?: string[]  // JSON-массив относительных путей к .md файлам для контекста
   autoDiscoverInstructions?: boolean  // авто-дискавери AGENTS.md/CLAUDE.md/.syntee/instructions.md
   disabledDiscoveryFiles?: string[]  // стандартные файлы, отключённые из авто-дискавери
+  /** Политика доверия к источникам проекта (MCP/скиллы/команды/плагины + уведомления). */
+  sourcesTrust?: import('./projectSources').ProjectSourcesTrust
   createdAt: number
   lastUsed: number
 }
@@ -149,7 +151,19 @@ export interface Message {
   compactSummary?: string
   /** Статистика сжатия (заполняется только у compact-разделителей).
    *  Используется ContextRing для показа кол-ва сжатий и сэкономленных токенов. */
-  compactStats?: { removedCount: number; tokensBefore: number; tokensAfter: number; tokensSaved: number }
+  compactStats?: {
+    removedCount: number; tokensBefore: number; tokensAfter: number; tokensSaved: number
+    /** Сколько сообщений просмотрел анализ (лёгкая очистка). */
+    scannedMessages?: number
+    /** Разбивка очистки по видам: точные дубли / перечитывания / устаревшие. */
+    byKind?: { dedup: number; reread: number; stale: number }
+  }
+  /** Граница AI-контекста для compact-разделителя: сообщения с createdAt
+   *  больше этого значения попадают в live-историю, меньшие — отсечены
+   *  резюме. Вынесена отдельно от createdAt, чтобы плашка стояла В КОНЦЕ
+   *  ленты (там, где смотрит пользователь), а не над последними сообщениями.
+   *  undefined у старых разделителей → границей служит их createdAt. */
+  compactBoundaryAt?: number
   /** Полная длительность ответа (мс от начала запроса до завершения стрима/агента).
    *  Заполняется только у assistant-сообщений; для user/system — undefined. */
   durationMs?: number
@@ -227,6 +241,17 @@ export interface LastTurnChanges {
   totalDeleted: number
   userMessageId: string
   assistantMessageId: string
+}
+
+/** Пер-file дифф с содержимым — для diff-панели «Сессии» (Monaco). */
+export interface CheckpointFileDiff {
+  filePath: string
+  original: string
+  modified: string
+  added: number
+  deleted: number
+  created: boolean
+  removed: boolean
 }
 
 // Метаданные одного запроса в очереди или активного запуска чата.

@@ -1,5 +1,6 @@
 // wordCompare — тул word_compare: сравнение двух .docx (только чтение, без approval)
 const state = require('../state')
+const registry = require('./registry')
 
 /** Одна деталь дифа → строка. */
 function formatDetail(d) {
@@ -29,7 +30,7 @@ async function compareWord({ path: p1, path2: p2, mode }) {
 }
 
 function registerWordCompareTools(syntee) {
-  syntee.registerTool({
+  registry.defineGroup('check', 'Сравнение документов (диф двух версий)', [{
     name: 'word_compare',
     description:
       'Compare two .docx documents and show differences. Mode "blocks" (default): structural diff by content blocks (added/removed/changed paragraphs, headings, tables, lists). Mode "text": line-by-line diff of raw text. Read-only, returns summary + up to 50 change details.',
@@ -44,7 +45,7 @@ function registerWordCompareTools(syntee) {
     },
     handler: compareWord,
     requiresApproval: false, // только чтение
-  })
+  }])
 }
 
 module.exports = { registerWordCompareTools, compareWord }

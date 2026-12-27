@@ -11,6 +11,7 @@
  */
 import { BrowserWindow, Notification } from 'electron'
 import WebSocket from 'ws'
+import { getNotificationManager } from '../managers/NotificationManager'
 import { getGatewayApiUrl } from './gatewayClient'
 import { getAccessToken, getRefreshToken, setTokens } from './tokenStore'
 
@@ -57,23 +58,27 @@ function maybeNotify(envelope: Envelope): void {
   if (!shouldNotifyForMessage(envelope)) return
   const data = envelope.data
   const body = typeof data.body === 'string' ? data.body : (data.attachment_filename ? `📎 ${data.attachment_filename}` : 'Новое сообщение')
-  const senderName = typeof data.sender?.display_name === 'string' && data.sender.display_name
-    ? data.sender.display_name
-    : typeof data.sender?.email === 'string'
-      ? data.sender.email
+  const sender = (data.sender && typeof data.sender === 'object'
+    ? data.sender
+    : null) as { display_name?: unknown; email?: unknown } | null
+  const senderName = typeof sender?.display_name === 'string' && sender.display_name
+    ? sender.display_name
+    : typeof sender?.email === 'string'
+      ? sender.email
       : 'Новое сообщение'
   const title = envelope.type === 'global.message' ? `Общий чат — ${senderName}` : senderName
 
-  // ── Overlay-уведомление (iOS-style droplet) ──
-  // Заменяет нативные Windows notifications для красивого UI.
+  const bodyPreview = body.length > 120 ? body.slice(0, 117) + '…' : body
+
+  // Единый путь: NotificationManager решает, показать системный тост
+  // (нативный режим, дефолт) или overlay-карточку Syntee.
   try {
-    const { getNotificationManager } = require('../managers/NotificationManager')
     const nm = getNotificationManager()
     if (nm) {
       nm.push({
         type: 'messenger',
         title,
-        body: body.length > 120 ? body.slice(0, 117) + '…' : body,
+        body: bodyPreview,
         priority: 'info',
         actions: [{ id: 'open', label: 'Открыть' }],
       })
@@ -81,10 +86,11 @@ function maybeNotify(envelope: Envelope): void {
     }
   } catch { /* fallthrough to native */ }
 
-  // Fallback: нативные Windows notifications (если overlay недоступен)
+  // Менеджер ещё не инициализирован (очень ранний старт WS) — прямой тост ОС.
+  if (!Notification.isSupported()) return
   const notif = new Notification({
     title,
-    body: body.length > 120 ? body.slice(0, 117) + '…' : body,
+    body: bodyPreview,
     silent: false,
   })
   notif.on('click', () => {

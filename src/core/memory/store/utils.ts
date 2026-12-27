@@ -26,12 +26,17 @@ import { invalidateIdfCache } from './_shared'
 export function decayPrune(maxAgeDays = 30, minImportance = 0.2): number {
   const db = getDB()
   const cutoff = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000
+  // Раньше здесь было `access_count = 0` — но access_count растёт при любом
+  // показе записи в выдаче recall (bumpMemoryHit), поэтому случайно
+  // показанный мусор становился «неприкосновенным» навсегда. Теперь критерий
+  // — важность (её больше не поднимает простой показ) и время последнего
+  // обращения: запись, которую давно не запрашивали и которая просела по
+  // importance, удаляется. Ручные и закреплённые записи защищены.
   const result = db.prepare(
     `DELETE FROM memory_items
      WHERE pinned = 0
-       AND source != 'user_explicit'
+       AND source NOT IN ('user_explicit', 'user_manual')
        AND importance < ?
-       AND access_count = 0
        AND (last_accessed_at IS NULL OR last_accessed_at < ?)
        AND created_at < ?`
   ).run(minImportance, cutoff, cutoff)
@@ -42,16 +47,13 @@ export function decayPrune(maxAgeDays = 30, minImportance = 0.2): number {
 // ─── FEEDBACK LOOP: usage-based importance ───────────────────────────────────
 
 /**
- * Feedback loop: bump access_count + importance для memory_items, которые
- * попали в результаты recall_memory. Часто вспоминаемые факты становятся
- * "неприкосновенными" (decayPrune защищает access_count > 0).
+ * Feedback loop: отмечает записи, попавшие в выдачу recall_memory.
  *
- * - access_count += 1
- * - last_accessed_at = now
- * - importance = min(1.0, importance + 0.05) — плавный boost
- *
- * Вызывается из recall_memory handler после searchAllSources.
- * Non-fatal: ошибки не блокируют recall.
+ * Только access_count + last_accessed_at. Важность здесь НЕ повышается:
+ * раньше `importance += 0.05` за сам факт показа в выдачу закреплял
+ * нерелевантные записи (случайно попал в поиск → стал важнее → чаще
+ * показывается → снова важнее). Реальный сигнал полезности — последующий
+ * save_memory/использование, а не факт попадания в список кандидатов.
  */
 export function bumpMemoryHit(ids: string[]): number {
   if (!ids.length) return 0
@@ -60,8 +62,7 @@ export function bumpMemoryHit(ids: string[]): number {
   const stmt = db.prepare(
     `UPDATE memory_items
      SET access_count = access_count + 1,
-         last_accessed_at = ?,
-         importance = MIN(1.0, importance + 0.05)
+         last_accessed_at = ?
      WHERE id = ?`
   )
   let bumped = 0

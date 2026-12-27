@@ -2,7 +2,19 @@ import { ipcMain } from 'electron'
 import type { OverlayManager } from '../overlay/OverlayManager'
 import type { MainWindow } from '../windows/MainWindow'
 import { IPC_EVENTS } from '../../shared/constants'
-import type { NotificationPayload } from '../../shared/types'
+import type { NotificationPayload, NotificationModeState } from '../../shared/types'
+
+/**
+ * Мост к NotificationManager: IPC-хендлеры не импортируют менеджер напрямую,
+ * чтобы не замыкать цикл NotificationManager → notification.ipc → NotificationManager.
+ */
+export interface NotificationBridge {
+  handleAction(payload: { id: string; actionId: string; type: string; chatId?: string; reqId?: string }): void
+  /** Текущий способ показа уведомлений (для страницы настроек). */
+  getState(): NotificationModeState
+  /** Показать тестовое уведомление выбранным способом. */
+  test(): NotificationModeState
+}
 
 /**
  * registerNotificationIPC — IPC-хендлеры overlay-хаба (уведомления + activity).
@@ -15,7 +27,7 @@ import type { NotificationPayload } from '../../shared/types'
 export function registerNotificationIPC(
   overlayManager: OverlayManager,
   mainWindow: MainWindow,
-  onAction?: (payload: { id: string; actionId: string; type: string; chatId?: string }) => void,
+  bridge: NotificationBridge,
 ): void {
   ipcMain.handle('notification:show', () => {
     overlayManager.showHub()
@@ -24,6 +36,10 @@ export function registerNotificationIPC(
   ipcMain.handle('notification:hide', () => {
     overlayManager.hideHub()
   })
+
+  // Способ показа: состояние + тестовое уведомление (страница настроек).
+  ipcMain.handle('notification:state', () => bridge.getState())
+  ipcMain.handle('notification:test', () => bridge.test())
 
   // Единая политика мыши overlay-хаба: renderer hit-testing → click-through toggle
   ipcMain.on('overlay:setInteractive', (_, v: boolean) => {
@@ -41,12 +57,13 @@ export function registerNotificationIPC(
     if (payload.actionId === 'open' || payload.actionId === 'expand') {
       mainWindow.show()
     }
-    onAction?.(payload)
+    bridge.handleAction(payload)
   })
 }
 
 /**
  * Отправить уведомление в overlay-хаб (показ окна + push в renderer).
+ * Используется ТОЛЬКО overlay-режимом NotificationManager.
  */
 export function pushNotification(
   overlayManager: OverlayManager,

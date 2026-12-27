@@ -9,7 +9,18 @@ import IconButton from '../../ui/IconButton/IconButton'
 import ChatContextMenu, { type ContextMenuPos } from '../../ui/ChatContextMenu/ChatContextMenu'
 import ExtensionsPopover from '../../ui/ExtensionsPopover/ExtensionsPopover'
 import { ProjectSettingsModal } from '../../ui/ProjectSettingsModal/ProjectSettingsModal'
+import { ProjectInfoCard, ProjectStatusRow, useProjectStatuses } from './ProjectHealth'
+import { useSettingsStore } from '../../../store/settings.store'
 import ShareChatModal from '../../ui/ShareChatModal/ShareChatModal'
+import ChatImportDialog from '../../ui/ChatImportDialog/ChatImportDialog'
+import ChatExportDialog from '../../ui/ChatExportDialog/ChatExportDialog'
+import { useToast } from '../../ui/Toast/Toast'
+import {
+  chatTransferApi,
+  errorMessage,
+  type ChatImportPreview,
+  type ChatImportResult,
+} from '../../../utils/chatTransferApi'
 import Identicon from '../../ui/Identicon/Identicon'
 import UserCard, { fmtCost, fmtReset } from './UserCard'
 import { useChatStore, type RunStatus, type RunStatusInfo } from '../../../store/chat.store'
@@ -142,6 +153,14 @@ function dateGroup(ts: number): DateGroupKey {
 // переживает перезапуск приложения. По умолчанию — раскрытая форма.
 const RAIL_KEY = 'syntee:sidebarRail'
 
+// Задержка появления hover-карточки проекта: быстрое проведение мыши по
+// списку не должно открывать панели.
+const HEALTH_CARD_DELAY = 260
+
+// Персист галочки «включать вложения» для переносимого экспорта (.syntee-chat).
+// Значение по умолчанию — включено; '0' = пользователь выключил.
+const TRANSFER_ATTACHMENTS_KEY = 'syntee:chatTransferIncludeAttachments'
+
 // memo: ChatPage ре-рендерится ~20×/сек при стриминге и на каждый
 // scroll-range-change виртуализатора — без memo Sidebar (806 строк JSX,
 // весь список чатов) перерисовывался бы каждый раз. Пропсы стабилизированы
@@ -187,6 +206,14 @@ function Sidebar({
   const [extPopoverOpen, setExtPopoverOpen] = useState(false)
   const [settingsModalProject, setSettingsModalProject] = useState<Project | null>(null)
   const [shareTarget, setShareTarget] = useState<{ id: string; title: string } | null>(null)
+  // Перенос чата между установками (.syntee-chat): превью выбранного файла.
+  const [importPreview, setImportPreview] = useState<ChatImportPreview | null>(null)
+  const [exportTarget, setExportTarget] = useState<Chat | null>(null)
+  // Галочка в диалоге экспорта. По умолчанию включена,
+  // выбор запоминается между сессиями (как остальные rail-предпочтения).
+  const [includeAttachments, setIncludeAttachments] = useState<boolean>(() => {
+    try { return localStorage.getItem(TRANSFER_ATTACHMENTS_KEY) !== '0' } catch { return true }
+  })
   // Модалка удаления проекта: хранит проект + состояние чекбокса «удалить чаты».
   const [deleteProjectTarget, setDeleteProjectTarget] = useState<Project | null>(null)
   const [deleteProjectWithChats, setDeleteProjectWithChats] = useState(false)
@@ -219,6 +246,14 @@ function Sidebar({
   const runStatusByChat = useChatStore(s => s.runStatusByChat)
   const unreadStatusByChat = useChatStore(s => s.unreadStatusByChat)
   const dropChatState = useChatStore(s => s.dropChatState)
+
+  // ── Состояние проектов (папка / память / карта) ──
+  // Один батч-IPC + поллинг: строка статуса и hover-карточка должны показывать
+  // реальное положение дел, а не сохранённый в БД путь.
+  const memoryEnabled = useSettingsStore(s => s.get<boolean>('memoryEnabled', true))
+  const projectMemoryEnabled = useSettingsStore(s => s.get<boolean>('projectMemoryEnabled', true))
+  const memoryChipEnabled = memoryEnabled && projectMemoryEnabled
+  const { statuses, refresh: refreshProjectStatus } = useProjectStatuses(projects)
 
   // Ref для chats чтобы chat:renamed effect не ре-подписывался при каждом
   // изменении chats (после каждого ответа setChats(all) → новый ref →
@@ -666,6 +701,70 @@ function Sidebar({
     onChatsUpdate?.(chats.map(c => c.id === chat.id ? { ...c, color: color ?? undefined } : c))
   }
 
+  // ── Перенос чатов между установками (.syntee-chat) ──
+  // Экспорт: main сам открывает нативный диалог сохранения, в renderer
+  // возвращается только признак «сохранено/отменено».
+  const handleExportPortable = async (chat: Chat, includeAttachments: boolean) => {
+    try {
+      const saved = await chatTransferApi().exportPortable(chat.id, includeAttachments)
+      if (saved) useToast.getState().add(`Чат «${chat.title}» сохранён в .syntee-chat`, 'success')
+    } catch (e) {
+      useToast.getState().add(`Не удалось экспортировать чат: ${errorMessage(e, 'неизвестная ошибка')}`, 'error')
+    }
+  }
+
+  const rememberAttachmentsPref = (value: boolean) => {
+    setIncludeAttachments(value)
+    try { localStorage.setItem(TRANSFER_ATTACHMENTS_KEY, value ? '1' : '0') } catch { /* noop */ }
+  }
+
+  // Импорт: сначала выбор файла и разбор превью в main (null = отмена диалога).
+  const handlePickImport = async () => {
+    try {
+      const preview = await chatTransferApi().pickPortableImport()
+      if (!preview) return
+      setImportPreview(preview)
+    } catch (e) {
+      useToast.getState().add(`Не удалось прочитать файл чата: ${errorMessage(e, 'неизвестная ошибка')}`, 'error')
+    }
+  }
+
+  // Импорт завершён в main → перечитываем чаты/проекты, снимаем фильтры,
+  // которые могли бы спрятать новый чат, и открываем его обычным путём.
+  const handleImported = async (result: ChatImportResult) => {
+    try {
+      const [allProjects, allChats] = await Promise.all([
+        window.syntee.projects.getAll() as Promise<Project[]>,
+        window.syntee.chat.getAll() as Promise<Chat[]>,
+      ])
+      onProjectsUpdate?.(allProjects)
+      onChatsUpdate?.(allChats)
+      // Фильтры/поиск/скрытые проекты могли скрывать импортированный чат.
+      setSearch('')
+      setKbIndex(-1)
+      setChatFilter('all')
+      setHiddenProjects(new Set())
+      setSelectedIds(new Set())
+      // Импортированный чат мог попасть в свёрнутую группу проекта: раскрываем
+      // её явно. Авто-скролл по currentChatId (layout-effect выше) в этот же
+      // коммит ещё не видит новый чат — chatsRef обновляется в effect после
+      // отрисовки, — поэтому полагаться только на него нельзя: новый чат
+      // остался бы скрытым внутри «свёрнутой» папки.
+      const groupKey = result.projectId ?? '__noproject__'
+      setCollapsedProjects(prev => {
+        if (!prev.has(groupKey)) return prev
+        const next = new Set(prev)
+        next.delete(groupKey)
+        return next
+      })
+      if (result.projectId) onSelectProject?.(result.projectId)
+      onSelectChat?.(result.chatId)
+      useToast.getState().add('Чат импортирован', 'success')
+    } catch (e) {
+      useToast.getState().add(`Чат импортирован, но список не обновился: ${errorMessage(e, 'ошибка')}`, 'error')
+    }
+  }
+
   // ── Bulk actions (мультивыбор через Shift+клик) ──
   // Переиспользуем существующие single-chat IPC в цикле — chat:delete в main
   // делает критичную очистку (worker/queue/PTY/cost), не дублируем её.
@@ -802,6 +901,77 @@ function Sidebar({
     window.syntee.shell.openPath(project.workdir)
   }
 
+  // ── Hover-карточка состояния проекта ──
+  // Открывается с задержкой по наведению на заголовок проекта и закрывается
+  // с задержкой, чтобы курсор успевал перейти на саму карточку (она в портале).
+  const [healthCard, setHealthCard] = useState<{ projectId: string; anchor: { top: number; left: number } } | null>(null)
+  const healthOpenT = useRef<number | null>(null)
+  const healthCloseT = useRef<number | null>(null)
+
+  const cancelHealthOpen = () => {
+    if (healthOpenT.current) { clearTimeout(healthOpenT.current); healthOpenT.current = null }
+  }
+
+  const openHealthCard = (project: Project, el: HTMLElement) => {
+    if (healthCloseT.current) { clearTimeout(healthCloseT.current); healthCloseT.current = null }
+    cancelHealthOpen()
+    healthOpenT.current = window.setTimeout(() => {
+      healthOpenT.current = null
+      const rect = el.getBoundingClientRect()
+      setHealthCard({ projectId: project.id, anchor: { top: rect.top, left: rect.right + 8 } })
+    }, HEALTH_CARD_DELAY)
+  }
+
+  const keepHealthCard = () => {
+    if (healthCloseT.current) { clearTimeout(healthCloseT.current); healthCloseT.current = null }
+  }
+
+  const scheduleHealthClose = () => {
+    cancelHealthOpen()
+    if (healthCloseT.current) clearTimeout(healthCloseT.current)
+    healthCloseT.current = window.setTimeout(() => {
+      healthCloseT.current = null
+      setHealthCard(null)
+    }, 180)
+  }
+
+  useEffect(() => () => {
+    if (healthOpenT.current) clearTimeout(healthOpenT.current)
+    if (healthCloseT.current) clearTimeout(healthCloseT.current)
+  }, [])
+
+  /** Клик по чипу памяти → страница памяти с уже выбранным проектом. */
+  const openProjectMemory = (project: Project) => {
+    setHealthCard(null)
+    useNavStore.getState().openMemory(project.id)
+  }
+
+  /**
+   * Восстановление привязки: папку удалили/переименовали/перенесли.
+   * Чаты, память и настройки остаются — меняется только workdir.
+   */
+  const handleProjectRelink = async (project: Project) => {
+    setHealthCard(null)
+    const workdir = await window.syntee.projects.pickWorkdir() as string | null
+    if (!workdir) return
+    const res = await window.syntee.projects.setWorkdir(project.id, workdir)
+    if (!res?.success) {
+      useToast.getState().add(res?.error ?? 'Не удалось привязать проект к папке', 'error')
+      return
+    }
+    const updated = await window.syntee.projects.getAll() as Project[]
+    onProjectsUpdate?.(updated)
+    // workdir чатов денормализован из проекта — перечитываем список чатов.
+    const allChats = await window.syntee.chat.getAll() as Chat[]
+    onChatsUpdate?.(allChats)
+    refreshProjectStatus(project.id)
+    useToast.getState().add(`Проект «${project.name}» привязан к папке`, 'success')
+  }
+
+  const handleProjectRecheck = (project: Project) => {
+    refreshProjectStatus(project.id)
+  }
+
   const handleEditVerifyCmd = (project: Project) => {
     setEditingVerifyCmdId(project.id); setVerifyCmdVal(project.verificationCommand ?? '')
   }
@@ -915,12 +1085,23 @@ function Sidebar({
     const items = projectChats(project)
     const isCollapsed = collapsedProjects.has(project.id)
     const isActive = activeProjectId === project.id
+    const status = statuses[project.id]
+    // Сколько чатов проекта работает прямо сейчас — вторая строка статуса.
+    const runningChats = items.filter(c => {
+      const s = runStatusByChat[c.id]?.status
+      return s === 'running' || s === 'queued' || s === 'compacting'
+    }).length
     return (
       <div key={project.id} className={`sidebar-project ${isActive ? 'sidebar-project--active' : ''}`}>
+        {/* Липкая шапка проекта: при прокрутке длинного списка чатов папка
+            остаётся наверху, а чаты уходят под полупрозрачную шторку. */}
+        <div className="sidebar-project-head">
         <motion.div
           className="sidebar-project-header"
           onClick={() => onSelectProject?.(project.id)}
           onContextMenu={e => handleProjectCtx(e, project)}
+          onMouseEnter={(e) => openHealthCard(project, e.currentTarget)}
+          onMouseLeave={scheduleHealthClose}
           whileHover={{ scale: 1.01 }}
           whileTap={{ scale: 0.99 }}
           transition={springHover}
@@ -973,6 +1154,18 @@ function Sidebar({
             <AppIcon name="plus" size="xs" />
           </motion.button>
         </motion.div>
+        {/* Строка состояния: папка + память + активность. Видна всегда —
+            именно она отвечает на вопрос «что с этим проектом». */}
+        <ProjectStatusRow
+          status={status}
+          memoryEnabled={memoryChipEnabled}
+          runningChats={runningChats}
+          onOpenMemory={() => openProjectMemory(project)}
+          onFixFolder={() => { void handleProjectRelink(project) }}
+          onMouseEnter={keepHealthCard}
+          onMouseLeave={scheduleHealthClose}
+        />
+        </div>{/* /.sidebar-project-head */}
         {/* Инлайн-редактор команды проверки — открывается из контекстного
             меню проекта. Статичное отображение убрано ради компактности. */}
         {editingVerifyCmdId === project.id ? (
@@ -1010,6 +1203,10 @@ function Sidebar({
     )
   }
 
+  // Проект и его чаты для hover-карточки (проект мог исчезнуть — тогда null).
+  const healthProject = healthCard ? projects.find(p => p.id === healthCard.projectId) ?? null : null
+  const healthChats = healthProject ? projectChats(healthProject) : []
+
   const hasAnyChats = chats.filter(c => !c.isArchived && matchesProjectFilter(c)).length > 0
 
   return (
@@ -1026,7 +1223,7 @@ function Sidebar({
           />
           <IconButton
             icon="plus"
-            label="Новый проект"
+            label="Создать или импортировать"
             data-new-project-btn
             onClick={(e) => {
               const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
@@ -1135,6 +1332,7 @@ function Sidebar({
                 Скрываем, если пользователь скрыл «Без проекта» в фильтрах. */}
             {!hiddenProjects.has('__noproject__') && noProjectChats.length > 0 && (
               <div className="sidebar-project sidebar-project--noproject">
+                <div className="sidebar-project-head">
                 <motion.div
                   className="sidebar-project-header"
                   onClick={() => onSelectProject?.(null)}
@@ -1157,6 +1355,7 @@ function Sidebar({
                     <span className="sidebar-project-count">{noProjectChats.length}</span>
                   )}
                 </motion.div>
+                </div>{/* /.sidebar-project-head */}
                 <AnimatePresence initial={false}>
                   {!collapsedProjects.has('__noproject__') && (
                     <motion.div
@@ -1193,8 +1392,31 @@ function Sidebar({
         onDuplicate={handleDuplicate}
         onShare={handleShare}
         onExport={handleExport}
+        onExportPortable={setExportTarget}
         onDelete={handleDelete}
         onColor={handleColor}
+      />
+
+      {exportTarget && (
+        <ChatExportDialog
+          key={exportTarget.id}
+          title={exportTarget.title}
+          initialIncludeAttachments={includeAttachments}
+          onClose={() => setExportTarget(null)}
+          onConfirm={(value) => {
+            setExportTarget(null)
+            rememberAttachmentsPref(value)
+            void handleExportPortable(exportTarget, value)
+          }}
+        />
+      )}
+
+      {/* Импорт переносимого чата (.syntee-chat): превью + выбор проекта/папки. */}
+      <ChatImportDialog
+        preview={importPreview}
+        projects={projects}
+        onClose={() => setImportPreview(null)}
+        onImported={(result) => { void handleImported(result) }}
       />
 
       <ShareChatModal
@@ -1230,6 +1452,7 @@ function Sidebar({
           onClose: () => setNewProjectMenu(null),
           onEmpty: () => { onNewProject?.('empty'); setNewProjectMenu(null) },
           onExisting: () => { onNewProject?.('existing'); setNewProjectMenu(null) },
+          onImportChat: () => { setNewProjectMenu(null); void handlePickImport() },
           onNewChat: (projectId) => { onNewChat?.(projectId); setNewProjectMenu(null) },
         }}
       />
@@ -1249,6 +1472,33 @@ function Sidebar({
         onSaved={(updated) => {
           onProjectsUpdate?.(projects.map(p => p.id === updated.id ? { ...p, ...updated } : p))
         }}
+      />
+
+      {/* Hover-карточка состояния проекта. Смонтирована всегда — AnimatePresence
+          внутри проигрывает exit-анимацию при закрытии. */}
+      <ProjectInfoCard
+        open={!!healthCard && !!healthProject}
+        project={healthProject}
+        status={healthCard ? statuses[healthCard.projectId] : undefined}
+        chats={healthChats}
+        memoryEnabled={memoryChipEnabled}
+        anchor={healthCard?.anchor ?? null}
+        onOpenFolder={() => { if (healthProject) handleProjectOpenFolder(healthProject) }}
+        onOpenSettings={() => {
+          if (!healthProject) return
+          setSettingsModalProject(healthProject)
+          setHealthCard(null)
+        }}
+        onOpenMemory={() => { if (healthProject) openProjectMemory(healthProject) }}
+        onFixFolder={() => { if (healthProject) void handleProjectRelink(healthProject) }}
+        onRecheck={() => { if (healthProject) handleProjectRecheck(healthProject) }}
+        onDelete={() => {
+          if (!healthProject) return
+          setHealthCard(null)
+          void handleProjectDelete(healthProject)
+        }}
+        onHoverStart={keepHealthCard}
+        onHoverEnd={scheduleHealthClose}
       />
 
       {/* Модалка удаления проекта с галочкой «удалить чаты». */}
@@ -1486,11 +1736,14 @@ function Sidebar({
                 const count = projectChats(p).length
                 // Точка на плитке: внутри проекта сейчас открыт активный чат
                 const hasActiveChat = chats.some(c => c.id === currentChatId && (c.projectId ?? null) === p.id)
+                // Проблема с папкой видна и в свёрнутом rail-режиме.
+                const folderState = statuses[p.id]?.folder
+                const folderBroken = folderState === 'missing' || folderState === 'denied' || folderState === 'unreachable'
                 return (
                   <motion.button
                     key={p.id}
                     className={`sidebar-rail-proj ${isActive ? 'sidebar-rail-proj--active' : ''}`}
-                    title={`${p.name}${count > 0 ? ` — ${count} чат.` : ''}`}
+                    title={`${p.name}${count > 0 ? ` — ${count} чат.` : ''}${folderBroken ? ' · папка недоступна' : ''}`}
                     style={{
                       background: `color-mix(in srgb, ${projectColor(p)} 20%, var(--bg-primary))`,
                       color: projectColor(p),
@@ -1505,6 +1758,7 @@ function Sidebar({
                   >
                     <ProjectIcon project={p} size="sm" />
                     {hasActiveChat && <span className="sidebar-rail-proj-live" />}
+                    {folderBroken && <span className="sidebar-rail-proj-warn" title="Папка проекта недоступна" />}
                   </motion.button>
                 )
               })}
@@ -1570,6 +1824,7 @@ function Sidebar({
         onNewChat={(id) => { setRailCreateMenu(null); onNewChat?.(id) }}
         onNewChatWithoutProject={() => { setRailCreateMenu(null); onNewChatWithoutProject?.() }}
         onNewProjectMenu={(pos) => { setRailCreateMenu(null); setNewProjectMenu(pos) }}
+        onImportChat={() => { setRailCreateMenu(null); void handlePickImport() }}
         onKeepOpen={cancelRailHoverClose}
         onLeave={scheduleHoverClose}
       />
@@ -1674,6 +1929,7 @@ function NewProjectMenu({ pos, menuRef, projects, handlers }: {
     onClose: () => void
     onEmpty: () => void
     onExisting: () => void
+    onImportChat: () => void
     onNewChat: (projectId: string) => void
   }
 }) {
@@ -1705,6 +1961,11 @@ function NewProjectMenu({ pos, menuRef, projects, handlers }: {
           <button className="ctx-item" onClick={handlers.onExisting}>
             <AppIcon name="folder" size="sm" />
             <span>Выбрать существующую папку</span>
+          </button>
+          <div className="ctx-divider" />
+          <button type="button" className="ctx-item" onClick={handlers.onImportChat}>
+            <AppIcon name="download" size="sm" />
+            <span>Импорт чата…</span>
           </button>
           {projects.length > 0 && (
             <>
@@ -1969,7 +2230,7 @@ function RailProjectFlyout({
 // свёрнутым. «Новый проект» открывает существующее NewProjectMenu рядом —
 // data-new-project-btn exempts пункт от outside-close того меню.
 function RailCreateMenu({
-  state, projects, onNewChat, onNewChatWithoutProject, onNewProjectMenu,
+  state, projects, onNewChat, onNewChatWithoutProject, onNewProjectMenu, onImportChat,
   onKeepOpen, onLeave,
 }: {
   state: { top: number; maxHeight: number } | null
@@ -1977,6 +2238,7 @@ function RailCreateMenu({
   onNewChat: (projectId: string) => void
   onNewChatWithoutProject: () => void
   onNewProjectMenu: (pos: { x: number; y: number }) => void
+  onImportChat: () => void
   onKeepOpen: () => void
   onLeave: () => void
 }) {
@@ -2020,6 +2282,12 @@ function RailCreateMenu({
           >
             <AppIcon name="plus" size="sm" />
             <span className="srcm-item-text">Новый проект</span>
+          </button>
+          {/* Импорт .syntee-chat: в раскрытом сайдбаре это иконка в шапке,
+              в rail он недоступен — кладём пункт в это же меню. */}
+          <button className="srcm-item" onClick={onImportChat}>
+            <AppIcon name="download" size="sm" />
+            <span className="srcm-item-text">Импорт чата</span>
           </button>
         </motion.div>
       )}

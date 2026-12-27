@@ -1,0 +1,339 @@
+/* ── ChatMediaCard: единая карточка медиа (чат + карточки тулов) ────────── */
+
+.cmc {
+  margin: 10px 0;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.cmc--tool {
+  margin: 8px 0;
+}
+
+.cmc-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin: 0 0 6px;
+}
+
+.cmc-stage {
+  position: relative;
+  display: block;
+  overflow: hidden;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--overlay-2, rgba(255, 255, 255, 0.04));
+  max-width: 100%;
+  isolation: isolate;
+  transition: border-color var(--transition, 0.15s), box-shadow var(--transition, 0.15s);
+}
+
+.cmc-stage--image {
+  width: fit-content;
+  max-width: 100%;
+  cursor: zoom-in;
+}
+
+.cmc-stage--image:not(.cmc-stage--loaded) {
+  min-width: 200px;
+  min-height: 130px;
+}
+
+.cmc-stage--video {
+  width: 100%;
+  max-width: 520px;
+  aspect-ratio: 16 / 9;
+  background: #000;
+  cursor: pointer;
+}
+
+.cmc--tool .cmc-stage--video {
+  max-width: 460px;
+}
+
+.cmc-stage:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  box-shadow: 0 6px 22px rgba(var(--shadow-rgb, 0 0 0), 0.22);
+}
+
+/* Skeleton (shimmer) */
+.cmc-skeleton {
+  position: absolute;
+  inset: 0;
+  min-height: 130px;
+  background: linear-gradient(
+    100deg,
+    color-mix(in srgb, var(--overlay-4, rgba(255, 255, 255, 0.06)) 60%, transparent) 30%,
+    color-mix(in srgb, var(--overlay-4, rgba(255, 255, 255, 0.06)) 120%, transparent) 50%,
+    color-mix(in srgb, var(--overlay-4, rgba(255, 255, 255, 0.06)) 60%, transparent) 70%
+  );
+  background-size: 200% 100%;
+  animation: cmc-shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes cmc-shimmer {
+  0% { background-position: 150% 0; }
+  100% { background-position: -50% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cmc-skeleton { animation: none; }
+}
+
+.cmc-img {
+  display: block;
+  max-width: 100%;
+  max-height: 420px;
+  width: auto;
+  height: auto;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+  user-select: none;
+}
+
+.cmc--tool .cmc-img {
+  max-height: 320px;
+}
+
+.cmc-img--loaded {
+  opacity: 1;
+}
+
+.cmc-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 0.25s ease;
+  pointer-events: none;
+}
+
+.cmc-video--loaded {
+  opacity: 1;
+}
+
+.cmc-play {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  display: grid;
+  place-items: center;
+  width: 54px;
+  height: 54px;
+  border-radius: 50%;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  backdrop-filter: blur(6px);
+  transition: transform 0.18s ease, background 0.18s ease;
+  pointer-events: none;
+}
+
+.cmc-stage--video:hover .cmc-play {
+  transform: translate(-50%, -50%) scale(1.08);
+  background: color-mix(in srgb, var(--accent) 75%, #000);
+}
+
+.cmc-duration {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.65);
+  pointer-events: none;
+}
+
+.cmc-actions {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  gap: 4px;
+  opacity: 0;
+  transform: translateY(-2px);
+  transition: opacity 0.15s ease, transform 0.15s ease;
+  z-index: 2;
+}
+
+.cmc-stage:hover .cmc-actions,
+.cmc--audio:hover .cmc-actions,
+.cmc:focus-within .cmc-actions {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.cmc-action-btn {
+  all: unset;
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(6px);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.cmc-action-btn:hover {
+  background: color-mix(in srgb, var(--accent) 80%, #000);
+  color: #fff;
+}
+
+.cmc-caption {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  min-width: 0;
+}
+
+.cmc-caption-icon {
+  color: var(--accent);
+  font-size: 10px;
+}
+
+.cmc-caption-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmc-caption-open {
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  flex-shrink: 0;
+}
+
+/* ── Audio-чип ── */
+.cmc--audio {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--overlay-2, rgba(255, 255, 255, 0.04));
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+  max-width: 460px;
+}
+
+.cmc--audio:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: color-mix(in srgb, var(--accent) 6%, var(--overlay-2, transparent));
+}
+
+.cmc-audio-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  font-size: 15px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  flex-shrink: 0;
+}
+
+.cmc-audio-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cmc-audio-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmc-audio-hint {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.cmc--audio .cmc-actions {
+  position: static;
+  opacity: 1;
+  transform: none;
+}
+
+.cmc--audio .cmc-action-btn {
+  color: var(--text-secondary);
+  background: var(--overlay-2, rgba(255, 255, 255, 0.04));
+  border-color: var(--border);
+  backdrop-filter: none;
+}
+
+.cmc--audio .cmc-action-btn:hover {
+  color: var(--accent);
+  background: var(--accent-subtle);
+}
+
+/* ── Ошибка загрузки ── */
+.cmc--error {
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  background: var(--overlay-2, rgba(255, 255, 255, 0.03));
+  padding: 14px;
+  color: var(--text-secondary);
+}
+
+.cmc-error-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+}
+
+.cmc-error-text {
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.cmc-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: center;
+}
+
+.cmc-btn {
+  all: unset;
+  box-sizing: border-box;
+  padding: 5px 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  background: var(--overlay-2, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.cmc-btn:hover {
+  color: var(--accent);
+  background: var(--accent-subtle);
+}

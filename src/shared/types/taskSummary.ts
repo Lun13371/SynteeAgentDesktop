@@ -46,6 +46,31 @@ export function classifyDiagnosticOutcome(input: {
   executionFailed?: boolean
   findingsFailed?: boolean
 }): 'passed' | 'failed' | 'unknown' {
-  if (!input.supported || !input.completed || input.executionFailed) return 'unknown'
-  return input.findingsFailed ? 'failed' : 'passed'
+  if (!input.supported) return 'unknown'
+  // Найденные ошибки — всегда провал проверки, даже если покрытие неполное:
+  // именно их агент и должен исправлять.
+  if (input.findingsFailed) return 'failed'
+  if (input.executionFailed) return 'unknown'
+  return input.completed ? 'passed' : 'unknown'
+}
+
+/** Статус карточки «Диагностика» из структурированного итога get_diagnostics. */
+export function diagnosticCheckFromMeta(meta: import('./diagnostics').DiagnosticReportMeta): {
+  status: 'passed' | 'failed' | 'unknown'
+  summary: string
+} {
+  const status = classifyDiagnosticOutcome({
+    supported: meta.status !== 'unsupported',
+    completed: meta.complete,
+    executionFailed: meta.status === 'unavailable',
+    findingsFailed: meta.errors > 0,
+  })
+  const parts = [
+    meta.status.toUpperCase(),
+    meta.requestedFiles > 0 ? `coverage ${meta.checkedFiles}/${meta.requestedFiles} files` : 'project scope',
+    `${meta.errors} error(s)${meta.newCount ? `, ${meta.newCount} new` : ''}`,
+    `${meta.warnings} warning(s)`,
+    meta.failedChecks ? `${meta.failedChecks} gap(s)` : '',
+  ].filter(Boolean)
+  return { status, summary: parts.join(' · ') }
 }

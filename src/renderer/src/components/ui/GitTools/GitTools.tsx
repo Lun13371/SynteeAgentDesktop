@@ -58,6 +58,13 @@ import './GitTools.css'
 
 type View = 'panel' | 'branches' | 'commit'
 
+/**
+ * Страховочный опрос `git:repoSummary`, пока панель открыта и окно видимо.
+ * Свежесть обеспечивают события (конец turn'а агента, возврат фокуса), опрос —
+ * только подстраховка; в скрытом окне/трее он не идёт вовсе.
+ */
+const SUMMARY_POLL_MS = 30_000
+
 interface RepoSummary {
   success: boolean
   branch: string | null
@@ -222,18 +229,30 @@ export default function GitTools({ workdir, chatId, projectId, lang, todo: todoP
     return norm.toLowerCase().startsWith(`${wd.toLowerCase()}/`) ? norm.slice(wd.length + 1) : norm
   }, [workdir])
 
+  // Без наложений на ОДИН workdir: медленный git (большой репозиторий/диск) не
+  // должен копить параллельные процессы — следующий тик/событие дождётся
+  // результата. Разные workdir'ы (смена чата, пока прошлый запрос в полёте) не
+  // блокируют друг друга, а устаревший ответ отбрасывается по refreshSeq.
+  const refreshInflightWorkdir = useRef<string | null>(null)
+  const refreshSeq = useRef(0)
   const refresh = useCallback(async (): Promise<void> => {
     // Чата без проекта: workdir нет, спрашивать git не о чем. Явно сбрасываем
     // состояние, иначе isRepo навсегда остаётся null и панель не знает, что
     // показать вместо git-строк.
     if (!workdir) {
+      refreshSeq.current += 1 // in-flight ответ уже не про этот экран
       setSummary(null)
       setSummaryError(null)
       setIsRepo(false)
       return
     }
+    if (refreshInflightWorkdir.current === workdir) return
+    refreshInflightWorkdir.current = workdir
+    const seq = ++refreshSeq.current
     try {
       const res = (await window.syntee.git.repoSummary(workdir)) as RepoSummary
+      // Пока ждали — сменился чат/workdir: чужой ответ не перетирает сводку.
+      if (seq !== refreshSeq.current) return
       if (res?.notARepo) {
         setSummary(null)
         setSummaryError(null)
@@ -249,7 +268,9 @@ export default function GitTools({ workdir, chatId, projectId, lang, todo: todoP
         setSummaryError(res?.error ?? t('Не удалось прочитать репозиторий', 'Failed to read repository'))
       }
     } catch (e) {
-      setSummaryError(String((e as Error)?.message ?? e))
+      if (seq === refreshSeq.current) setSummaryError(String((e as Error)?.message ?? e))
+    } finally {
+      if (refreshInflightWorkdir.current === workdir) refreshInflightWorkdir.current = null
     }
   }, [workdir, lang])
 
@@ -280,11 +301,24 @@ export default function GitTools({ workdir, chatId, projectId, lang, todo: todoP
     return () => window.clearTimeout(id)
   }, [refresh])
 
-  // Пока панель открыта — обновляем сводку (ветку/статистику мог поменять агент).
+  // Пока панель открыта и окно видимо — страховочный опрос сводки. В трее и
+  // на скрытом окне git не запускаем: цифры всё равно никто не видит.
+  // Событийные обновления (turn завершён → chat:checkpoint:created, возврат
+  // фокуса/видимости) обновляют сводку сразу, поэтому интервал — только
+  // страховка от пропущенного события, а не основной источник свежести.
   useEffect(() => {
     if (!open) return
-    const id = window.setInterval(() => void refresh(), 12_000)
-    return () => window.clearInterval(id)
+    const tick = () => { if (!document.hidden) void refresh() }
+    const id = window.setInterval(tick, SUMMARY_POLL_MS)
+    // Вернулись в окно — сразу перечитываем (событие могло прийти, пока окно
+    // было скрыто и опрос стоял).
+    document.addEventListener('visibilitychange', tick)
+    window.addEventListener('focus', tick)
+    return () => {
+      window.clearInterval(id)
+      document.removeEventListener('visibilitychange', tick)
+      window.removeEventListener('focus', tick)
+    }
   }, [open, refresh])
 
   // В конце запроса агент меняет файлы — чип «Обзор» в свёрнутом состоянии

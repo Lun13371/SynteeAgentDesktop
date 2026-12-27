@@ -83,7 +83,7 @@ export class McpManager {
    * прямо внутри chat:send — весь UI казался "зависшим".
    */
   warmupGlobalServers(): void {
-    const configs = loadAllServers(this.store).filter(c => c.source === 'global')
+    const configs = loadAllServers().filter(c => c.source === 'global')
     this.globalConfigSignature = this.configSignature(configs)
     for (const config of configs) {
       if (!this.getServerEnabled(config)) continue
@@ -95,7 +95,7 @@ export class McpManager {
 
   /** Подхватывает изменения ~/.syntee/mcp.json без перезапуска приложения. */
   reloadGlobalServers(): void {
-    const configs = loadAllServers(this.store).filter(c => c.source === 'global')
+    const configs = loadAllServers().filter(c => c.source === 'global')
     const signature = this.configSignature(configs)
     if (signature === this.globalConfigSignature) return
     this.globalConfigSignature = signature
@@ -137,7 +137,7 @@ export class McpManager {
 
   /** Загружает все конфиги серверов (глобальные + проектные). */
   private loadConfigs(projectWorkdir?: string, projectId?: string): McpServerConfig[] {
-    this.lastConfigs = loadAllServers(this.store, projectWorkdir, projectId)
+    this.lastConfigs = loadAllServers(projectWorkdir, projectId)
     return this.lastConfigs
   }
 
@@ -383,6 +383,27 @@ export class McpManager {
     await this.ensureConnected(config)
   }
 
+  /**
+   * §extensions-access: подключение по требованию для request_access
+   * (capability="mcp"). Пользователь уже подтвердил доступ в чате, поэтому
+   * тумблер сервера здесь не преграда — иначе «разрешить в этом чате» ничего
+   * бы не значило. В отличие от connect() сообщает результат и причину ошибки.
+   */
+  async connectForAccess(
+    serverId: string,
+    opts: { projectWorkdir?: string; projectId?: string } = {},
+  ): Promise<{ connected: boolean; error?: string }> {
+    const config = this.loadConfigs(opts.projectWorkdir, opts.projectId).find(c => c.id === serverId)
+    if (!config) return { connected: false, error: 'MCP-сервер не найден' }
+    const existing = this.clients.get(config.id)
+    if (existing && existing.status === 'connected') return { connected: true }
+    // Cooldown после ошибки не должен блокировать явное разрешение пользователя.
+    this.lastConnectAttempt.delete(config.id)
+    const client = await this.ensureConnected(config, true)
+    if (client && client.status === 'connected') return { connected: true }
+    return { connected: false, error: client?.error ?? 'нет соединения' }
+  }
+
   /** Переподключение: выключенный сервер остаётся отключённым. */
   async reconnect(serverId: string): Promise<void> {
     const config = this.lastConfigs.find(c => c.id === serverId)
@@ -408,9 +429,10 @@ export class McpManager {
     }
   }
 
-  /** Lazy-подключение: создаёт клиент если нет, подключает. */
-  private async ensureConnected(config: McpServerConfig): Promise<McpClient | null> {
-    if (this.disabledServerIds.has(config.id) || !this.getServerEnabled(config)) return null
+  /** Lazy-подключение: создаёт клиент если нет, подключает.
+   *  `allowDisabled` — доступ подтверждён пользователем в чате (request_access). */
+  private async ensureConnected(config: McpServerConfig, allowDisabled = false): Promise<McpClient | null> {
+    if (!allowDisabled && (this.disabledServerIds.has(config.id) || !this.getServerEnabled(config))) return null
     let client = this.clients.get(config.id)
     if (client && client.status === 'connected') return client
     // Cooldown после неудачной попытки: без него сломанный/недоступный
@@ -443,7 +465,7 @@ export class McpManager {
     this.lastConnectAttempt.set(config.id, Date.now())
     await client.connect()
     // Выключение могло произойти пока выполнялся handshake.
-    if (this.disabledServerIds.has(config.id) || !this.getServerEnabled(config)) {
+    if (!allowDisabled && (this.disabledServerIds.has(config.id) || !this.getServerEnabled(config))) {
       if (this.clients.get(config.id) === client) this.clients.delete(config.id)
       await client.disconnect()
       this.emitStatus(config.id, 'disconnected')
@@ -506,8 +528,36 @@ export class McpManager {
     return out
   }
 
-  /** Проверяет, нужно ли подтверждение для тулза MCP. */
-  requiresApproval(config: McpServerConfig, toolFullName: string): boolean {
+  /**
+   * §extensions-access: тулы серверов, доступ к которым пользователь подтвердил
+   * в чате. Тумблер такого сервера может быть выключен, поэтому
+   * getActiveToolsForChat их не отдаёт; здесь берём только уже подключённые
+   * клиенты (грант не запускает процессы сам по себе).
+   */
+  getToolsForGrantedServers(
+    serverIds: string[],
+    opts: { projectWorkdir?: string; projectId?: string } = {},
+  ): McpToolRuntime[] {
+    if (!serverIds.length) return []
+    const granted = new Set(serverIds)
+    const out: McpToolRuntime[] = []
+    const publishedNames = new Set<string>()
+    for (const config of this.loadConfigs(opts.projectWorkdir, opts.projectId)) {
+      if (!granted.has(config.id)) continue
+      const client = this.clients.get(config.id)
+      if (!client || client.status !== 'connected') continue
+      const toolStates = this.getToolStatesForServer(config)
+      for (const tool of client.tools) {
+        const state = toolStates[tool.name] ?? defaultToolState()
+        if (!state.enabled || publishedNames.has(tool.name)) continue
+        publishedNames.add(tool.name)
+        out.push(tool)
+      }
+    }
+    return out
+  }
+
+  /** Проверяет, нужно ли подтверждение для тулза MCP. */  requiresApproval(config: McpServerConfig, toolFullName: string): boolean {
     const states = this.getToolStatesForServer(config)
     const state = states[toolFullName] ?? defaultToolState()
     return state.requireApproval
@@ -520,7 +570,7 @@ export class McpManager {
   async callToolByName(
     fullToolName: string,
     args: Record<string, unknown>,
-    opts: { projectWorkdir?: string; projectId?: string; serverId?: string; signal?: AbortSignal },
+    opts: { projectWorkdir?: string; projectId?: string; serverId?: string; signal?: AbortSignal; allowDisabled?: boolean },
   ): Promise<{ success: boolean; output: string; error?: string }> {
     // Парсим mcp__serverName__toolName. ServerName после sanitize может
     // содержать подчёркивания (напр. `dolphin-browser` → `dolphin_browser`),
@@ -543,7 +593,7 @@ export class McpManager {
     if (!config) {
       return { success: false, output: '', error: `MCP-сервер не найден для тула ${fullToolName}` }
     }
-    if (!this.getServerEnabled(config)) {
+    if (!opts.allowDisabled && !this.getServerEnabled(config)) {
       return { success: false, output: '', error: `MCP-сервер ${config.name} выключен` }
     }
     if (!this.scopeApplies(this.getServerScope(config), opts.projectId)) {
@@ -555,7 +605,7 @@ export class McpManager {
       return { success: false, output: '', error: `MCP-тул ${fullToolName} выключен` }
     }
     opts.signal?.throwIfAborted()
-    const client = await this.ensureConnected(config)
+    const client = await this.ensureConnected(config, !!opts.allowDisabled)
     opts.signal?.throwIfAborted()
     if (!client || client.status !== 'connected') {
       return { success: false, output: '', error: `MCP-сервер ${config.name} не подключён` }
@@ -633,7 +683,7 @@ export class McpManager {
     }
 
     // Инвалидируем кэш конфигов чтобы новый сервер подхватился
-    this.lastConfigs = loadAllServers(this.store, scope === 'global' ? undefined : scope.workdir)
+    this.lastConfigs = loadAllServers(scope === 'global' ? undefined : scope.workdir)
 
     // Запускаем подключение в фоне — не блокируем IPC-ответ.
     const targetConfig = this.lastConfigs.find(c => c.name === serverName && c.source === config.source)

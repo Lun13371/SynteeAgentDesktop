@@ -324,7 +324,7 @@ function registerComTools(syntee) {
   syntee.registerTool({
     name: 'office_find_replace',
     description:
-      'Find and replace text in a .docx/.doc via real MS Word COM. LOSSLESS: preserves ALL formatting (styles, headers/footers, footnotes, tracked changes, comments). Prefer this over word_edit replace_text for simple textual substitutions. Optionally case-sensitive and whole-word. Requires Word installed.',
+      'Find and replace text in a .docx/.doc through real MS Word (COM). Use it when the text lives where the XML body patch does not reach: headers/footers, footnotes/endnotes, text boxes, fields. Also lossless for all formatting. For plain body text prefer word_replace (no Word required). Optionally case-sensitive and whole-word. Requires Word installed.',
     parameters: {
       type: 'object',
       properties: {

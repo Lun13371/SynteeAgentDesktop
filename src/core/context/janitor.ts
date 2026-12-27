@@ -1,4 +1,12 @@
 import type { ChatMessage } from './contextManager'
+
+// recall-поиск по прошлому контексту (архив оригиналов + резюме прошлых
+// сжатий). Живёт рядом с архивом, чтобы не тянуть новый модуль в Agent: там
+// уже импортирован janitor, а лишний import ломал бы стенды тестов.
+export {
+  formatCompactSummaryList, formatRecallSearch, readCompactSummary, searchContextRecall,
+  type RecallHit, type RecallSearchResult,
+} from './contextRecall'
 import { estimateTokensCalibrated } from '../tokens/usageTracker'
 import { JANITOR_MARKER, type JanitorAction, type JanitorActionKind, type JanitorReport, type AssistantsSettings } from '../../shared/assistants'
 
@@ -15,8 +23,18 @@ export const READ_TOOLS = new Set(['read_file', 'read_files'])
 export const STALE_MIN_CHARS = 1200   // короче — резюме не дешевле
 export const STALE_MIN_SAVED = 150    // замена должна окупиться
 export const MIN_STUB_CHARS = 800     // дедуп/перечитывание коротких результатов — шум
-export const MAX_JANITOR_ARCHIVE_ENTRIES = 50
-export const MAX_JANITOR_ARCHIVE_CHARS = 4_000_000
+/** Мелкие результаты (MIN_SMALL_STUB_CHARS…MIN_STUB_CHARS) по одному не
+ *  индексируются, но если их суммарная экономия заметна — сворачиваются
+ *  пакетом: сто одинаковых выводов по 500 символов = 50k символов истории. */
+export const MIN_SMALL_STUB_CHARS = 200
+export const SMALL_DUP_BATCH_MIN_TOKENS = 50
+export const MAX_JANITOR_ARCHIVE_ENTRIES = 200
+export const MAX_JANITOR_ARCHIVE_CHARS = 12_000_000
+/** Сколько последних ходов защищены ПОЛНОСТЬЮ. Ходы старше, но ещё внутри
+ *  janitorTailSteps, допускают только безопасное удаление точных повторов:
+ *  пять идентичных чтений файла не нужно хранить дословно лишь потому, что
+ *  они свежие. */
+export const JANITOR_HARD_TAIL_STEPS = 2
 
 // ── Разбор результатов чтения ────────────────────────────────────────────────
 export interface ReadRange {
@@ -32,6 +50,9 @@ export interface ParsedReadSection {
   displayPath: string
   range: ReadRange | null
   body: string
+  /** Полный исходный текст секции (с заголовком) — чтобы непокрытые секции
+   *  пакетного read_files можно было оставить дословно при частичной чистке. */
+  raw: string
 }
 
 export function normalizePath(p: string): string {
@@ -52,14 +73,14 @@ export function parseReadSections(toolName: string, content: string): ParsedRead
   if (toolName === 'read_file') {
     let m = content.match(/^\[File: ([^\]|]+?)\s*\|\s*Lines (\d+)-(\d+) of (\d+)(?: \| full mode)?\]\r?\n/)
     if (m) {
-      return [{ path: normalizePath(m[1]), displayPath: m[1], body: content.slice(content.indexOf('\n') + 1), range: { from: Number(m[2]), to: Number(m[3]), total: Number(m[4]) } }]
+      return [{ path: normalizePath(m[1]), displayPath: m[1], body: content.slice(content.indexOf('\n') + 1), raw: content, range: { from: Number(m[2]), to: Number(m[3]), total: Number(m[4]) } }]
     }
     m = content.match(/^\[File: ([^\]|]+?)\s*\|\s*(\d+) lines?\]\r?\n/)
     if (m) {
       const total = Number(m[2])
       const shown = content.match(/\.\.\.\[shown (\d+) of (\d+) lines/)
       const to = shown ? Number(shown[1]) : total
-      return [{ path: normalizePath(m[1]), displayPath: m[1], body: content.slice(content.indexOf('\n') + 1), range: { from: 1, to, total } }]
+      return [{ path: normalizePath(m[1]), displayPath: m[1], body: content.slice(content.indexOf('\n') + 1), raw: content, range: { from: 1, to, total } }]
     }
     return []
   }
@@ -75,12 +96,13 @@ export function parseReadSections(toolName: string, content: string): ParsedRead
     for (let index = 0; index < matches.length; index++) {
       const m = matches[index]
       const headerEnd = (m.index ?? 0) + m[0].length
-      const body = content.slice(headerEnd, matches[index + 1]?.index ?? content.length)
+      const nextStart = matches[index + 1]?.index ?? content.length
+      const body = content.slice(headerEnd, nextStart)
       const total = Number(m[2])
       const shown = body.match(/\.\.\.\[shown (\d+) of (\d+) lines/)
       const numbered = body.match(/^\d+\|/gm)?.length ?? 0
       const to = Math.min(total, shown ? Number(shown[1]) : (numbered || Math.min(total, 250)))
-      sections.push({ path: normalizePath(m[1]), displayPath: m[1], body, range: { from: 1, to, total } })
+      sections.push({ path: normalizePath(m[1]), displayPath: m[1], body, raw: content.slice(m.index ?? 0, nextStart), range: { from: 1, to, total } })
     }
     return sections
   }
@@ -129,13 +151,92 @@ function exactRows(section: ParsedReadSection): string[] | null {
 }
 
 /** A single retained read must reproduce the whole section from one file version. */
-function hasIdenticalReadCoverage(target: ParsedReadSection, candidate: ParsedReadSection): boolean {
-  const a = target.range
-  const b = candidate.range
-  if (!a || !b || a.total !== b.total || b.from > a.from || b.to < a.to) return false
-  const oldRows = exactRows(target)
-  const newRows = exactRows(candidate)
-  return !!oldRows && !!newRows && oldRows.every((row, offset) => row === newRows[a.from - b.from + offset])
+export interface ReadCandidate { idx: number; section: ParsedReadSection }
+
+interface RowInterval { from: number; to: number; total: number; rows: string[] }
+
+function rowInterval(section: ParsedReadSection): RowInterval | null {
+  const range = section.range
+  if (!range) return null
+  const rows = exactRows(section)
+  if (!rows) return null
+  return { from: range.from, to: range.to, total: range.total, rows }
+}
+
+/**
+ * Доказывает ли набор более свежих чтений содержимое старого (P1-11).
+ *
+ * Раньше требовалось ОДНО чтение, целиком покрывающее старый диапазон, поэтому
+ * `1–400`, прочитанное затем как `1–200` + `201–400`, оставалось в контексте
+ * дважды. Теперь диапазоны объединяются, но с двумя гарантиями точности:
+ *  • каждая строка старого диапазона воспроизводится строкой-в-строку
+ *    каким-то более свежим чтением (несогласный текст не считается
+ *    покрытием);
+ *  • все использованные чтения согласованы между собой на пересечениях —
+ *    иначе это снимки разных версий файла, и объединять их нельзя.
+ */
+function readCoverageAnchors(target: ParsedReadSection, candidates: ReadCandidate[]): number[] | null {
+  const range = target.range
+  if (!range) return null
+  const targetRows = exactRows(target)
+  if (!targetRows) return null
+  const usable = candidates
+    .map(candidate => ({ idx: candidate.idx, info: rowInterval(candidate.section) }))
+    .filter((candidate): candidate is { idx: number; info: RowInterval } =>
+      !!candidate.info && candidate.info.total === range.total)
+  if (!usable.length) return null
+
+  const used: number[] = []
+  for (let line = range.from; line <= range.to; line++) {
+    const expected = targetRows[line - range.from]
+    let covered = false
+    for (const candidate of usable) {
+      if (line < candidate.info.from || line > candidate.info.to) continue
+      if (candidate.info.rows[line - candidate.info.from] !== expected) continue
+      covered = true
+      if (!used.includes(candidate.idx)) used.push(candidate.idx)
+      break
+    }
+    if (!covered) return null
+  }
+  // Единая версия файла: использованные чтения не должны противоречить друг другу.
+  const proof = usable.filter(candidate => used.includes(candidate.idx))
+  for (let i = 0; i < proof.length; i++) {
+    for (let j = i + 1; j < proof.length; j++) {
+      const a = proof[i].info
+      const b = proof[j].info
+      const from = Math.max(a.from, b.from)
+      const to = Math.min(a.to, b.to)
+      for (let line = from; line <= to; line++) {
+        if (a.rows[line - a.from] !== b.rows[line - b.from]) return null
+      }
+    }
+  }
+  return used
+}
+
+/** Каноническая форма пути для сопоставления чтений (P1-13). */
+function readPathKey(p: string): { key: string; fold: boolean } {
+  const slashed = p.replace(/\\/g, '/')
+  const fold = /^[a-z]:\//i.test(slashed) || slashed.startsWith('//')
+  return { key: fold ? slashed.toLowerCase() : slashed, fold }
+}
+
+/** Путь того же файла в другой форме: относительный против абсолютного.
+ *  `read_file` печатает разрешённый абсолютный путь, `read_files` — тот,
+ *  что передал агент. Внутри одного чата рабочая папка одна, поэтому
+ *  окончание пути однозначно определяет файл. */
+function readPathMatches(a: string, b: string): boolean {
+  if (a === b) return true
+  const A = readPathKey(a)
+  const B = readPathKey(b)
+  const fold = A.fold || B.fold
+  const x = fold ? A.key.toLowerCase() : A.key
+  const y = fold ? B.key.toLowerCase() : B.key
+  if (x === y) return true
+  const [short, long] = x.length <= y.length ? [x, y] : [y, x]
+  if (!short || short.length === long.length || !long.endsWith(short)) return false
+  return long[long.length - short.length - 1] === '/'
 }
 
 /** Стабильно канонизирует аргументы тула для фингерпринта (сортировка ключей). */
@@ -190,20 +291,69 @@ export function summarizeToolResult(toolName: string, content: string, detail?: 
   }
   if (toolName === 'search_code' || toolName === 'find_files') {
     const header = content.match(/\[(?:search_code|find_files): ([^\]]+)\]/)?.[1]
+    // Сохраняем не только имена файлов, но и НОМЕРА СТРОК совпадений: без них
+    // модель после свёртки заново запускала тот же поиск (единственный способ
+    // вспомнить, где именно нашлось).
+    const hits: string[] = []
+    let currentFile = ''
+    for (const line of content.split('\n')) {
+      const fileMatch = /^●\s+(.+?)(?:\s*\([^)]*\))?\s*$/.exec(line)
+      if (fileMatch) { currentFile = fileMatch[1].trim(); continue }
+      const hitMatch = /^\s*[-]>?\s*(\d+):|^\s*>\s*(\d+):/.exec(line)
+      const lineNo = hitMatch?.[1] ?? hitMatch?.[2]
+      if (!currentFile || !lineNo) continue
+      hits.push(`${currentFile}:${lineNo}`)
+      if (hits.length >= 8) break
+    }
     const files = [...content.matchAll(/^● (.+?)$/gm)].map(m => m[1].trim()).slice(0, 5)
     const detailPart = detail ? `«${detail.slice(0, 80)}»` : ''
     if (header || files.length) {
-      const filesPart = files.length ? `: ${files.join(', ')}` : ''
+      const at = hits.length ? `: ${hits.join(', ')}${hits.length >= 8 ? ' …' : ''}` : ''
+      const filesPart = at || (files.length ? `: ${files.join(', ')}` : '')
       return `[search] ${detailPart}${header ? ` — ${header}` : ''}${filesPart}${notePart}. Повтори поиск при необходимости.`.replace('  ', ' ')
     }
     return `[search] ${detailPart} ${content.length} симв, ${lines} строк${notePart}: ${headTail(content)}`
   }
   if (toolName === 'run_command' || toolName === 'execute_code') {
-    const errLines = content.split('\n').filter(l => /error|failed|exception|не найден|not found/i.test(l)).slice(0, 3)
+    // Раньше сводка брала первые 3 строки с «error» и хвост 200 символов:
+    // терялись exit code, итог тестов и самое полезное — строка ошибки с
+    // файлом и номером (TS2339 src/...:1421), которая обычно идёт ПОСЛЕ
+    // слова error, а не содержит его в начале.
+    const exitMatch = content.match(/\[exit: (\d+)\]/)
+    const exitCode = exitMatch?.[1] ?? null
+    const errLines = content.split('\n')
+      .map(l => l.trim())
+      .filter(l => /\b(?:error|failed|exception|traceback|not found|не найден|cannot)\b/i.test(l) || /^\S+\.\w+:\d+/.test(l))
+      .slice(0, 4)
+      .map(l => l.slice(0, 180))
+    // Итоги тестов в разных раннерах: node --test («ℹ pass 854» / «ℹ fail 7»),
+    // jest («Tests: 3 failed»), pytest («5 passed»). Собираем структурно.
+    const passMatch = content.match(/(?:ℹ\s*pass\s+(\d+))|(\d+)\s+pass(?:ed)?\b/i)
+    const failMatch = content.match(/(?:ℹ\s*fail\s+(\d+))|(\d+)\s+fail(?:ed)?\b/i)
+    const passed = (passMatch?.[1] ?? passMatch?.[2]) ? Number(passMatch?.[1] ?? passMatch?.[2]) : null
+    const failed = (failMatch?.[1] ?? failMatch?.[2]) ? Number(failMatch?.[1] ?? failMatch?.[2]) : null
+    const totals = [
+      passed !== null ? `pass ${passed}` : '',
+      failed !== null ? `fail ${failed}` : '',
+    ].filter(Boolean).join(', ')
+    // TypeScript: сколько ошибок и сколько из них новые/исправленные, если
+    // скрипт печатает строки «error TSxxxx».
+    const tsErrors = (content.match(/error TS\d+/g) ?? []).length
+    // Сборка: «✓ built in 36.32s» / «webpack compiled successfully».
+    const builtIn = content.match(/(?:built in|собрано за)\s+([\d.]+\s*(?:s|ms|sec))/i)?.[1]
+    const buildOk = exitCode === '0' && !!builtIn
+    const verdict = exitCode === '0' && errLines.length === 0 ? 'успех' : exitCode !== null ? `exit ${exitCode}` : (buildOk ? 'сборка ок' : '')
     const tail = content.slice(-200).replace(/\n/g, ' ').trim()
     const cmdPart = detail ? `${detail.slice(0, 120)} — ` : ''
-    const errPart = errLines.length ? ` ошибки: ${errLines.join(' | ').slice(0, 200)};` : ''
-    return `[cmd] ${cmdPart}${lines} строк вывода;${errPart} хвост: ${tail}`
+    const parts = [
+      `${lines} строк вывода`,
+      verdict ? `итог: ${verdict}` : '',
+      buildOk ? `сборка: ок (${builtIn})` : '',
+      tsErrors > 0 ? `TS-ошибок: ${tsErrors}` : '',
+      totals ? `тесты: ${totals}` : '',
+      errLines.length ? `ошибки: ${errLines.join(' | ')}` : '',
+    ].filter(Boolean)
+    return `[cmd] ${cmdPart}${parts.join('; ')}; хвост: ${tail}`
   }
   if (toolName === 'edit_file' || toolName === 'write_file') {
     const fileMatch = content.match(/([^\s]+\.[a-z]+)/i)
@@ -211,6 +361,42 @@ export function summarizeToolResult(toolName: string, content: string, detail?: 
   }
   const namePart = detail ? `${detail.slice(0, 80)} — ` : ''
   return `[${toolName}] ${namePart}${content.length} симв, ${lines} строк: ${headTail(content, 150, 0)}…`
+}
+
+/**
+ * Грубая оценка ЦЕННОСТИ tool-результата для сжатия (P1).
+ *
+ * Раньше глубокая очистка сворачивала всё, что старше хвоста и длиннее
+ * 1200 символов, не различая вывод сборки и причину найденного бага. В итоге
+ * модель получала «[cmd] 124 строк вывода; …хвост», не зная, что именно
+ * потеряла, и не догадывалась позвать recall_context.
+ *
+ * critical — ошибки, стектрейсы, диагностика с file:line: уникальны и дороги
+ *            для восстановления → не сворачиваем (кроме emergency).
+ * noise    — успешная команда без ошибок: воспроизводима повтором → сжимаем
+ *            максимально агрессивно.
+ */
+export type ToolResultValue = 'critical' | 'normal' | 'noise'
+
+export function classifyToolResultValue(toolName: string, content: string): ToolResultValue {
+  const text = content ?? ''
+  if (!text) return 'noise'
+  // «critical» — это НЕ «в тексте встретилось слово error» (оно есть и в
+  // исходниках, и в больших логах), а компактный отчёт о сбое: диагностика
+  // компилятора/тестов/стектрейс. Такой отчёт дёшево оставить дословно, а
+  // восстановление через recall стоит модели лишнего хода. Крупные выводы
+  // (> 6000 симв) остаются обычными кандидатами: сжимаются с [recall:id].
+  const errLines = text.split('\n').filter(l =>
+    /\b(?:error|exception|traceback|failed|failure|fatal)\b/i.test(l) || /^\S+\.\w+:\d+:/.test(l)).length
+  const looksLikeFailureReport = errLines >= 2
+    || /\[exit: [1-9]\d*\]/.test(text)
+    || /\bTS\d{4}\b/.test(text)
+    || /traceback/i.test(text)
+  if (looksLikeFailureReport && text.length <= 6000) return 'critical'
+  if (toolName === 'run_command' || toolName === 'execute_code') {
+    return /\[exit: 0\]/.test(text) ? 'noise' : 'normal'
+  }
+  return 'normal'
 }
 
 /** Граница «активного хвоста»: индекс последнего из N ходов (assistant-сообщений
@@ -233,6 +419,9 @@ export interface JanitorArchiveEntry {
   originalMessages: ChatMessage[]
   summary: string
   ts: number
+  /** Projection was persisted explicitly for the model, not merely discovered by
+   * Janitor. Reapply even inside the recent-tail exclusion after a worker restart. */
+  projected?: boolean
 }
 
 /** Индекс живых сообщений для проверки достижимости архивных записей. */
@@ -248,8 +437,25 @@ export interface LiveMessageIndex {
  * оригиналы tool-результатов ещё лежат в контексте. Нужен только когда
  * бюджет архива реально упёрся — на обычных сканах не строится.
  */
-export function indexLiveReferences(messages: ChatMessage[] | null | undefined): LiveMessageIndex {
+/**
+ * id записей recall-архива, на которые ссылается история (`[recall:id]`).
+ *
+ * Нужно и для освобождения бюджета архива, и для персиста: запись с живой
+ * ссылкой выкидывать нельзя — иначе в контексте остаётся `[recall:id]` без
+ * оригинала, и модель получает «Context archive entry not found».
+ */
+export function collectRecallRefs(messages: Array<{ content?: unknown }> | null | undefined): Set<string> {
   const referenced = new Set<string>()
+  for (const message of messages ?? []) {
+    const content = message?.content
+    if (typeof content !== 'string' || !content.includes('[recall:')) continue
+    for (const match of content.matchAll(/\[recall:([^\]\s]+)\]/g)) referenced.add(match[1])
+  }
+  return referenced
+}
+
+export function indexLiveReferences(messages: ChatMessage[] | null | undefined): LiveMessageIndex {
+  const referenced = collectRecallRefs(messages)
   const toolContents = new Map<string, string[]>()
   for (const message of messages ?? []) {
     const content = message?.content
@@ -259,8 +465,6 @@ export function indexLiveReferences(messages: ChatMessage[] | null | undefined):
       if (list) list.push(content)
       else toolContents.set(message.tool_call_id, [content])
     }
-    if (!content.includes('[recall:')) continue
-    for (const match of content.matchAll(/\[recall:([^\]\s]+)\]/g)) referenced.add(match[1])
   }
   return { referenced, toolContents }
 }
@@ -281,10 +485,28 @@ export interface ArchiveReclaimReport {
   keptRecent: number
 }
 
+export interface ArchiveCapacity {
+  entries: number
+  chars: number
+  maxEntries: number
+  maxChars: number
+}
+
 interface PlannedReplacement {
   callId: string | undefined
   original: string
   anchors: Array<{ index: number; callId: string | undefined; content: string }>
+}
+
+function sameArchiveOriginal(a: JanitorArchiveEntry, b: JanitorArchiveEntry): boolean {
+  if (a.originalMessages.length !== b.originalMessages.length) return false
+  return a.originalMessages.every((original, index) => {
+    const other = b.originalMessages[index]
+    return original?.role === other?.role
+      && original?.tool_call_id === other?.tool_call_id
+      && original?.content === other?.content
+      && (original?.name ?? '') === (other?.name ?? '')
+  })
 }
 
 /**
@@ -332,11 +554,23 @@ export class Janitor {
     this.settings = settings
   }
 
+  /** Включена ли оптимизация контекста в текущих настройках. */
+  isActive(): boolean {
+    return this.settings?.enabled !== false && this.settings?.janitorEnabled !== false
+  }
+
+  /** Настроенный свежий хвост (в ходах) — его сегменты не трогаем. */
+  getProtocolTailSteps(): number {
+    return Math.max(1, this.settings?.janitorTailSteps ?? 10)
+  }
+
   shouldScan(currentRound: number, messages?: ChatMessage[], mode: 'light' | 'deep' = 'deep', tailStepsOverride?: number, force = false): boolean {
     if (!this.settings.enabled || !this.settings.janitorEnabled) return false
     if (!force && currentRound - this.lastScanRound < this.settings.janitorScanInterval) return false
     if (!messages) return true
-    if (computeTailBoundary(messages, Math.max(1, tailStepsOverride ?? this.settings.janitorTailSteps ?? 10)) === 0) return false
+    // Порог — по «жёсткому» хвосту (последние JANITOR_HARD_TAIL_STEPS ходов):
+    // дубли и перечитывания сворачиваются и в остальной части хвоста.
+    if (computeTailBoundary(messages, this.hardTailSteps(tailStepsOverride)) === 0) return false
     const state = this.scanState(messages)
     return this.lastScanPolicy !== this.scanPolicy(mode, tailStepsOverride)
       || !this.lastScanState || state.length !== this.lastScanState.length
@@ -362,6 +596,16 @@ export class Janitor {
     return `${mode}:${tailStepsOverride ?? 'normal'}`
   }
 
+  /** Настроенный «хвост» в ходах (полная защита для summarize_stale). */
+  private tailSteps(tailStepsOverride?: number): number {
+    return Math.max(1, tailStepsOverride ?? this.settings.janitorTailSteps ?? 10)
+  }
+
+  /** Ходы, защищённые от любой чистки (P1-14). */
+  private hardTailSteps(tailStepsOverride?: number): number {
+    return Math.min(JANITOR_HARD_TAIL_STEPS, this.tailSteps(tailStepsOverride))
+  }
+
   scan(messages: ChatMessage[], currentRound: number, mode: 'light' | 'deep' = 'deep', tailStepsOverride?: number, calibrationKey?: string): JanitorReport {
     const start = Date.now()
     this.pendingArchive.clear()
@@ -374,11 +618,16 @@ export class Janitor {
     this.lastScanPolicy = this.scanPolicy(mode, tailStepsOverride)
     const total = messages.length
     // tailStepsOverride — emergency-режим economist'а (stage 2): активный хвост
-    // режется вдвое, при реальном давлении на окно свежесть хвоста дешевле
+    // режется, при реальном давлении на окно свежесть хвоста дешевле
     // переполнения контекста. Emergency также разрешает сжимать свежие чтения.
     const emergency = tailStepsOverride !== undefined
-    const boundary = computeTailBoundary(messages, Math.max(1, tailStepsOverride ?? this.settings.janitorTailSteps ?? 10))
-    if (boundary === 0) return { actions: [], totalTokensSaved: 0, scannedMessages: total, durationMs: Date.now() - start }
+    const boundary = computeTailBoundary(messages, this.tailSteps(tailStepsOverride))
+    // P1-14: адаптивная защита. Последние JANITOR_HARD_TAIL_STEPS ходов
+    // неприкосновенны; ходы старше, но внутри janitorTailSteps, допускают
+    // только безопасное удаление точных повторов (dedup/collapse_reread) —
+    // summarize_stale по-прежнему только за boundary.
+    const softBoundary = computeTailBoundary(messages, this.hardTailSteps(tailStepsOverride))
+    if (softBoundary === 0) return { actions: [], totalTokensSaved: 0, scannedMessages: total, durationMs: Date.now() - start }
 
     // callId → аргументы; callId → индекс tool-сообщения. Анализ — по всей
     // истории (чтения в хвосте тоже перекрывают старые), замены — только
@@ -388,8 +637,6 @@ export class Janitor {
     const resultIndex = new Map<string, number>()
     const latestEdits = new Map<string, number>()
     let latestUnknownMutation = -1
-    let mutationEpoch = 0
-    const epochByResult = new Map<number, number>()
     for (let i = 0; i < total; i++) {
       const msg = messages[i]
       if (msg.role === 'assistant' && msg.tool_calls?.length) {
@@ -406,12 +653,9 @@ export class Janitor {
           const path = normalizePath(String(info.args?.path ?? ''))
           if (path) latestEdits.set(path, i)
           else latestUnknownMutation = i
-          mutationEpoch++
         } else if (UNKNOWN_MUTATORS.has(info.name)) {
           latestUnknownMutation = i
-          mutationEpoch++
         }
-        epochByResult.set(i, mutationEpoch)
       }
     }
 
@@ -419,11 +663,16 @@ export class Janitor {
       const c = messages[i]?.content
       return typeof c === 'string' ? c : ''
     }
-    const frozen = (idx: number): boolean => idx >= boundary
+    // P1-9: индекс повторов больше НЕ сбрасывается на каждой правке/команде.
+    // Дедуп подтверждается фактическим содержимым (оно одинаковое), а не
+    // отсутствием мутаций между вызовами: `git status` или правка другого
+    // файла больше не разрывают поиск повторов по всей истории.
+    const frozen = (idx: number, kind: JanitorActionKind): boolean =>
+      kind === 'summarize_stale' ? idx >= boundary : idx >= softBoundary
     const protectedResult = (idx: number): boolean => isProtectedResult(messages[idx])
     const summarized = (idx: number): boolean => !!messages[idx].janitorCollapsed || contentOf(idx).startsWith(JANITOR_MARKER)
     const required = new Set<number>()
-    const skippable = (idx: number): boolean => frozen(idx) || summarized(idx) || protectedResult(idx)
+    const skippable = (idx: number, kind: JanitorActionKind): boolean => frozen(idx, kind) || summarized(idx) || protectedResult(idx)
       || this.anchors.has(messages[idx]) || required.has(idx)
 
     // Замены: индекс tool-сообщения → финальный контент (с маркером).
@@ -444,8 +693,8 @@ export class Janitor {
       return this.hasArchiveRoom(extraChars)
     }
 
-    const put = (idx: number, text: string, kind: JanitorActionKind, what: string, anchors: number[] = []): void => {
-      if (replacements.has(idx) || skippable(idx)) return
+    const put = (idx: number, text: string, kind: JanitorActionKind, what: string, anchors: number[] = [], minSaved = STALE_MIN_SAVED): void => {
+      if (replacements.has(idx) || skippable(idx, kind)) return
       const content = contentOf(idx)
       let finalText = `${JANITOR_MARKER} ${text}`
       let archiveEntry: JanitorArchiveEntry | undefined
@@ -462,7 +711,7 @@ export class Janitor {
       // prompt_tokens): иначе «−2459 tok» в карточке janitor'а и «≈1300»
       // в кольце — два разных числа об одном и том же сжатии.
       const saved = estimateTokensCalibrated(content, calibrationKey) - estimateTokensCalibrated(finalText, calibrationKey)
-      if (saved < STALE_MIN_SAVED) return
+      if (saved < minSaved) return
       if (archiveEntry) {
         this.pendingArchive.set(archiveEntry.id, archiveEntry)
         this.pendingChars += this.entryChars(archiveEntry)
@@ -480,40 +729,79 @@ export class Janitor {
     // Newest first: everything selected as proof stays readable and cannot
     // become a stub or be archived later in this run.
     const exact = new Map<string, number>()
-    const reads = new Map<string, Array<{ idx: number; section: ParsedReadSection }>>()
+    const byContent = new Map<string, number>()
+    const reads = new Map<string, ReadCandidate[]>()
     const readCandidates = new Map<number, ParsedReadSection[]>()
-    let activeEpoch: number | undefined
+    const smallAttempts: Array<{ idx: number; text: string; kind: JanitorActionKind; what: string; anchors: number[]; saved: number }> = []
+    const finalTextOf = (text: string): string => `${JANITOR_MARKER} ${text}`
+    const estimateSaved = (idx: number, text: string): number =>
+      estimateTokensCalibrated(contentOf(idx), calibrationKey) - estimateTokensCalibrated(finalTextOf(text), calibrationKey)
+    const collectReadCandidates = (path: string): ReadCandidate[] => {
+      const out: ReadCandidate[] = []
+      for (const [key, list] of reads) {
+        if (key === path || readPathMatches(key, path)) out.push(...list)
+      }
+      return out
+    }
+
     for (let i = total - 1; i >= 0; i--) {
       const message = messages[i]
       const callId = message.tool_call_id
       if (message.role !== 'tool' || !callId || resultIndex.get(callId) !== i) continue
       const info = callInfo.get(callId)
       if (!info?.name) continue
-      const epoch = epochByResult.get(i)
-      if (activeEpoch !== epoch) {
-        exact.clear()
-        reads.clear()
-        activeEpoch = epoch
-      }
       if (summarized(i) || protectedResult(i)) continue
       const content = contentOf(i)
-      if (content.length < MIN_STUB_CHARS) continue
+
+      if (content.length < MIN_STUB_CHARS) {
+        // P1-15: мелкие повторы. Поодиночке они ниже порога шума, но пакет из
+        // десятков одинаковых выводов — заметный вес в контексте.
+        if (content.length < MIN_SMALL_STUB_CHARS) continue
+        if (READ_TOOLS.has(info.name) || FILE_MUTATORS.has(info.name) || UNKNOWN_MUTATORS.has(info.name)
+          || PINNED_TOOLS.has(info.name) || info.args === null) continue
+        const key = `${info.name}|${stableStringify(info.args)}`
+        const sameArgs = exact.get(key)
+        const sameContent = byContent.get(content)
+        const anchor = sameArgs !== undefined && contentOf(sameArgs) === content
+          ? sameArgs
+          : (sameContent !== undefined && contentOf(sameContent) === content ? sameContent : undefined)
+        if (anchor !== undefined) {
+          const text = anchor === sameArgs
+            ? `Повтор ${info.name}: тот же результат сохранён ниже.`
+            : `Тот же результат уже сохранён ниже (${info.name}).`
+          smallAttempts.push({ idx: i, text, kind: 'dedup_tool_call', what: `${info.name}: мелкий повтор`, anchors: [anchor], saved: estimateSaved(i, text) })
+        } else {
+          if (!exact.has(key)) exact.set(key, i)
+          if (!byContent.has(content)) byContent.set(content, i)
+        }
+        continue
+      }
 
       if (READ_TOOLS.has(info.name)) {
         const sections = parseReadSections(info.name, content)
         if (!sections.length) continue
-        if (!skippable(i)) {
-          const evidence = sections.map(section =>
-            reads.get(section.path)?.find(candidate => hasIdenticalReadCoverage(section, candidate.section)),
-          )
-          if (evidence.every(Boolean)) {
+        if (!skippable(i, 'collapse_reread')) {
+          const coverage = sections.map(section => readCoverageAnchors(section, collectReadCandidates(section.path)))
+          const anchors = [...new Set(coverage.flatMap(list => list ?? []))]
+          if (coverage.every(list => list !== null)) {
             const files = sections.map(section => `${section.displayPath} (${section.range!.from}–${section.range!.to})`).join(', ')
             put(i, `Результат чтения свёрнут: ${files}. Те же строки сохранены ниже, диапазон перекрыт свежим чтением.`,
-              'collapse_reread', 'перечитывание свёрнуто', [...new Set(evidence.map(candidate => candidate!.idx))])
+              'collapse_reread', 'перечитывание свёрнуто', anchors)
+          } else if (info.name === 'read_files' && coverage.some(list => list !== null && list.length > 0)) {
+            // P1-12: часть файлов пакета уже перечитана — сворачиваем только
+            // их, непокрытые секции остаются дословно.
+            const kept = sections.map((section, index) => {
+              const proof = coverage[index]
+              if (!proof || !proof.length) return section.raw
+              const range = section.range
+              return `[read] ${section.displayPath}${range ? `, строки ${range.from}–${range.to}` : ''} — те же строки сохранены ниже.`
+            })
+            put(i, `Результат пакетного чтения очищен частично.\n${kept.join('\n')}`,
+              'collapse_reread', 'часть пакетного чтения свёрнута', anchors)
           }
         }
         if (replacements.has(i)) continue
-        if (mode === 'deep' && !skippable(i)) readCandidates.set(i, sections)
+        if (mode === 'deep' && !skippable(i, 'summarize_stale')) readCandidates.set(i, sections)
         for (const section of sections) {
           const list = reads.get(section.path)
           if (list) list.push({ idx: i, section })
@@ -523,12 +811,34 @@ export class Janitor {
       }
 
       if (FILE_MUTATORS.has(info.name) || UNKNOWN_MUTATORS.has(info.name) || PINNED_TOOLS.has(info.name) || info.args === null) continue
+      // Усечённая AI-копия НЕ доказывает совпадение оригиналов: два разных
+      // вывода с одинаковым началом и хвостом выглядели бы точным дубликатом,
+      // и уникальная середина потерялась бы вместе со ссылкой «сохранён ниже».
+      // Такие результаты дедуп не трогает (свернуть их может только полное
+      // сжатие с резюме, где оригинал уходит в архив целиком).
+      if (message.viewTruncated) continue
       const key = `${info.name}|${stableStringify(info.args)}`
-      const anchor = exact.get(key)
-      if (anchor !== undefined && content === contentOf(anchor)) {
-        put(i, `Повтор ${info.name}: тот же результат сохранён ниже.`, 'dedup_tool_call', `${info.name}: точный дубликат`, [anchor])
+      const sameArgs = exact.get(key)
+      const contentAnchor = byContent.get(content)
+      if (sameArgs !== undefined && content === contentOf(sameArgs)) {
+        put(i, `Повтор ${info.name}: тот же результат сохранён ниже.`, 'dedup_tool_call', `${info.name}: точный дубликат`, [sameArgs])
+      } else if (contentAnchor !== undefined && content === contentOf(contentAnchor)) {
+        // P1-10: тот же результат, полученный другим вызовом или с другими
+        // аргументами. Текст совпадает целиком — информация не теряется.
+        put(i, `Тот же результат уже сохранён ниже (${info.name}).`, 'dedup_tool_call', `${info.name}: тот же результат с другими аргументами`, [contentAnchor])
       }
-      if (!replacements.has(i)) exact.set(key, i)
+      if (!replacements.has(i)) {
+        if (!exact.has(key)) exact.set(key, i)
+        if (!byContent.has(content)) byContent.set(content, i)
+      }
+    }
+
+    // P1-15: мелкие повторы применяются пакетом и только если суммарная
+    // экономия заметна. Якоря регистрируются в required, поэтому последующая
+    // stale-чистка их не тронет.
+    const smallSavings = smallAttempts.reduce((sum, attempt) => sum + Math.max(0, attempt.saved), 0)
+    if (smallSavings >= SMALL_DUP_BATCH_MIN_TOKENS) {
+      for (const attempt of smallAttempts) put(attempt.idx, attempt.text, attempt.kind, attempt.what, attempt.anchors, 40)
     }
 
     // 3) Старьё: прочие большие результаты старых сообщений → структурное
@@ -539,12 +849,15 @@ export class Janitor {
         if (replacements.has(i)) continue
         const msg = messages[i]
         if (msg.role !== 'tool' || !msg.tool_call_id) continue
-        if (skippable(i)) continue
+        if (skippable(i, 'summarize_stale')) continue
         const info = callInfo.get(msg.tool_call_id)
         if (!info) continue
         if (PINNED_TOOLS.has(info.name) || FILE_MUTATORS.has(info.name)) continue
         const content = contentOf(i)
         if (content.length < STALE_MIN_CHARS) continue
+        // Ошибки/диагностика — не сворачиваем: модель не знает, что именно
+        // потеряла, и не восстанавливает их через recall (только emergency).
+        if (!emergency && classifyToolResultValue(info.name, content) === 'critical') continue
         if (READ_TOOLS.has(info.name)) {
           const sections = readCandidates.get(i)
           if (!sections || sections.some(section => !exactRows(section))) continue
@@ -646,6 +959,96 @@ export class Janitor {
     return this.archiveChars
   }
 
+  /** Снимок лимитов и занятого места — для чистой подготовки сегментов. */
+  getArchiveCapacity(): ArchiveCapacity {
+    return {
+      entries: this.archive.size,
+      chars: this.archiveChars,
+      maxEntries: MAX_JANITOR_ARCHIVE_ENTRIES,
+      maxChars: MAX_JANITOR_ARCHIVE_CHARS,
+    }
+  }
+
+  /** Найти уже сохранённый оригинал по точной привязке (role + callId + content + name). */
+  findArchiveEntryForOriginal(original: ChatMessage): JanitorArchiveEntry | undefined {
+    if (!original || typeof original.content !== 'string') return undefined
+    for (const entry of this.archive.values()) {
+      if (entry.originalMessages.length !== 1) continue
+      const stored = entry.originalMessages[0]
+      if (stored?.role === original.role && stored.tool_call_id === original.tool_call_id
+        && stored.content === original.content && (stored.name ?? '') === (original.name ?? '')) return entry
+    }
+    return undefined
+  }
+
+  /** Проверка атомарной фиксации набора записей без изменения архива. */
+  canCommitArchiveEntries(entries: JanitorArchiveEntry[]): boolean {
+    const { normalized, extraChars } = this.normalizeArchiveBatch(entries)
+    if (!normalized) return false
+    return this.archive.size + normalized.length <= MAX_JANITOR_ARCHIVE_ENTRIES
+      && this.archiveChars + extraChars <= MAX_JANITOR_ARCHIVE_CHARS
+  }
+
+  /**
+   * Атомарно фиксирует подготовленные записи архива. Повторная запись с тем же
+   * id и тем же оригиналом идемпотентна; тот же id с другим оригиналом
+   * отклоняется, чтобы recall никогда не вернул чужой контент.
+   * liveMessages нужны только для безопасного освобождения недостижимых
+   * записей, если место закончилось между подготовкой и commit().
+   */
+  commitArchiveEntries(entries: JanitorArchiveEntry[], liveMessages?: ChatMessage[]): boolean {
+    const first = this.normalizeArchiveBatch(entries)
+    if (!first.normalized) return false
+    let normalized = first.normalized
+    let extraChars = first.extraChars
+    if (this.archive.size + normalized.length > MAX_JANITOR_ARCHIVE_ENTRIES
+      || this.archiveChars + extraChars > MAX_JANITOR_ARCHIVE_CHARS) {
+      if (!liveMessages?.length) return false
+      this.reclaimArchive(liveMessages)
+      const retry = this.normalizeArchiveBatch(entries)
+      if (!retry.normalized) return false
+      normalized = retry.normalized
+      extraChars = retry.extraChars
+      if (this.archive.size + normalized.length > MAX_JANITOR_ARCHIVE_ENTRIES
+        || this.archiveChars + extraChars > MAX_JANITOR_ARCHIVE_CHARS) return false
+    }
+    for (const entry of normalized) {
+      this.commitArchiveEntry(entry)
+      const match = /^jan-(\d+)-/.exec(entry.id)
+      if (match) this.archiveCounter = Math.max(this.archiveCounter, Number(match[1]))
+    }
+    return true
+  }
+
+  private normalizeArchiveBatch(entries: JanitorArchiveEntry[]): { normalized: JanitorArchiveEntry[] | null; extraChars: number } {
+    if (!Array.isArray(entries)) return { normalized: null, extraChars: 0 }
+    const normalized: JanitorArchiveEntry[] = []
+    const seen = new Set<string>()
+    let extraChars = 0
+    for (const entry of entries) {
+      if (!entry || typeof entry.id !== 'string' || !entry.id.trim()
+        || !Array.isArray(entry.originalMessages) || entry.originalMessages.length === 0
+        || typeof entry.summary !== 'string' || !entry.summary.includes(`[recall:${entry.id}]`)) {
+        return { normalized: null, extraChars: 0 }
+      }
+      if (entry.originalMessages.some(message => !message || message.role !== 'tool'
+        || typeof message.tool_call_id !== 'string' || !message.tool_call_id
+        || typeof message.content !== 'string')) {
+        return { normalized: null, extraChars: 0 }
+      }
+      const existing = this.archive.get(entry.id)
+      if (existing) {
+        if (!sameArchiveOriginal(existing, entry)) return { normalized: null, extraChars: 0 }
+        continue
+      }
+      if (seen.has(entry.id)) continue
+      seen.add(entry.id)
+      normalized.push(entry)
+      extraChars += this.entryChars(entry)
+    }
+    return { normalized, extraChars }
+  }
+
   /**
    * Освобождает место в архиве, не порождая битых `[recall:id]`.
    *
@@ -672,11 +1075,28 @@ export class Janitor {
     return [...this.archive.values()]
   }
 
-  /** Восстановление архива из персиста. Дедуп по id, счётчик jan-N
-   *  отводится дальше восстановленных, чтобы новые id не пересекались. */
-  hydrateArchive(entries: JanitorArchiveEntry[]): void {
-    for (const e of entries ?? []) {
-      if (!e?.id || !Array.isArray(e.originalMessages) || typeof e.summary !== 'string' || this.archive.has(e.id)) continue
+  /**
+   * Восстановление архива из персиста. Дедуп по id, счётчик jan-N
+   * отводится дальше восстановленных, чтобы новые id не пересекались.
+   *
+   * Бюджет расходуется в порядке приоритета: сначала записи с живыми
+   * ссылками (`keepIds` — то, на что ссылается текущая история), затем самые
+   * свежие. Раньше обход шёл «старые → новые», и при упоре в бюджет
+   * выбрасывались именно свежие записи — ровно те, чьи `[recall:id]` сейчас
+   * в контексте, то есть ссылки ломались молча.
+   */
+  hydrateArchive(entries: JanitorArchiveEntry[], opts: { keepIds?: Iterable<string> } = {}): void {
+    const keep = new Set(opts.keepIds ?? [])
+    const valid = (entries ?? []).filter(e =>
+      e?.id && Array.isArray(e.originalMessages) && typeof e.summary === 'string')
+    const ordered = [
+      ...valid.filter(e => keep.has(e.id)),
+      ...valid.filter(e => !keep.has(e.id)).reverse(),
+    ]
+    const seen = new Set<string>()
+    for (const e of ordered) {
+      if (seen.has(e.id) || this.archive.has(e.id)) continue
+      seen.add(e.id)
       // Бюджет — по счётчику, без пересчёта всех записей на каждую входящую.
       if (this.archive.size >= MAX_JANITOR_ARCHIVE_ENTRIES
         || this.archiveChars + this.entryChars(e) > MAX_JANITOR_ARCHIVE_CHARS) continue
@@ -694,17 +1114,29 @@ export class Janitor {
     if (boundary === 0) return 0
     const byCall = new Map<string, JanitorArchiveEntry[]>()
     for (const entry of this.archive.values()) {
+      // Only unambiguous one-original records are restored in place. Multi-original
+      // segments must never be applied to a single accidentally matching message.
+      if (entry.originalMessages.length !== 1) continue
       const original = entry.originalMessages[0]
-      if (!original?.tool_call_id || !entry.summary.includes(`[recall:${entry.id}]`)) continue
+      if (!original || original.role !== 'tool' || typeof original.content !== 'string'
+        || !original.tool_call_id || !entry.summary.includes(`[recall:${entry.id}]`)) continue
       const candidates = byCall.get(original.tool_call_id)
       if (candidates) candidates.push(entry)
       else byCall.set(original.tool_call_id, [entry])
     }
     let restored = 0
-    for (let i = 0; i < boundary; i++) {
+    for (let i = 0; i < messages.length; i++) {
       const message = messages[i]
-      if (message.role !== 'tool' || !message.tool_call_id || isProtectedResult(message) || this.anchors.has(message)) continue
-      const entry = byCall.get(message.tool_call_id)?.find(candidate => candidate.originalMessages[0].content === message.content)
+      if (message?.role !== 'tool' || !message.tool_call_id || typeof message.content !== 'string'
+        || isProtectedResult(message) || this.anchors.has(message)
+        || message.content.startsWith(JANITOR_MARKER) || message.content.includes('[recall:')) continue
+      const entry = byCall.get(message.tool_call_id)?.find(candidate => {
+        if (i >= boundary && candidate.projected !== true) return false
+        const original = candidate.originalMessages[0]
+        return original.role === message.role && original.content === message.content
+          && (original.name ?? '') === (message.name ?? '')
+          && candidate.summary.includes(`[recall:${candidate.id}]`)
+      })
       if (!entry) continue
       messages[i] = { ...message, content: entry.summary, janitorCollapsed: true }
       restored++

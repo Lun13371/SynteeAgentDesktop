@@ -8,7 +8,11 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { useShallow } from 'zustand/react/shallow'
 import { v4 as uuid } from 'uuid'
 import { useContextCounter } from '../../hooks/useContextCounter'
+import { useCompactReminder } from '../../hooks/useCompactReminder'
+import { useCleanupPreview } from '../../hooks/useCleanupPreview'
+import { clearCompactSnooze, loadCompactSnooze, saveCompactSnooze } from '../../utils/compactThresholds'
 import { useChatAutoscroll } from '../../hooks/useChatAutoscroll'
+import { useMessageJump } from '../../hooks/useMessageJump'
 import { useBackgroundLoadFullChat } from '../../hooks/useBackgroundLoadFullChat'
 import { initChatSend, hydrateFromMain, enqueuePendingUserMsg, appendPendingSteer, removePendingSteer } from '../../hooks/useChatRunSubscription'
 import TitleBar from '../../components/layout/TitleBar/TitleBar'
@@ -20,6 +24,7 @@ import ChatInput from '../../components/ui/ChatInput/ChatInput'
 import { useChatEditor } from '../../hooks/useChatEditor'
 import GitTools from '../../components/ui/GitTools/GitTools'
 import GoalCard from '../../components/ui/GoalCard/GoalCard'
+import CompactReminderCard from '../../components/ui/CompactReminderCard/CompactReminderCard'
 import ChatFilesPopover from '../../components/ui/ChatFilesPopover/ChatFilesPopover'
 import AnimatedBackground from '../../components/ui/AnimatedBackground/AnimatedBackground'
 import AppIcon from '../../components/ui/AppIcon/AppIcon'
@@ -39,11 +44,12 @@ import { useNavStore } from '../../store/nav.store'
 import { useUIStore } from '../../store/ui.store'
 import { useRightPanelTabsStore } from '../../store/rightPanelTabs.store'
 import { useTabsStore, tabActions } from '../../store/tabs.store'
-import { parseSlashCommandWithCustom, hydrateCommands } from '../../../../shared/slashCommands'
+import { parseSlashCommandWithCustom, hydrateCommands, resolveCommandPrompt } from '../../../../shared/slashCommands'
 import type { SlashCommand } from '../../../../shared/slashCommands'
 import type { OrchestrationSelection } from '../../../../shared/orchestration'
 import type { OrchestrationResume } from '../../../../shared/orchestration'
 import { collectFileChanges } from '../../../../shared/fileChanges'
+import type { CompactOpView, CompactStatePayload } from '../../../../shared/compactState'
 import {
   ORCHESTRATION_BY_CHAT_KEY,
   ORCHESTRATION_DEFAULTS_KEY,
@@ -113,6 +119,15 @@ function isHeavyMessageWindow(msgs: readonly Message[]): boolean {
   return chars > 2000
 }
 
+/** Совпадает ли отрисованная лента с ожидаемой: по ссылке или по крайним
+ *  сообщениям (id уникальны). Ссылка — быстрый путь; крайние id — страховка на
+ *  случай, если стор успел заменить массив (patchMessage/finalize) до коммита. */
+function sameMessageList(a: readonly Message[], b: readonly Message[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length || a.length === 0) return false
+  return a[0].id === b[0].id && a[a.length - 1].id === b[b.length - 1].id
+}
+
 // ── Module-level empty константы для узких live-селекторов ──────────────
 // setLiveState делает { ...prev, ...partial } — при text-флаше (50мс)
 // меняется только text, остальные поля сохраняют ссылки. Селекторы
@@ -127,7 +142,7 @@ const VirtualMessageItem = memo(function VirtualMessageItem({
   msg, vItemStart, vItemIndex, measureRef,
   toolOutputMode, onPin, onCopy, onReply, onRewind,
   searchQuery, liveThinking, isStreaming, isWaiting, rateLimitSec, shouldAnimate,
-  workdir, editorAvailable, onOrchestrationContinue, orchestrationContinued,
+  workdir, editorAvailable, onOrchestrationContinue, orchestrationContinued, flash,
 }: {
   msg: Message
   vItemStart: number
@@ -148,12 +163,15 @@ const VirtualMessageItem = memo(function VirtualMessageItem({
   editorAvailable?: boolean
   onOrchestrationContinue?: (message: Message) => void
   orchestrationContinued?: boolean
+  /** Подсветка сообщения после перехода из навигатора (миникарта). */
+  flash?: boolean
 }) {
   return (
     <div
       data-index={vItemIndex}
       data-msg-id={msg.id}
       ref={measureRef}
+      className={flash ? 'chat-msg-flash' : undefined}
       style={{ ...itemStyle, transform: `translateY(${vItemStart}px)` }}
     >
       <MessageBubble
@@ -198,7 +216,8 @@ const VirtualMessageItem = memo(function VirtualMessageItem({
   prev.workdir === next.workdir &&
   prev.editorAvailable === next.editorAvailable &&
   prev.onOrchestrationContinue === next.onOrchestrationContinue &&
-  prev.orchestrationContinued === next.orchestrationContinued
+  prev.orchestrationContinued === next.orchestrationContinued &&
+  prev.flash === next.flash
 )
 
 function ChatPage({ embedded = false }: { embedded?: boolean }) {
@@ -324,6 +343,10 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
 
   const { add: toast } = useToast()
   const scrollContainerRef = useRef<HTMLDivElement>(null)
+  // Контент ленты (контейнер высотой virtualizer.getTotalSize()). Нужен
+  // Smart Scroll: ResizeObserver на самом скроллере НЕ видит рост содержимого
+  // (его бэкс-бокс не меняется), поэтому следим за этим узлом.
+  const chatContentRef = useRef<HTMLDivElement>(null)
   const chatInputWrapRef = useRef<HTMLDivElement>(null)
   const [toolOutputMode, setToolOutputMode] = useState<ToolOutputMode>('normal')
   const [isLoadingMessages, setIsLoadingMessages] = useState(false)
@@ -341,13 +364,18 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   // selectChat проверяет, что её не перебили, — иначе поздний await
   // вернул бы UI на уже покинутый чат и снял вуаль поверх чужого контента.
   const chatSwitchSeqRef = useRef(0)
-  const isInitialScrollRef = useRef(true)
-  // Guard: при manual /compact мы сами вызываем setMessages(result.messages)
-  // с синхронным возвратом IPC. Но main также эмитит CHAT_COMPACTED, и
-  // листенер дёрнет getMessagesPage(20)→setMessagesWindow — второй апдейт
-  // массива. С id-based getItemKey это безопасно, но лишний IPC-раунд и
-  // ререндр. Флаг выставается до invoke, гасится в листенере.
-  const manualCompactJustDoneRef = useRef(false)
+  // ── Первичное позиционирование ленты при переключении чата ────────────────
+  // { chatId, messages } — ждём коммит ИМЕННО этих сообщений и только тогда
+  // прыгаем в низ (+ движок удерживает низ, пока виртуализатор перемеряет
+  // ряды). Раньше прыжок делался прямо в selectChat — по ленте ЕЩЁ старого
+  // чата, а новый открывался с унаследованным scrollTop: в длинном чате это
+  // середина, и автоскролл «доезжал» только если шёл стрим.
+  const pendingPinRef = useRef<{ chatId: string; messages: Message[] } | null>(null)
+  // Guard: при manual /compact ленту применяет сам invoke (setMessages с
+  // результатом), поэтому слушатель CHAT_COMPACTED не должен перезагружать
+  // окно сообщений. Привязан к chatId: глобальный флаг глушил перезагрузку
+  // ленты после СЛЕДУЮЩЕГО сжатия в другом чате.
+  const manualCompactJustDoneRef = useRef<{ chatId: string } | null>(null)
 
   // Fix C: множество id сообщений, чья entrance-анимация уже отыграла.
   // Виртуализатор монтирует/демонтирует элементы при скролле; без этого
@@ -527,11 +555,20 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   // после свитча — иначе поздний restore затирал свежий выбор (баг:
   // «выбрал max — ушло medium»).
   const lastUserPickRef = useRef<{ chatId: string; ts: number } | null>(null)
-  // ChatId чата, в котором сейчас идёт manual /compact (null — нигде).
-  // Привязан к chatId, а не boolean: при переключении на другой чат
-  // compacting-индикатор НЕ должен утекать в чужую ленту (раньше
-  // isCompacting:boolean рисовал блок внизу любого открытого чата).
-  const [compactingChatId, setCompactingChatId] = useState<string | null>(null)
+  // ── Сжатие контекста: ЗЕРКАЛО состояния из main (по chatId) ─────────────
+  // Единственный владелец состояния — main: он эмитит chat:compact-state на
+  // входе, на каждой смене фазы и на выходе, одинаково для ручного /compact и
+  // фонового автосжатия. Renderer ничего не выводит сам.
+  //
+  // Почему так: раньше состояние жило в двух локальных флагах
+  // (compactingChatId для manual и smartCompactChatId для auto), и каждый
+  // запуск в своём finally безусловно гасил СВОЙ флаг. Повторный клик по
+  // «Сжать сейчас» в кольце контекста проходил эту проверку, main отвечал
+  // отказом «сжатие уже идёт», а finally стирал состояние ПЕРВОЙ операции —
+  // она продолжалась, но ни индикатора, ни кнопки отмены уже не было.
+  const [compactOps, setCompactOps] = useState<Record<string, CompactOpView>>({})
+  const compactOpsRef = useRef(compactOps)
+  compactOpsRef.current = compactOps
   // Стрим резюме при manual /compact: AI пишет резюме контекста в реальном
   // времени, токены приходят через IPC chat:compact-stream и показываются
   // в compacting-индикаторе (внизу чата). Копим по chatId в ref-Map — без
@@ -540,8 +577,50 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   // В state — текст только для текущего чата (для рендера).
   const [compactingSummary, setCompactingSummary] = useState('')
   const compactingSummariesRef = useRef<Map<string, string>>(new Map())
-  // Сжатие идёт ИМЕННО в открытом сейчас чате — для индикатора/инпута.
-  const isCompactingHere = compactingChatId !== null && compactingChatId === currentChatId
+  useEffect(() => {
+    const api = window.syntee?.chat as unknown as {
+      onCompactState?: (cb: (e: CompactStatePayload) => void) => (() => void) | void
+    } | undefined
+    if (!api?.onCompactState) return
+    const off = api.onCompactState(event => {
+      if (!event?.chatId) return
+      setCompactOps(prev => {
+        const current = prev[event.chatId]
+        if (!event.active) {
+          // Запоздавшее active:false от прошлой операции не должно гасить
+          // новую: сверяем runId, когда он есть с обеих сторон.
+          if (current && event.runId && current.runId && current.runId !== event.runId) return prev
+          if (!current) return prev
+          const next = { ...prev }
+          delete next[event.chatId]
+          // Сжатие в этом чате завершилось. Сам snooze перевзводит
+          // chat:compacted (он приходит следом и знает tokensAfter): здесь
+          // знать базовый объём нечем, а стирать snooze нельзя — карточка
+          // вернулась бы сразу, хотя порог рекомендации ниже «пола» после
+          // сжатия, и сжимать там уже нечего.
+          return next
+        }
+        return {
+          ...prev,
+          [event.chatId]: {
+            runId: event.runId ?? '',
+            trigger: event.trigger ?? 'manual',
+            phase: event.phase ?? 'analyzing',
+            tokensBefore: event.tokensBefore,
+          },
+        }
+      })
+    })
+    return () => { if (typeof off === 'function') off() }
+  }, [])
+  // Сжатие идёт ИМЕННО в открытом сейчас чате (любое: manual или auto).
+  const compactOpHere = currentChatId ? compactOps[currentChatId] : undefined
+  const isCompactingHere = !!compactOpHere
+  // Ручное /compact в этом чате — его индикатор рисуется в ленте (со стримом
+  // резюме). Фоновое автосжатие показывает прогресс только карточкой.
+  const isManualCompactingHere = compactOpHere?.trigger === 'manual'
+  const isSmartCompactingHere = compactOpHere?.trigger === 'auto'
+  const compactPhaseHere = compactOpHere?.phase
 
   // ── Кастомные slash-команды (из .md-файлов через CommandManager) ──
   // Загружаются при mount и при смене workdir (проектные команды).
@@ -699,7 +778,10 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
       // НЕ прыгаем в низ, если пользователь читает выше: раньше pin(true) на
       // каждом завершении прогона утаскивал его к последнему сообщению. Догон
       // низа остаётся только для тех, кто и так прилип к низу.
-      if (pinnedRef.current) requestAnimationFrame(() => pinAutoscroll(true))
+      // Отложенный pin не нужен: окно «липкого низа» (stickMs) у движка
+      // дожимает низ после перемеров виртуализатора само. А отложенный вызов
+      // мог вернуть вниз того, кто уже начал читать.
+      if (pinnedRef.current) pinAutoscroll(true)
     }
     prevRunSoundStatusRef.current = { chatId: currentChatId, status }
     // pinAutoscroll объявлен ниже по коду (const), включать в deps нельзя —
@@ -714,8 +796,43 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   // иначе при авто-компакции renderer не знает что divider был сохранён.
   useEffect(() => {
     const off = window.syntee.on('chat:compacted', (data: unknown) => {
-      const d = data as { chatId: string; trigger: 'auto' | 'manual' }
+      const d = data as {
+        chatId: string
+        trigger: 'auto' | 'manual' | 'restore'
+        kind?: 'full' | 'light'
+        tokensBefore?: number
+        tokensAfter?: number
+      }
+      // ── Перевзвод напоминания (для ЛЮБОГО чата, не только открытого) ──────
+      // Сжатие могло пройти в фоне в другом чате — при возврате туда карточка
+      // не должна выскакивать сразу. Пишем базу токенов (mode='compacted'):
+      // следующий показ — только после заметного прироста контекста. Порог
+      // рекомендации ниже «пола» после сжатия (системный промпт + схемы тулов
+      // + резюме + свежий хвост ≈ 150-160k), поэтому простое стирание snooze
+      // возвращало карточку мгновенно и предлагало сжимать уже сжатое.
+      // Откат сжатия (restore) наоборот снимает «молчание»: контекст снова
+      // большой, и напоминание снова уместно.
+      //
+      // Лёгкая очистка инструментов НЕ перевзводит напоминание: она снимает
+      // лишь несколько тысяч токенов (повторы и устаревшие tool-результаты),
+      // «пол» контекста не меняет, а порог карточки после неё уезжал на +10%
+      // окна — и при частой авто-очистке напоминание не показывалось никогда.
+      // Единственное, что она делает с snooze: снимает «✕» (пользователь
+      // просил молчать до следующего сжатия, а оно состоялось).
+      if (d.trigger === 'restore') clearCompactSnooze(d.chatId)
+      else if (d.kind === 'light') {
+        if (loadCompactSnooze(d.chatId)?.mode === 'closed') clearCompactSnooze(d.chatId)
+      } else saveCompactSnooze(d.chatId, 'compacted', d.tokensAfter)
       if (d.chatId !== currentChatId) return
+      // Текущий чат: перечитываем только что записанный snooze, чтобы карточка
+      // ушла с экрана и не вернулась до прироста контекста.
+      compactReminderRefreshRef.current?.()
+      // Лёгкая очистка инструментов (первая ступень автосжатия и /compact
+      // light): в ленте появляется СВОЯ плашка-разделитель (args='light') со
+      // статистикой — её нужно показать, поэтому ленту перечитываем так же,
+      // как после полной компакции (но границу истории плашка не двигает).
+      const isLightCleanup = d.kind === 'light'
+      const lightSaved = Math.max(0, (d.tokensBefore ?? 0) - (d.tokensAfter ?? 0))
       // Manual /compact: invoke уже сделал setMessages(allMessages) — в ленте
       // есть новый divider (createdAt = граница middle|tail, поэтому он стоит
       // ПЕРЕД сохранённым tail'ом, а не в конце). НЕ дублируем getMessagesPage —
@@ -723,9 +840,12 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
       // сохранённый tail длиннее этой страницы. Guard пропускает
       // setMessagesWindow. Скроллим в низ (свежие сообщения ниже divider'а)
       // + пересчитываем контекст.
-      if (manualCompactJustDoneRef.current) {
-        manualCompactJustDoneRef.current = false
-        isInitialScrollRef.current = true
+      // Guard привязан к chatId: глобальный флаг глушил перезагрузку ленты
+      // после СЛЕДУЮЩЕГО (например, фонового) сжатия в этом чате.
+      if (manualCompactJustDoneRef.current?.chatId === d.chatId) {
+        manualCompactJustDoneRef.current = null
+        // pinAutoscroll(true) — прыжок в низ + окно удержания низа в движке,
+        // пока виртуализатор перемеряет ряды перечитанной ленты.
         requestAnimationFrame(() => pinAutoscroll(true))
         window.syntee.context.calculate(d.chatId).catch(() => {})
         return
@@ -739,12 +859,14 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
         // выше, не выдёргиваем его к низу — окно истории заменяется, но
         // scrollTop остаётся где был.
         const wasPinned = pinnedRef.current
+        // Прыжок в низ — только после коммита новой ленты (pinOnCommit),
+        // иначе он случится по старому окну сообщений.
+        if (wasPinned) pinOnCommit(d.chatId, res.messages)
         setMessagesWindow(d.chatId, res.messages, res.hasMore)
-        if (wasPinned) {
-          isInitialScrollRef.current = true
-          requestAnimationFrame(() => pinAutoscroll(true))
-        }
-        if (d.trigger === 'auto') {
+        if (isLightCleanup) {
+          const k = (n: number) => n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n)
+          toast(`Результаты инструментов очищены — освобождено ~${k(lightSaved)} токенов`, 'info')
+        } else if (d.trigger === 'auto') {
           toast('Контекст автоматически сжат', 'info')
         }
         // Двойная страховка: main уже эмитит CONTEXT_USAGE с source:'real'
@@ -822,6 +944,35 @@ const chatId = compactingCurrentChatIdRef.current
     messageCount: messages.length,
     isRunning: isTyping,
   })
+
+  // ── Напоминание о сжатии контекста (карточка над инпутом) ────────────────
+  // Пороги — getCompactThresholds (зеркало core), «не спамить» — snooze per
+  // chat. Показываем только на простое: во время хода, при непустой очереди
+  // и при уже идущем сжатии карточка молчит (кроме прогресса smart-сжатия).
+  const contextSettingsRaw = useSettingsStore(s => s.settings.contextSettings)
+  const queueLength = useChatStore(s => (currentChatId ? s.queueByChat[currentChatId]?.length ?? 0 : 0))
+  // Слушатель chat:compacted объявлен ВЫШЕ этого хука (эффект зависит только от
+  // currentChatId), а после сжатия ему нужно перевзвести напоминание — поэтому
+  // обновление состояния хука идёт через ref.
+  const compactReminderRefreshRef = useRef<(() => void) | null>(null)
+  const compactReminder = useCompactReminder({
+    chatId: currentChatId,
+    info: contextInfo,
+    isIncognito,
+    running: isTyping || runStatusBusy,
+    queueLength,
+    compacting: isCompactingHere,
+    smartActive: isSmartCompactingHere,
+    settingsRaw: contextSettingsRaw,
+  })
+  compactReminderRefreshRef.current = compactReminder.refresh
+  const enableSmartAutoCompact = useCallback(() => {
+    const store = useSettingsStore.getState()
+    const raw = (store.settings.contextSettings && typeof store.settings.contextSettings === 'object')
+      ? store.settings.contextSettings as Record<string, unknown>
+      : {}
+    void store.set('contextSettings', { ...raw, smartAutoCompact: true })
+  }, [])
 
   // ── Wrapper'ы режимов инпут-бара ──
   // Каждый тумблер сохраняет ТОЛЬКО свой режим в БД (chats.planning_mode /
@@ -1342,7 +1493,9 @@ const chatId = compactingCurrentChatIdRef.current
     pinnedRef,
     showScrollDownBtn,
     pin: pinAutoscroll,
-    unpin: unpinAutoscroll,
+    beginJump: beginScrollJump,
+    endJump: endScrollJump,
+    isJumping: isScrollJumping,
     syncScrollState,
     handleScroll,
     handleWheel,
@@ -1351,6 +1504,7 @@ const chatId = compactingCurrentChatIdRef.current
     handleTouchMove,
   } = useChatAutoscroll({
     scrollContainerRef,
+    contentRef: chatContentRef,
     isStreaming: isTyping,
     onScrollExtra: () => {
       const el = scrollContainerRef.current
@@ -1427,22 +1581,29 @@ const chatId = compactingCurrentChatIdRef.current
     return () => ro.disconnect()
   }, [])
 
-  // Первый скролл при открытии чата — мгновенно к низу + прилип. Дальнейшее
-  // следование за ростом контента (токены, тулы, todo) делает rAF-loop
-  // движка автоскролла — отдельные эффекты/RO не нужны.
-  useEffect(() => {
-    if (isLoadingMessages || displayMessages.length === 0) return
-    if (isInitialScrollRef.current) {
-      requestAnimationFrame(() => { pinAutoscroll(true); isInitialScrollRef.current = false })
-    }
-    // currentChatId в deps обязателен: окно истории почти всегда ровно 50
-    // сообщений (или вся короткая история), поэтому при переключении между
-    // двумя чатами длина ленты ЧАСТО НЕ МЕНЯЕТСЯ. Без currentChatId эффект
-    // не перезапускался → новый чат открывался с сохранённым scrollTop
-    // предыдущего (середина ленты вместо низа).
-    // В deps именно messages.length, а не displayMessages.length: displayMessages
-    // объявлен НИЖЕ по коду, его чтение в массиве зависимостей — TDZ.
-  }, [messages.length, isTyping, isLoadingMessages, isCompactingHere, pinAutoscroll, currentChatId])
+  // ── Первичное позиционирование ленты ─────────────────────────────────────
+  // pinOnCommit: запомнить, что после коммита ИМЕННО этих сообщений ленту надо
+  // поставить в низ. Сам прыжок делает эффект ниже — в useLayoutEffect, до
+  // отрисовки кадра, поэтому пользователь не видит никакого движения ленты.
+  const pinOnCommit = useCallback((chatId: string, msgs: Message[]) => {
+    pendingPinRef.current = { chatId, messages: msgs }
+  }, [])
+
+  // Как только в DOM попали сообщения ЦЕЛЕВОГО чата — прыжок в низ + окно
+  // удержания низа движка (пока виртуализатор перемеряет ряды). Раньше прыжок
+  // делался до подмены сообщений (по ленте старого чата), а новый длинный чат
+  // открывался с унаследованным scrollTop: в середине, и автоскролл «доезжал»
+  // только при активном стриме.
+  useLayoutEffect(() => {
+    const pending = pendingPinRef.current
+    if (!pending) return
+    // Переключение уже отменено (кликнули другой чат) — заявка протухла.
+    if (!currentChatId || currentChatId !== pending.chatId) { pendingPinRef.current = null; return }
+    if (isLoadingMessages) return                     // окно ещё грузится (вуаль/скелетон)
+    if (!sameMessageList(messages, pending.messages)) return   // ещё лента предыдущего чата
+    pendingPinRef.current = null
+    pinAutoscroll(true)
+  }, [messages, currentChatId, isLoadingMessages, pinAutoscroll])
 
   // ── Индикатор переключения чата: показать / убрать ──────────────────────
   // showVeil монтирует индикатор и сразу же отдаёт кадр браузеру: fade-in
@@ -1490,8 +1651,10 @@ const chatId = compactingCurrentChatIdRef.current
     // вуаль не нужна — маскировать нечего, и лишний кадр задержки ни к чему.
     const hadChat = !!st0.currentChatId
 
-    isInitialScrollRef.current = true
-    pinAutoscroll(true)
+    // НЕ прыгаем в низ здесь: лента ещё показывает сообщения старого чата, и
+    // прыжок увёл бы в низ именно её, а новый чат открылся бы с унаследованным
+    // scrollTop. Прыжок делает pinOnCommit + useLayoutEffect эффект — ровно
+    // после коммита сообщений целевого чата.
     // Сбрасываем unread-бейдж этого чата (пользователь его увидел)
     markChatRead(id)
 
@@ -1526,6 +1689,7 @@ const chatId = compactingCurrentChatIdRef.current
     // и не блокируют первый рендер. Раньше 2 последовательных IPC-раунда
     // (getLiveState → getQueue) стояли ДО проверки кеша → скелетон на 120мс+.
     if (cached) {
+      pinOnCommit(id, cached.messages)
       setMessagesWindow(id, cached.messages, cached.hasOlder)
       // Запускаем 3 фоновых IPC параллельно (не блокируют рендер):
       void Promise.all([
@@ -1552,11 +1716,8 @@ const chatId = compactingCurrentChatIdRef.current
           const cachedLastId = c?.messages.length ? c.messages[c.messages.length - 1].id : null
           const freshLastId = r.messages.length ? r.messages[r.messages.length - 1].id : null
           if (cachedLastId !== freshLastId) {
+            if (isCurrent) pinOnCommit(id, r.messages)
             setMessagesWindow(id, r.messages, r.hasMore)
-            if (isCurrent) {
-              isInitialScrollRef.current = true
-              requestAnimationFrame(() => pinAutoscroll(true))
-            }
           } else if (isCurrent && st.hasOlderMessages !== r.hasMore) {
             setHasOlderMessages(r.hasMore)
           }
@@ -1589,6 +1750,8 @@ const chatId = compactingCurrentChatIdRef.current
       // Race-guard: пока шли await'ы, пользователь мог кликнуть другой чат.
       // cleanup в finally всё равно отработает — isLoadingMessages не залипнет.
       if (useChatStore.getState().currentChatId === id) {
+        // Прыжок в низ — после коммита именно этой ленты (см. pinOnCommit).
+        pinOnCommit(id, res.messages)
         setMessagesWindow(id, res.messages, res.hasMore)
       }
     } catch {
@@ -1603,7 +1766,7 @@ const chatId = compactingCurrentChatIdRef.current
       if (seq === chatSwitchSeqRef.current) hideVeil()
     }
     // Deps: все используемые значения — стабильные store-actions/useCallback'и.
-  }, [setCurrentChat, markChatRead, setMessagesWindow, setHasOlderMessages, pinAutoscroll, showVeil, hideVeil])
+  }, [setCurrentChat, markChatRead, setMessagesWindow, setHasOlderMessages, pinOnCommit, showVeil, hideVeil])
 
   const createNewChat = useCallback(async (projectId?: string) => {
     let pid = projectId ?? activeProjectId
@@ -1632,7 +1795,6 @@ const chatId = compactingCurrentChatIdRef.current
     setCurrentChat(chat.id)
     setMessages([])
     pinAutoscroll()
-    isInitialScrollRef.current = true
   }, [activeProjectId, isIncognito, activeMode, setProjects, setActiveProject, setChats, setCurrentChat, setMessages, pinAutoscroll])
 
   const createNewProject = useCallback(async (mode: 'empty' | 'existing' = 'existing') => {
@@ -1659,7 +1821,6 @@ const chatId = compactingCurrentChatIdRef.current
     setCurrentChat(chat.id)
     setMessages([])
     pinAutoscroll()
-    isInitialScrollRef.current = true
   }, [isIncognito, activeMode, setChats, setCurrentChat, setMessages, pinAutoscroll])
 
   /**
@@ -1683,7 +1844,6 @@ const chatId = compactingCurrentChatIdRef.current
     addMessage(userMsg)
     initChatSend(chatId)
     pinAutoscroll()
-    isInitialScrollRef.current = true
   }, [setProjects, setActiveProject, setChats, setCurrentChat, setMessages, addMessage, pinAutoscroll])
 
   // ── Вкладки чатов в шапке ──
@@ -1711,6 +1871,138 @@ const chatId = compactingCurrentChatIdRef.current
     }
     return () => { tabActions.selectChat = null; tabActions.createInContext = null }
   }, [selectChat, createNewChat, createChatWithoutProject])
+
+  // ── /compact — ручное сжатие контекста чата ─────────────────────────────
+  // Вынесено из handleSend: та же операция нужна карточке-напоминанию над
+  // инпутом и панели кольца контекста. Черновик НЕ трогается — сжатие не
+  // отправляет сообщение и не чистит поле; инпут блокируется отдельно
+  // (isCompactingHere), а прогресс/отмена — существующий механизм
+  // (chat:compact-stream + chat.compactCancel).
+  /**
+   * Запуск сжатия контекста.
+   *
+   * `args` — явный режим из `/compact [full|last|smart|light] [фокус]`; пустая
+   * строка/undefined без `suggested` — исторический дефолт `full` (так работает
+   * bare `/compact`, поведение команды не меняем).
+   *
+   * `suggested: true` — «умная» кнопка (карточка-напоминание и панель кольца):
+   * режим выбирает main по своему замеру контекста (chat:compactSuggested) —
+   * сначала бесплатная чистка инструментов, резюме только если чистки не
+   * хватило. Подпись кнопки считается по тем же порогам (suggestCompact).
+   */
+  const runCompact = useCallback(async (args?: string, opts?: { suggested?: boolean }) => {
+    if (!currentChatId) { toast('Создай чат перед /compact', 'info'); return }
+    // Фиксируем chatId запуска: ответ может прийти уже после переключения
+    // на другой чат — чистим/применяем состояние именно этого чата.
+    const compactChatId = currentChatId
+    // ── Защита от двойного запуска ──────────────────────────────────────────
+    // Слот один на чат (main тоже отклонит второй запуск), но главное —
+    // здесь мы НЕ трогаем никакое локальное состояние и НЕ выставляем
+    // «сжатие идёт». Индикатор, фаза и кнопка отмены приходят из main
+    // (chat:compact-state), поэтому неудачный повторный запуск физически
+    // не может погасить чужую операцию.
+    const existing = compactOpsRef.current[compactChatId]
+    if (existing) {
+      toast(existing.trigger === 'auto'
+        ? 'Идёт фоновое сжатие контекста — отмените его или дождитесь завершения'
+        : 'Сжатие уже идёт — дождитесь завершения или отмените его', 'info')
+      return
+    }
+    pinAutoscroll()
+    // Guard выставляем ДО invoke. Main эмитит CHAT_COMPACTED ещё во время
+    // хендлера (event.sender.send до return), invoke резолвится после.
+    // Guard НЕ гасим в finally при успехе — только в listener (по приходу
+    // CHAT_COMPACTED). При отказе/отмене снимаем сами: иначе флаг пережил бы
+    // операцию и глушил перезагрузку ленты после следующего сжатия.
+    // Timeout 10s — safety net.
+    manualCompactJustDoneRef.current = { chatId: compactChatId }
+    const compactGuardTimer = setTimeout(() => {
+      if (manualCompactJustDoneRef.current?.chatId === compactChatId) manualCompactJustDoneRef.current = null
+    }, 10000)
+    const releaseGuard = () => {
+      clearTimeout(compactGuardTimer)
+      if (manualCompactJustDoneRef.current?.chatId === compactChatId) manualCompactJustDoneRef.current = null
+    }
+    try {
+      const result = await (opts?.suggested
+        ? window.syntee.chat.compactSuggested(compactChatId)
+        : window.syntee.chat.compact(compactChatId, args || undefined)) as {
+        messages?: Message[]
+        stats?: { removedCount: number; tokensBefore: number; tokensAfter: number; tokensSaved: number; dividerMessageId: string; mode?: 'full' | 'last' | 'smart' | 'light'; focus?: string }
+        error?: string
+        cancelled?: boolean
+        skipped?: boolean
+        skipReason?: string
+        message?: string
+      }
+      // User-initiated cancel (Stop-кнопка) — чат остался без изменений.
+      if (result.cancelled) {
+        releaseGuard()
+        toast('Сжатие отменено — контекст не изменён', 'info')
+        return
+      }
+      // Штатный отказ («сжимать нечего», нет выигрыша) — информация, не ошибка.
+      if (result.skipped) {
+        releaseGuard()
+        if (result.message) toast(result.message, 'info')
+        return
+      }
+      if (result.error) {
+        releaseGuard()
+        toast(result.error, 'error')
+        return
+      }
+      // Применяем ленту ТОЛЬКО если пользователь всё ещё в этом чате.
+      if (result.messages && useChatStore.getState().currentChatId === compactChatId) setMessages(result.messages)
+      if (result.stats) {
+        const tk = (n: number) => n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n)
+        if (result.stats.mode === 'light') {
+          // /compact light — без AI-резюме и без divider'а: свёрнуты только
+          // tool-результаты (повторы, перечитывания, устаревшее).
+          toast(`Очищены результаты инструментов: свёрнуто ${result.stats.removedCount} · ${tk(result.stats.tokensBefore)}→${tk(result.stats.tokensAfter)} tok · сэкономлено ~${tk(result.stats.tokensSaved)}`, 'success')
+        } else {
+          const modeLabel = result.stats.mode ? ` (${result.stats.mode}${result.stats.focus ? ' + фокус' : ''})` : ''
+          toast(`Контекст сжат${modeLabel}: удалено ${result.stats.removedCount} сообщ. · ${tk(result.stats.tokensBefore)}→${tk(result.stats.tokensAfter)} tok · сэкономлено ~${tk(result.stats.tokensSaved)}`, 'success')
+        }
+      }
+      // Сжатие состоялось — напоминание перевзводим ПО ПРИРОСТУ: база — токены
+      // сразу после сжатия. Простое стирание snooze возвращало карточку тут же
+      // (порог рекомендации ниже «пола» после сжатия), и она предлагала сжимать
+      // уже сжатое. Лёгкая очистка (/compact light) контекст почти не двигает —
+      // её порог напоминания не перевзводим (см. chat:compacted выше).
+      if (result.stats?.mode !== 'light') {
+        saveCompactSnooze(compactChatId, 'compacted', result.stats?.tokensAfter)
+      }
+      if (currentChatIdRef.current === compactChatId) compactReminderRefreshRef.current?.()
+    } catch (e) {
+      releaseGuard()
+      toast('Ошибка сжатия: ' + String((e as Error)?.message ?? e), 'error')
+    } finally {
+      clearTimeout(compactGuardTimer)
+      compactingSummariesRef.current.delete(compactChatId)
+      if (currentChatIdRef.current === compactChatId) setCompactingSummary('')
+    }
+  }, [currentChatId, pinAutoscroll, setMessages, toast])
+
+  /**
+   * Отмена идущего сжатия в чате. chatId передаём ЯВНО: отмена из карточки,
+   * из разделителя ленты и по Stop должны попадать в ту операцию, о которой
+   * идёт речь (main хранит слот по chatId), а не в «текущий чат».
+   */
+  const cancelCompact = useCallback((chatId?: string | null) => {
+    const id = chatId ?? currentChatId
+    if (!id) return
+    void window.syntee.chat.compactCancel(id).then((res: { cancelled?: boolean; reason?: string } | undefined) => {
+      // reason='saving' — коммит уже идёт, прерывать его поздно. Пользователю
+      // говорим прямо, иначе он жмёт «Отменить» и ничего не происходит.
+      if (res && res.cancelled === false && res.reason === 'saving') {
+        toast('Сжатие уже сохраняется — отмена невозможна', 'info')
+      }
+    }).catch((e: unknown) => {
+      // Раньше ошибка IPC глушилась молча — клик выглядел «мёртвым».
+      toast('Не удалось отменить сжатие: ' + String((e as Error)?.message ?? e), 'error')
+    })
+  }, [currentChatId, toast])
 
   const handleSend = useCallback(async (text: string, override?: { orchestration?: OrchestrationSelection | null; orchestrationResume?: OrchestrationResume | null }) => {
     const raw = text.trim()
@@ -1885,15 +2177,10 @@ const chatId = compactingCurrentChatIdRef.current
           const all: Chat[] = await window.syntee.chat.getAll()
           setChats(all)
           setCurrentChat(result.chatId)
-        if (result.messages) {
-          setMessages(result.messages)
-          // Скроллим к divider'у (он в середине ленты, не внизу), чтобы
-          // пользователь увидел результат сжатия. useEffect ниже найдёт
-          // индекс по id и вызовет virtualizer.scrollToIndex(center).
-          if (result.stats?.dividerMessageId) {
-            pendingScrollToDividerRef.current = result.stats.dividerMessageId
-          }
-        }
+          // Лента нового чата приедет из БД по смене currentChatId — здесь её
+          // не подменяем. (Раньше тут оставался copy-paste блок от /compact:
+          // он обращался к result.stats/pendingScrollToDividerRef, которых у
+          // форка нет — мёртвая ветка и ошибка типов.)
           toast(`Чат форкнут: ${result.title ?? 'новый чат'}`, 'success')
         }
       } catch (e) {
@@ -1965,58 +2252,10 @@ const chatId = compactingCurrentChatIdRef.current
     // и эмитит chat:compacted. Возвращённый messages — обновлённая лента
     // с этим разделителем.
     //
-    // Во время сжатия (AI-суммаризация занимает несколько секунд) показываем
-    // compacting-индикатор внизу чата — без него пользователь видит тишину
-    // и не понимает что команда вообще сработала. Инпут блокируется.
+    // Сама операция живёт в runCompact (её же зовут карточка-напоминание и
+    // панель кольца контекста) — здесь только разбор аргументов команды.
     if (slash?.command.name === 'compact') {
-      if (!currentChatId) { toast('Создай чат перед /compact', 'info'); return }
-      // Фиксируем chatId запуска: finally может сработать уже после
-      // переключения на другой чат — чистим состояние именно этого чата.
-      const compactChatId = currentChatId
-      setCompactingChatId(compactChatId)
-      pinAutoscroll()
-      // Guard выставляем ДО invoke. Main эмитит CHAT_COMPACTED ещё во время
-      // хендлера (event.sender.send до return), invoke резолвится после.
-      // Guard НЕ гасим в finally — только в listener (по приходу CHAT_COMPACTED).
-      // Если погасить в finally раньше CHAT_COMPACTED → setMessagesWindow(20)
-      // перетрёт setMessages(allMessages) и divider (на границе middle|tail)
-      // может потеряться. Timeout 10s — safety net.
-      manualCompactJustDoneRef.current = true
-      const compactGuardTimer = setTimeout(() => { manualCompactJustDoneRef.current = false }, 10000)
-      try {
-        const result = await window.syntee.chat.compact(currentChatId, slash.args || undefined) as {
-          messages?: Message[]
-          stats?: { removedCount: number; tokensBefore: number; tokensAfter: number; tokensSaved: number; dividerMessageId: string; mode?: 'full' | 'last'; focus?: string }
-          error?: string
-          cancelled?: boolean
-        }
-        // User-initiated cancel (Stop-кнопка) — чат остался без изменений,
-        // summary/divider не применялись. Мягкий info-toast, не error.
-        if (result.cancelled) {
-          toast('Сжатие отменено — контекст не изменён', 'info')
-          return
-        }
-        if (result.error) {
-          toast(result.error, 'error')
-          return
-        }
-        // Применяем ленту ТОЛЬКО если пользователь всё ещё в этом чате:
-        // иначе сообщения сжимаемого чата затёрли бы ленту чужого открытого
-        // чата (при возврате selectChat сам перечитает из БД с divider'ом).
-        if (result.messages && useChatStore.getState().currentChatId === compactChatId) setMessages(result.messages)
-        if (result.stats) {
-          const tk = (n: number) => n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n)
-          const modeLabel = result.stats.mode ? ` (${result.stats.mode}${result.stats.focus ? ' + фокус' : ''})` : ''
-          toast(`Контекст сжат${modeLabel}: удалено ${result.stats.removedCount} сообщ. · ${tk(result.stats.tokensBefore)}→${tk(result.stats.tokensAfter)} tok · сэкономлено ~${tk(result.stats.tokensSaved)}`, 'success')
-        }
-      } catch (e) {
-        toast('Ошибка сжатия: ' + String((e as Error)?.message ?? e), 'error')
-      } finally {
-        clearTimeout(compactGuardTimer)
-        setCompactingChatId(null)
-        compactingSummariesRef.current.delete(compactChatId)
-        setCompactingSummary('')
-      }
+      await runCompact(slash.args || undefined)
       return
     }
 
@@ -2080,12 +2319,12 @@ const chatId = compactingCurrentChatIdRef.current
     // Поддерживаются и custom (.md) и builtin (skill).
     //   - skill: инструкции скилла инъектируются на этот прогон.
     //   - mode/allowedTools: только для custom .md-команд.
-    let oneShotSkill: { name: string; instructions: string } | undefined
+    let oneShotSkill: { name: string; instructions: string; baseDir?: string } | undefined
     let oneShotAllowedTools: string[] | undefined
     let oneShotMode: 'ask' | 'plan' | 'code' | undefined
 
     if (slash) {
-      const sysPrompt = slash.command.systemPrompt(slash.args)
+      const sysPrompt = resolveCommandPrompt(slash.command, slash.args)
       if (sysPrompt) aiContent = sysPrompt
 
       // Custom-команды: mode + allowedTools (builtin управляют режимом сами).
@@ -2096,19 +2335,23 @@ const chatId = compactingCurrentChatIdRef.current
         }
       }
 
-      // Skill — резолвится для custom .md-команд с `skill:` в frontmatter
-      // (ссылается на resources/skills/*.md или пользовательский скилл).
-      if (slash.command.skill) {
+      // Skill — точный id (команды скиллов и .md-команды с skill:),
+      // иначе уникальное имя (старое поведение для resource-команд).
+      const skillTarget = slash.command.skillId ?? slash.command.skill
+      if (skillTarget) {
         try {
           const skills = await window.syntee.skills.getAll({
             projectId: activeProjectId || undefined,
-          }) as Array<{ name: string; instructions: string; source: string; state?: { enabled: boolean } }>
-          // Ищем по имени — preferring builtin (они в дистрибутиве).
-          const found = skills.find(s => s.name === slash.command.skill)
+          }) as Array<{ id?: string; name: string; instructions: string; baseDir?: string; source: string; state?: { enabled: boolean } }>
+          const byId = skills.find(s => s.id === skillTarget)
+          const byName = byId ? [] : skills.filter(s => s.name === skillTarget)
+          const found = byId ?? (byName.length === 1 ? byName[0] : undefined)
           if (found) {
-            oneShotSkill = { name: found.name, instructions: found.instructions }
+            oneShotSkill = { name: found.name, instructions: found.instructions, baseDir: found.baseDir }
+          } else if (byName.length > 1) {
+            toast(`Найдено несколько скиллов «${skillTarget}» — выбери команду с названием пакета.`, 'info')
           } else {
-            toast(`Скилл "${slash.command.skill}" не найден. Команда выполнится без скилла.`, 'info')
+            toast(`Скилл "${skillTarget}" не найден. Команда выполнится без скилла.`, 'info')
           }
         } catch (e) {
           console.error('[ChatPage] skills.getAll failed for oneShotSkill', e)
@@ -2303,12 +2546,11 @@ const chatId = compactingCurrentChatIdRef.current
       // Запрос стартовал сразу — показываем user-сообщение и live-пузырь.
       addMessage(userMsg)
       initChatSend(chatId)
-      // Принудительно скроллим вниз — addMessage обновит DOM, и scrollHeight
-      // станет актуальным. Двойной rAF: первый кадр — React коммитит DOM +
-      // виртуализатор рендерит новый item с оценочным размером, второй кадр —
-      // scrollHeight актуален, прыгаем к низу. Без двойного rAF виртуализатор
-      // может ещё не отдать итоговую высоту → скролл к позиции «без сообщения».
-      requestAnimationFrame(() => requestAnimationFrame(() => pinAutoscroll(true)))
+      // Мгновенный прыжок в низ. Дожимать низ после перемеров виртуализатора
+      // (новый live-пузырь получает оценочную высоту) будет окно «липкого
+      // низа» движка — двойной rAF больше не нужен: он мог вернуть вниз того,
+      // кто уже начал листать.
+      pinAutoscroll(true)
     }
 
     // ── Обновляем историю навигации по стрелкам ──
@@ -2341,7 +2583,7 @@ const chatId = compactingCurrentChatIdRef.current
       if (isGoalCommand) toast('Не удалось запустить цель: ' + String(e), 'error')
       else throw e
     } finally { if (isGoalCommand) goalActionRef.current = false }
-  }, [customCommands, currentChatId, activeProjectId, isIncognito, activeMode, planningMode, askMode, imageMode, replyTo, toast, setMessages, setChats, setCurrentChat, setProjects, setActiveProject, addMessage, pinAutoscroll, handleDraftChange, applyGoal, stopChatRun, orchestration, handleOrchestrationActivate])
+  }, [customCommands, currentChatId, activeProjectId, isIncognito, activeMode, planningMode, askMode, imageMode, replyTo, toast, setMessages, setChats, setCurrentChat, setProjects, setActiveProject, addMessage, pinAutoscroll, handleDraftChange, applyGoal, stopChatRun, orchestration, handleOrchestrationActivate, runCompact])
 
   /**
    * «Продолжить» с карточки прерванного рана.
@@ -2575,20 +2817,28 @@ const chatId = compactingCurrentChatIdRef.current
 
   const handleStop = useCallback(() => {
     if (!currentChatId) return
-    if (compactingChatId) {
-      // Отменяем ИМЕННО тот чат, в котором идёт сжатие, а не текущий:
-      // раньше compactCancel(currentChatId) из чужого чата молча не
-      // срабатывал (controller лежит в compactRuns под другим chatId).
-      window.syntee.chat.compactCancel(compactingChatId)
-      manualCompactJustDoneRef.current = false
-    } else {
-      // Оптимально сбрасываем live-state, чтобы UI мгновенно отразил стоп
-      // (stop-кнопка → send, live-пузырь схлопывается, "формулирую" гаснет).
-      // Бэкендовые CHAT_STREAM_DONE/CHAT_RUN_STATUS работают как страховка;
-      // clearLiveState идемпотентна (no-op если уже очищено).
-      void stopChatRun(currentChatId)
+    // Идёт сжатие ИМЕННО в этом чате (manual или фоновое) → отменяем его.
+    // chatId передаём явно: слоты живут по chatId, и отмена «текущего чата»
+    // молча промахивалась, когда сжатие шло в другом.
+    const op = compactOpsRef.current[currentChatId]
+    if (op) {
+      cancelCompact(currentChatId)
+      if (op.trigger === 'manual') manualCompactJustDoneRef.current = null
+      return
     }
-  }, [currentChatId, compactingChatId, stopChatRun])
+    // Сжатие в другом чате + пустой инпут (Stop показывается из-за компакции
+    // в другом чате) — отменяем его, а не шлём stop несуществующему рану.
+    const otherCompacting = Object.keys(compactOpsRef.current)
+    if (otherCompacting.length > 0 && !isTyping) {
+      cancelCompact(otherCompacting[0])
+      return
+    }
+    // Оптимально сбрасываем live-state, чтобы UI мгновенно отразил стоп
+    // (stop-кнопка → send, live-пузырь схлопывается, "формулирую" гаснет).
+    // Бэкендовые CHAT_STREAM_DONE/CHAT_RUN_STATUS работают как страховка;
+    // clearLiveState идемпотентна (no-op если уже очищено).
+    void stopChatRun(currentChatId)
+  }, [currentChatId, cancelCompact, stopChatRun, isTyping])
 
   const handleRewind = useCallback(async (userMessageId: string) => {
     if (!currentChatId) return
@@ -2701,6 +2951,18 @@ const chatId = compactingCurrentChatIdRef.current
     return () => { off?.() }
   }, [currentWorkdir, currentChatId])
 
+  // Скиллы изменились (прямая установка пакета, reload) — команды скиллов в
+  // меню «/» собираются из актуального списка скиллов, поэтому перечитываем.
+  useEffect(() => {
+    const off = window.syntee.on('skills:updated', () => {
+      window.syntee.commands.list({
+        projectWorkdir: currentWorkdir,
+        chatId: currentChatId ?? undefined,
+      }).then((cmds: unknown) => setCustomCommands(hydrateCommands(cmds as SlashCommand[]))).catch(() => {})
+    })
+    return () => { off?.() }
+  }, [currentWorkdir, currentChatId])
+
   // ── File indexer для @mention-пикера ──
   // Раньше запускали chokidar+scanDir(10k stat) в main-процессе на маунте —
   // это забивало libuv thread pool и вешало UI на пару секунд при открытии
@@ -2741,6 +3003,17 @@ const chatId = compactingCurrentChatIdRef.current
     return { count, totalTokensSaved }
   }, [messages])
 
+  // Предпросмотр очистки инструментов: кнопка кольца и карточка-напоминание
+  // показывают по нему фактическую работу («Очистить · ≈32k» / «очищены ✓»),
+  // а не только порог по токенам. Хук объявлен здесь, потому что зависит от
+  // compactSessionStats (счётчик сжатий перевзводит запрос).
+  const cleanupPreview = useCleanupPreview({
+    chatId: currentChatId,
+    tokens: contextInfo?.total ?? 0,
+    compactCount: compactSessionStats.count,
+    enabled: showContextRing && !isIncognito && !!currentChatId,
+  })
+
   const displayMessages = useMemo(() => {
     let result = messages
     if (showLiveBubble) {
@@ -2769,12 +3042,13 @@ const chatId = compactingCurrentChatIdRef.current
         livePlanningMode: planningMode,
       } as Message & Record<string, unknown>]
     }
-    if (isCompactingHere) {
+    if (isManualCompactingHere) {
       // Compacting-индикатор — временный system-разделитель внизу чата со
       // спиннером. Показывает что /compact работает (AI-суммаризация занимает
       // несколько секунд). После завершения заменяется реальным compact-
-      // разделителем из обновлённой ленты messages. Только в чате, где
-      // идёт сжатие (compactingChatId === currentChatId) — не в чужом.
+      // разделителем из обновлённой ленты messages.
+      // Только ручной /compact: фоновое автосжатие показывает прогресс
+      // карточкой над инпутом (своих сообщений в ленте оно не добавляет).
       // compactLiveSummary — стримящееся резюме (токены приходят через
       // chat:compact-stream), показывается как live-markdown под бейджем.
       result = [...result, {
@@ -2790,7 +3064,7 @@ const chatId = compactingCurrentChatIdRef.current
     }
     return result
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages, showLiveBubble, liveMsgId, isCompactingHere, planningMode, compactingSummary])
+  }, [messages, showLiveBubble, liveMsgId, isManualCompactingHere, planningMode, compactingSummary])
 
   // getItemKey: привязываем кэш высот к message.id (не к индексу позиции) —
   // иначе при замене массива (compact вставляет divider, окно сдвигается на 1)
@@ -2877,6 +3151,33 @@ const chatId = compactingCurrentChatIdRef.current
     if (rowHeightsRef.current.size > 4000) rowHeightsRef.current.clear()
     return virtualizer.measureElement(el)
   }, [virtualizer])
+
+  // ── Переход к сообщению из навигатора (миникарта/поиск) ───────────────────
+  // Раньше клик по карте делал unpin() + scrollToIndex, и якорь-гард автоскролла
+  // мгновенно возвращал ленту на старое место. useMessageJump проводит прыжок
+  // через режим подавления гарда, доводит позицию по фактическому ряду и
+  // подсвечивает цель; плюс хранит «место чтения» для кнопки «Вернуться».
+  const {
+    jumpToIndex: jumpToMessageIndex,
+    flashId: jumpFlashId,
+    returnTarget: jumpReturnTarget,
+    returnToPrevious: jumpReturnToPrevious,
+  } = useMessageJump({
+    virtualizer,
+    scrollContainerRef,
+    messages: displayMessages,
+    beginJump: beginScrollJump,
+    endJump: endScrollJump,
+    isJumping: isScrollJumping,
+    chatId: currentChatId,
+  })
+
+  // Всего сообщений в чате по БД — чтобы навигатор честно показывал охват
+  // поиска в больших чатах (история грузится страницами).
+  const jumpTotalCount = useMemo(
+    () => chats.find(c => c.id === currentChatId)?.messageCount,
+    [chats, currentChatId]
+  )
 
   // Принудительный перемер смонтированных рядов: дёргает virtualizer.resizeItem
   // с реальной высотой DOM для каждого видимого ряда. Лечит устаревший кэш высот
@@ -3108,6 +3409,7 @@ const chatId = compactingCurrentChatIdRef.current
               )}
               <ChatRemeasureContext.Provider value={requestRemeasure}>
                 <div
+                  ref={chatContentRef}
                   style={{
                     height: virtualizer.getTotalSize(),
                     width: '100%',
@@ -3148,6 +3450,7 @@ const chatId = compactingCurrentChatIdRef.current
                       editorAvailable={!isIncognito}
                       onOrchestrationContinue={handleOrchestrationContinue}
                       orchestrationContinued={continuedMsgIds.has(msg.id)}
+                      flash={jumpFlashId === msg.id}
                     />
                   )
                 })}
@@ -3179,7 +3482,11 @@ const chatId = compactingCurrentChatIdRef.current
             virtualizer={virtualizer}
             messages={displayMessages}
             scrollContainerRef={scrollContainerRef}
-            onJump={unpinAutoscroll}
+            onJumpIndex={jumpToMessageIndex}
+            historyPartial={hasOlderMessages}
+            totalCount={jumpTotalCount}
+            returnLabel={jumpReturnTarget?.label ?? null}
+            onReturn={jumpReturnToPrevious}
           />
 
           <AnimatePresence>
@@ -3217,6 +3524,32 @@ const chatId = compactingCurrentChatIdRef.current
               chatId={currentChatId ?? undefined}
               onSend={handleSend}
               onSteer={steerToContext}
+              aboveInput={compactReminder.visible ? (
+                <CompactReminderCard
+                  tokens={compactReminder.tokens}
+                  limit={compactReminder.limit}
+                  percent={compactReminder.percent}
+                  thresholds={compactReminder.thresholds}
+                  cleanupPreview={cleanupPreview}
+                  autoEnabled={compactReminder.prefs.smartAutoCompact}
+                  smartActive={isSmartCompactingHere}
+                  compacting={isManualCompactingHere}
+                  phase={compactPhaseHere}
+                  canRun={compactReminder.canRun}
+                  blockedReason={compactReminder.blockedReason}
+                  onCompact={() => { void runCompact(undefined, { suggested: true }) }}
+                  onCompactSmart={() => { void runCompact('smart') }}
+                  onCancel={() => cancelCompact(currentChatId)}
+                  onEnableAuto={enableSmartAutoCompact}
+                  onSnooze={compactReminder.snoozeRepeat}
+                  onClose={compactReminder.close}
+                />
+              ) : null}
+              onCompact={() => runCompact(undefined, { suggested: true })}
+              onCompactCancel={() => cancelCompact(currentChatId)}
+              compactActive={isCompactingHere}
+              compactPhase={compactPhaseHere}
+              compactTrigger={compactOpHere?.trigger}
               goal={chatGoal}
               onGoalChange={handleGoalChange}
               disabled={isTyping || runStatusBusy || isCompactingHere || editorMode}
@@ -3245,6 +3578,7 @@ const chatId = compactingCurrentChatIdRef.current
               onBrowserModeChange={handleBrowserModeChange}
               workdir={currentWorkdir}
               compactSessionStats={compactSessionStats}
+              cleanupPreview={cleanupPreview}
               customCommands={customCommands}
               attachments={draftAttachments}
               onAttachmentsChange={handleAttachmentsChange}

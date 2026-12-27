@@ -12,6 +12,9 @@ import { tabActions } from '../../../store/tabs.store'
 import { useIsLightTheme } from '../../../utils/themeBase'
 import FileChip from './FileChip'
 import { useNavStore } from '../../../store/nav.store'
+import ChatMediaCard from '../ChatMedia/ChatMediaCard'
+import { resolveMediaRef } from '../../../utils/mediaViewer'
+import type { PreviewMediaKind } from '../../../../../shared/mediaPreview'
 import './ToolResultRenderer.css'
 
 // ── Утилиты ────────────────────────────────────────────────────────────────
@@ -642,8 +645,12 @@ const FetchPageResult = memo(function FetchPageResult({ content, initialLines }:
 // (там нет полных ToolStep-объектов, только записи трейса).
 interface Props {
   call: Pick<ToolStep, 'toolName'> & Partial<Pick<ToolStep, 'toolArgs'>>
-  result: Pick<ToolStep, 'content'> & Partial<Pick<ToolStep, 'success' | 'diff'>>
+  result: Pick<ToolStep, 'content'> & Partial<Pick<ToolStep, 'success' | 'diff' | 'imageUrl' | 'imagePaths'>>
   mode: ToolOutputMode
+  /** Рабочая директория чата — для резолва относительных путей медиа. */
+  workdir?: string
+  /** Только медиа, без текстового вывода (компактный режим карточки). */
+  hideText?: boolean
 }
 
 // Начальный кап строк: normal — 60 (как раньше), detailed — 500 (раньше было
@@ -656,7 +663,7 @@ const DETAILED_LINES = 500
 // аргументы отдельно не печатаем: команда живёт в шапке единой терминальной
 // карточки (см. TerminalCall), иначе команда дублировалась в двух местах.
 
-const ToolResultRenderer = memo(function ToolResultRenderer({ call, result, mode }: Props) {
+const ToolResultRenderer = memo(function ToolResultRenderer({ call, result, mode, workdir, hideText }: Props) {
   const toolName = call.toolName ?? ''
   const content = result.content ?? ''
   const args = call.toolArgs ?? {}
@@ -721,13 +728,122 @@ const ToolResultRenderer = memo(function ToolResultRenderer({ call, result, mode
               <pre className="trr-error-pre">{content || '(нет деталей ошибки)'}</pre>
             </div>
           )
-          : renderResult(toolName, content, args, initialLines, result.success)}
+          : renderResult(toolName, content, args, initialLines, result.success, { result, workdir, hideText })}
       </div>
     </div>
   )
-}, (prev, next) => prev.call === next.call && prev.result === next.result && prev.mode === next.mode)
+}, (prev, next) => prev.call === next.call && prev.result === next.result && prev.mode === next.mode && prev.workdir === next.workdir && prev.hideText === next.hideText)
 
 export default ToolResultRenderer
+
+// ── Медиа-инструменты: генерация картинок и анализ медиа ───────────────────
+// Внутри раскрытой карточки показываем само медиа (картинка/видео/аудио) —
+// клик открывает его во встроенном просмотрщике правой панели. Тяжёлые
+// элементы монтируются лениво (см. ChatMediaCard/useInViewOnce).
+
+const MEDIA_TOOL_NAMES = new Set(['generate_image', 'analyze_image', 'analyze_video', 'analyze_audio'])
+
+interface ToolMediaItem {
+  src: string
+  kind: PreviewMediaKind
+  name?: string
+  path?: string
+}
+
+function collectToolMedia(
+  toolName: string,
+  content: string,
+  args: Record<string, unknown>,
+  result: Props['result'],
+  workdir?: string,
+): { items: ToolMediaItem[]; text: string } {
+  const items: ToolMediaItem[] = []
+  const seen = new Set<string>()
+
+  const push = (raw: unknown, kindHint?: PreviewMediaKind, fallbackName?: string) => {
+    if (typeof raw !== 'string' || !raw.trim()) return
+    const item = resolveMediaRef(raw, workdir, { kind: kindHint, name: fallbackName })
+    if (!item || seen.has(item.src)) return
+    seen.add(item.src)
+    items.push({ src: item.src, kind: item.kind, name: item.name, path: item.path })
+  }
+
+  // Явные пути из результата (native analyze_image / imageUrl)
+  for (const p of result.imagePaths ?? []) push(p, 'image')
+  if (result.imageUrl) {
+    const isImageTool = toolName === 'generate_image' || toolName === 'analyze_image'
+    push(result.imageUrl, isImageTool ? 'image' : undefined)
+  }
+
+  // Markdown-картинки в тексте вывода (generate_image отдаёт ![Generated Image](...))
+  let text = content
+  const mdImageRe = /!\[([^\]]*)\]\(([^)]+?)(?:\s+"[^"]*")?\)/g
+  text = text.replace(mdImageRe, (_full, alt: string, url: string) => {
+    push(url.trim(), toolName === 'generate_image' ? 'image' : undefined, alt || undefined)
+    return ''
+  })
+
+  // generate_image: строка «Saved to: <path>» (b64-режим gpt-image-*)
+  if (toolName === 'generate_image') {
+    const saved = content.match(/Saved to:\s*([^\r\n]+?\.(?:png|jpe?g|jpeg|webp|gif|bmp|avif))/i)
+    if (saved) push(saved[1].trim(), 'image')
+    text = text.replace(/^Saved to:.*$/gim, '')
+  }
+
+  // Анализ медиа: исходный файл берём из аргументов вызова
+  if (toolName === 'analyze_video' || toolName === 'analyze_audio' || toolName === 'analyze_image') {
+    const p = args.path ?? args.file_path ?? args.filePath
+    const kindHint: PreviewMediaKind =
+      toolName === 'analyze_video' ? 'video' : toolName === 'analyze_audio' ? 'audio' : 'image'
+    push(p, kindHint)
+  }
+
+  text = text.replace(/\n{3,}/g, '\n\n').trim()
+  return { items, text }
+}
+
+const MediaToolResult = memo(function MediaToolResult({
+  toolName, content, args, result, initialLines, workdir, hideText,
+}: {
+  toolName: string
+  content: string
+  args: Record<string, unknown>
+  result: Props['result']
+  initialLines: number
+  workdir?: string
+  hideText?: boolean
+}) {
+  const { items, text } = useMemo(
+    () => collectToolMedia(toolName, content, args, result, workdir),
+    [toolName, content, args, result, workdir],
+  )
+  // Несколько картинок/медиа в одном результате → галерея с навигацией
+  // стрелками в просмотрщике (та же логика, что у markdown-галереи).
+  const gallery = items.length > 1
+    ? items.map(it => ({ src: it.src, kind: it.kind, name: it.name ?? '', path: it.path }))
+    : undefined
+  return (
+    <>
+      {items.length > 0 && (
+        <div className={`trr-media-grid${items.length > 1 ? ' trr-media-grid--multi' : ''}`}>
+          {items.map((item, i) => (
+            <ChatMediaCard
+              key={item.src}
+              src={item.src}
+              kind={item.kind}
+              name={item.name}
+              path={item.path}
+              variant="tool"
+              gallery={gallery}
+              galleryIndex={i}
+            />
+          ))}
+        </div>
+      )}
+      {!hideText && text && <ChunkedPre content={text} initialLines={initialLines} />}
+    </>
+  )
+})
 
 function renderResult(
   toolName: string,
@@ -735,7 +851,21 @@ function renderResult(
   args: Record<string, unknown>,
   initialLines: number,
   success?: boolean,
+  media?: { result: Props['result']; workdir?: string; hideText?: boolean },
 ) {
+  if (media && (MEDIA_TOOL_NAMES.has(toolName) || media.result.imageUrl || media.result.imagePaths?.length)) {
+    return (
+      <MediaToolResult
+        toolName={toolName}
+        content={content}
+        args={args}
+        result={media.result}
+        initialLines={initialLines}
+        workdir={media.workdir}
+        hideText={media.hideText}
+      />
+    )
+  }
   if (toolName === 'manage_chats') {
     const data = tryParseJSON(content) as { chat_id?: string; title?: string; status?: string; content?: string; chats?: Array<{ chat_id: string; title: string; status?: string }> } | null
     const chats = data?.chats ?? (data?.chat_id ? [{ chat_id: data.chat_id, title: data.title ?? 'Открыть чат', status: data.status }] : [])

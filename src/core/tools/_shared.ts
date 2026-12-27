@@ -133,4 +133,6 @@ export interface ToolResult {
   imageParts?: ToolImagePart[]
   /** Absolute image paths persisted instead of base64 for history restoration. */
   imagePaths?: string[]
+  /** Структурированный итог get_diagnostics (статус/покрытие/delta) для UI и сводки задачи. */
+  diagnostic?: import('../../shared/types/diagnostics').DiagnosticReportMeta
 }

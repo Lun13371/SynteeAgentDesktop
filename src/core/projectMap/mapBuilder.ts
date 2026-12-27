@@ -16,7 +16,7 @@ import { createHash } from 'crypto'
 import * as path from 'path'
 import * as os from 'os'
 import { log } from '../logger'
-import { getAllProjects, getProjectById, getProjectByWorkdir } from '../db'
+import { getProjectById, getProjectByWorkdir } from '../db'
 import { sidecarSymbols, type SidecarSymbolsResult } from '../sidecar/sidecarClient'
 import {
   startIndexing, getAllFiles, subscribeFileChanges, isPathIgnored,
@@ -35,7 +35,7 @@ import {
 import {
   syncFileDocs, removeFileDocs, pruneProjectDocs, semanticWorker,
 } from './mapSemantic'
-import { invalidateAnalytics } from './mapAnalytics'
+import { clearAnalyticsCache, invalidateAnalytics } from './mapAnalytics'
 
 /**
  * Языки с реальной поддержкой в sidecar (tree-sitter). Держать в синхроне с
@@ -360,7 +360,7 @@ class ProjectMapManager {
     else this.kick()
   }
 
-  /** Запустить фоновую индексацию всех проектов (активный — первым). */
+  /** Запустить фоновую индексацию. Лениво: на старте — только активный проект. */
   start(): void {
     if (this.running) return
     this.running = true
@@ -375,11 +375,16 @@ class ProjectMapManager {
       this.startupTimer = null
       if (this.stopRequested || !this.running || !this.enabled) return
       try {
-        const projects = getAllProjects()
-        const ordered = this.activeProjectId
-          ? [this.activeProjectId, ...projects.map(p => p.id).filter(id => id !== this.activeProjectId)]
-          : projects.map(p => p.id)
-        for (const id of ordered) this.enqueueIfNeeded(id)
+        // Ленивая индексация: на старте поднимаем ТОЛЬКО активный проект.
+        // Раньше старт ставил в очередь ВСЕ проекты из БД — включая те, что
+        // не открывали месяцами: обход дерева, stat/хеши и парсинг нескольких
+        // репозиториев шли фоном сразу после запуска и конкурировали за
+        // CPU/диск с UI и агентом. Активный проект обычно уже поставлен в
+        // очередь из ChatPage (setActiveProject → ensureProject), остальные
+        // индексируются по открытию/запросу (ensureProject из настроек
+        // проекта, агентских тулов, ProjectMapModal). Ранее собранные карты
+        // остаются в SQLite и работают на чтение как раньше.
+        if (this.activeProjectId) this.enqueueIfNeeded(this.activeProjectId)
         this.kick()
       } catch (e) {
         console.warn('[projectMap] start failed:', e instanceof Error ? e.message : e)
@@ -412,6 +417,9 @@ class ProjectMapManager {
     this.lastEmit.clear()
     for (const unsub of this.reconcileUnsubs.values()) { try { unsub() } catch { /* ignore */ } }
     this.reconcileUnsubs.clear()
+    // Снимки графа (до 20k узлов/120k рёбер каждый) не должны переживать
+    // выключение карты проектов.
+    clearAnalyticsCache()
   }
 
   /** Принудительная полная пересборка карты проекта.

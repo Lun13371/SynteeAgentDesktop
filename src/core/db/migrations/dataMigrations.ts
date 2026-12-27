@@ -41,15 +41,24 @@ export function migrateChatsToProjects(db: Database.Database): void {
  * (fallback на LIKE по content), просто менее точно.
  */
 export function migrateLegacyMemoryToMemoryItems(db: Database.Database): void {
-  // Проверяем, есть ли что мигрировать
-  const legacyExists = db.prepare(
-    `SELECT name FROM sqlite_master WHERE type='table' AND name='memory'`
-  ).get() as { name: string } | undefined
-  if (!legacyExists) return
+  // Раньше читалась только таблица `memory`, тогда как legacy MemoryEngine
+  // писал в `memories` (другая схема колонок: createdAt/updatedAt). Теперь
+  // поддерживаются оба имени и оба варианта имён колонок, поэтому старые
+  // записи «запомни X» реально доезжают до memory_items.
+  const hasTable = (name: string) =>
+    !!db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name = ?`).get(name)
+  const legacyTable = hasTable('memory') ? 'memory' : hasTable('memories') ? 'memories' : null
+  if (!legacyTable) return
+
+  const legacyCols = (db.prepare(`PRAGMA table_info(${legacyTable})`).all() as Array<{ name: string }>).map(c => c.name)
+  const pickCol = (...names: string[]) => names.find(n => legacyCols.includes(n))
+  const createdCol = pickCol('created_at', 'createdAt')
+  const updatedCol = pickCol('updated_at', 'updatedAt')
+  if (!pickCol('value') || !pickCol('key') || !createdCol || !updatedCol) return
 
   const legacyRows = db.prepare(
-    `SELECT id, category, key, value, created_at, updated_at FROM memory`
-  ).all() as Array<{ id: string; category: string; key: string; value: string; created_at: number; updated_at: number }>
+    `SELECT id, category, key, value, ${createdCol} AS created_at, ${updatedCol} AS updated_at FROM ${legacyTable}`
+  ).all() as Array<{ id: string; category: string | null; key: string; value: string; created_at: number; updated_at: number }>
 
   if (legacyRows.length === 0) return
 

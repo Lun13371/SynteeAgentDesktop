@@ -64,10 +64,22 @@ async function buildImageParagraph(block, ctx, stats) {
   if (!w || !h) { w = w || 400; h = h || 300 }
 
   if (stats) stats.images = (stats.images || 0) + 1
+  const index = (stats && stats.images) || 1
+  // docPr: docx сам выдаёт id=1 каждому ImageRun (счётчик живёт внутри
+  // DocProperties), поэтому уникальные id/имя/alt задаём явно. Итоговую
+  // сквозную нумерацию по всему пакету доводит buildDocument.
+  const altText = {
+    id: index,
+    name: String(block.name || ('Рисунок ' + index)),
+    description: String(block.alt || block.descr || block.description || ''),
+    title: String(block.title || ''),
+  }
   return new Paragraph({
     alignment: block.alignment ? alignType(block.alignment) : AlignmentType.CENTER,
     spacing: { before: 120, after: 120 },
-    children: [new ImageRun({ data: buf, type, transformation: { width: Math.round(w), height: Math.round(h) } })],
+    children: [new ImageRun({
+      data: buf, type, transformation: { width: Math.round(w), height: Math.round(h) }, altText,
+    })],
   })
 }
 

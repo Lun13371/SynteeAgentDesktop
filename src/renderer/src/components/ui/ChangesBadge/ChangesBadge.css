@@ -312,9 +312,7 @@
   overflow: hidden;
   /* contain: paint — тот же клип по padding-box, что даёт overflow, картинка
      не меняется. Блик в ::after — 600 % ширины пилюли; containment обрезает
-     его до 129×21. Вклад в загрузку GPU отдельно не измерялся: суммарный
-     эффект группы этих правок оказался в пределах шума (см. комментарий на
-     .tc2-border-arc в ToolChain.css) — правка про память под слои, не про GPU. */
+     его до 129×21. */
   contain: paint;
 }
 
@@ -342,7 +340,7 @@
     0 0 18px color-mix(in srgb, #4ade80 45%, transparent),
     0 0 36px color-mix(in srgb, #4ade80 20%, transparent);
   pointer-events: none;
-  animation: changes-badge-glow-pulse 2s ease-in-out infinite;
+  animation: changes-badge-glow-pulse 2s steps(16) infinite;
 }
 
 @keyframes changes-badge-glow-pulse {
@@ -375,7 +373,7 @@
   background-repeat: repeat;
   pointer-events: none;
   will-change: transform;
-  animation: changes-badge-shimmer-x 2.5s ease-in-out infinite;
+  animation: changes-badge-shimmer-x 2.5s steps(50) infinite;
 }
 
 @keyframes changes-badge-shimmer-x {

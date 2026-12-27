@@ -46,6 +46,7 @@ function parseHlintJson(stdout: string): DiagnosticEntry[] {
 
 export const haskellProvider: DiagnosticProvider = {
   name: 'haskell',
+  executesProjectCode: true,
 
   detect(dir) {
     return hasAnyMarker(dir, ['.cabal', 'stack.yaml', 'Setup.hs', 'flake.nix', 'hie.yaml'])

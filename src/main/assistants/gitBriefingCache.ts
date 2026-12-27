@@ -129,11 +129,16 @@ function runGit(workdir: string, args: string[]): Promise<string> {
 /** Тот же формат, что раньше собирал Agent.computeContinuity. */
 function formatContinuity(logOut: string, statusOut: string): string {
   const parts: string[] = []
-  if (logOut) parts.push(`Последние коммиты: ${logOut.split('\n').join('; ').slice(0, 220)}`)
+  if (logOut) parts.push(`Последние коммиты: ${logOut.split('\n').filter(Boolean).join('; ').slice(0, 320)}`)
   if (statusOut) {
-    const lines = statusOut.split('\n')
-    const files = lines.slice(0, 8).map(l => l.slice(3).trim()).join(', ')
-    parts.push(`Не закоммичено (${lines.length}): ${files.slice(0, 180)}`)
+    // statusOut — сырой вывод `git status --porcelain`: 2 символа статуса +
+    // пробел + путь. Раньше вызывающий делал trim() и у первой строки
+    // исчезал пробел → slice(3) отрезал первую букву пути («rc/core/...»).
+    const lines = statusOut.split('\n').filter(l => l.length >= 4)
+    if (lines.length > 0) {
+      const files = lines.slice(0, 12).map(l => l.slice(3).trim()).join(', ')
+      parts.push(`Не закоммичено (${lines.length}): ${files.slice(0, 400)}`)
+    }
   }
   return parts.join('\n')
 }
@@ -252,7 +257,9 @@ export async function getBriefingContinuity(
       runGit(key, ['log', '-3', '--pretty=format:%h %s']),
       runGit(key, ['status', '--porcelain']),
     ])
-    const status = statusOut.trim()
+    // НЕ trim(): trim снимает ведущий пробел первой строки porcelain-статуса
+    // (строка вида " M src/...") и slice(3) затем съедает первую букву пути.
+    const status = statusOut.replace(/\r\n/g, '\n').replace(/\n+$/, '')
     const text = formatContinuity(logOut.trim(), status)
     entries.set(key, {
       text,

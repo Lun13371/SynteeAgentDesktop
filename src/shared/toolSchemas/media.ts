@@ -4,7 +4,7 @@ export const MEDIA_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'analyze_video',
-      description: 'Analyze local video using the current chat model when its native media transport is supported; otherwise uses the auxiliary video assignment. Returns text, not native video context in the chat. Requires Gemini at the official Google endpoint. MP4/MOV/WebM/MPEG, maximum 14 MiB. No hosting, conversion or time-range extraction; unsupported proxies fail closed.',
+      description: 'Analyse a local video and return text (not native video context). Uses the current chat model when its transport supports video (official Google Gemini, or an OpenAI-compatible /chat/completions endpoint such as Syntee-Gateway whose model declares video input), otherwise the assigned video model. MP4/MOV/WebM/MPEG; inline size limit is 14 MiB via Gemini and 100 MiB via an OpenAI-compatible endpoint. No hosting, conversion or time-range extraction.',
       parameters: {
         type: 'object',
         properties: {
@@ -19,13 +19,13 @@ export const MEDIA_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'analyze_audio',
-      description: 'Analyze or transcribe local audio using the current chat model when its native media transport is supported; otherwise uses the auxiliary audio assignment. Returns text, not native audio context in the chat. Official Gemini supports WAV/MP3/FLAC/OGG/AAC/AIFF; supported official OpenAI audio-chat models accept WAV/MP3. Maximum 14 MiB; no hosting or conversion. Unsupported proxies fail closed.',
+      description: 'Analyse or transcribe local audio and return text. Official Gemini accepts WAV/MP3/FLAC/OGG/AAC/AIFF, OpenAI audio-chat models and OpenAI-compatible endpoints (e.g. Syntee-Gateway) accept WAV/MP3. Inline size limit is 14 MiB via Gemini/OpenAI and 25 MiB via an OpenAI-compatible endpoint; no hosting or conversion.',
       parameters: {
         type: 'object',
         properties: {
           path: { type: 'string', description: 'Local audio path, absolute or relative to the working directory.' },
           question: { type: 'string', description: 'Optional question or transcription instructions.' },
-          task: { type: 'string', enum: ['analyze', 'transcribe'], description: 'Default analyze. Transcribe requests faithful original-language speech transcription from the assigned audio model.' },
+          task: { type: 'string', enum: ['analyze', 'transcribe'], description: 'analyze (default) or transcribe verbatim in the original language.' },
         },
         required: ['path'],
       },

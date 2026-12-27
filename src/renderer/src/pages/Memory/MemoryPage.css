@@ -875,3 +875,52 @@
   .memory-cat-btn:hover { transform: none; }
   .memory-item:hover { transform: none; }
 }
+
+/* ── Скоуп «только этот проект» ─────────────────────────────────────────
+   Приходит из сайдбара: клик по иконке памяти проекта открывает страницу
+   с уже выбранным проектом. Полоса показывает, что список отфильтрован,
+   и даёт выход обратно ко всей памяти. */
+.memory-project-scope {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--overlay-2);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.memory-project-scope-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.memory-project-scope-label strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.memory-project-scope-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.memory-project-scope-clear:hover {
+  background: var(--overlay-4);
+  color: var(--text-primary);
+}

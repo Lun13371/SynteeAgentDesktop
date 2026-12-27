@@ -3,6 +3,7 @@ import type Store from 'electron-store'
 import { join } from 'path'
 import { loadAllSkills, scanSkillDirectory, tagProjectSkills } from './skillLoader'
 import { isSkillInFolder, skillFolderKey } from '../../shared/skillsTree'
+import { isModelInvocable, isUserInvocable } from '../../shared/skillInvocation'
 import type { Skill, SkillState, ExtensionScope, SkillFolderUpdate, SkillSource } from '../../shared/types'
 
 type StateMap = Record<string, Partial<SkillState>>
@@ -15,20 +16,27 @@ export class SkillManager {
     this.globalSkills = null
   }
 
-  autoEnableProjectSkills(projectId: string, workdir: string): boolean {
+  /**
+   * Регистрирует новые проектные скиллы в состоянии. enabledFor решает,
+   * включать ли конкретный новый скилл (политика доверия проекта может
+   * запретить автоматическое включение новых источников → скилл получит
+   * state enabled:false и будет ждать явного включения пользователем).
+   * Возвращает id скиллов, для которых состояние было создано впервые.
+   */
+  autoEnableProjectSkills(projectId: string, workdir: string, enabledFor: (skill: Skill) => boolean = () => true): string[] {
     this.invalidate()
     const skills = this.loadSkills(workdir, projectId).filter(s => s.source === 'project')
     const stateMap = this.readStates()
     const folderStates = this.readFolderStates()
-    let changed = false
+    const fresh: string[] = []
     for (const skill of skills) {
       // A disabled/enabled folder is an explicit choice, not a new skill to auto-enable.
       if (stateMap[skill.id] || this.folderRules(skill.id, skill.source, folderStates).length) continue
-      stateMap[skill.id] = { enabled: true, scope: { type: 'projects', projectIds: [projectId] } }
-      changed = true
+      stateMap[skill.id] = { enabled: enabledFor(skill), scope: { type: 'projects', projectIds: [projectId] } }
+      fresh.push(skill.id)
     }
-    if (changed) this.store.set('skillsState', stateMap)
-    return changed
+    if (fresh.length > 0) this.store.set('skillsState', stateMap)
+    return fresh
   }
 
   loadSkills(projectWorkdir?: string, projectId?: string): Skill[] {
@@ -104,6 +112,7 @@ export class SkillManager {
     const patch: Partial<SkillState> = {}
     if (typeof update.patch.enabled === 'boolean') patch.enabled = update.patch.enabled
     if (update.patch.scope) patch.scope = update.patch.scope
+    if (update.patch.invocation) patch.invocation = update.patch.invocation
     if (!Object.keys(patch).length) return
     const skills = this.loadSkills(projectWorkdir, update.projectId)
     const candidates = skills.filter(s => s.source === update.source &&
@@ -146,8 +155,17 @@ export class SkillManager {
     if (opts.isIncognito) return []
     return this.loadSkills(opts.projectWorkdir, opts.projectId).filter(skill => {
       const state = this.getState(skill.id, skill.source)
-      return state.enabled && this.scopeApplies(state.scope, opts.projectId)
+      // manual-only skills (disable-model-invocation) stay out of the prompt.
+      return state.enabled && this.scopeApplies(state.scope, opts.projectId) && isModelInvocable(skill, state)
     })
+  }
+
+  /** Скиллы, доступные пользователю как слеш-команды (включены, в области, user-invocable). */
+  getUserInvocableSkills(opts: { projectWorkdir?: string; projectId?: string; isIncognito?: boolean } = {}): Array<Skill & { state: SkillState }> {
+    if (opts.isIncognito) return []
+    return this.loadSkills(opts.projectWorkdir, opts.projectId)
+      .map(skill => ({ ...skill, state: this.getState(skill.id, skill.source) }))
+      .filter(row => row.state.enabled && this.scopeApplies(row.state.scope, opts.projectId) && isUserInvocable(row, row.state))
   }
 
   getAllWithState(opts: { projectWorkdir?: string; projectId?: string } = {}): Array<Skill & { state: SkillState }> {

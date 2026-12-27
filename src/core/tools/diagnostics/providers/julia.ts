@@ -46,6 +46,7 @@ function parseJuliaSyntax(output: string): DiagnosticEntry[] {
 
 export const juliaProvider: DiagnosticProvider = {
   name: 'julia',
+  executesProjectCode: true,
 
   detect(dir) {
     return hasAnyMarker(dir, ['Project.toml', 'Manifest.toml']) ||

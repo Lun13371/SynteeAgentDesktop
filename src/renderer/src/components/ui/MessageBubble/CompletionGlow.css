@@ -1,0 +1,19 @@
+.completion-glow {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  border-radius: inherit;
+  pointer-events: none;
+  user-select: none;
+  z-index: 1;
+}
+
+.completion-glow__canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .completion-glow { display: none; }
+}

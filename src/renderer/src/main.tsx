@@ -1,8 +1,10 @@
-import React, { Component, type ErrorInfo, type ReactNode } from 'react'
+import React, { Component, lazy, Suspense, type ErrorInfo, type ReactNode } from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App'
 import logoUrl from './assets/syntee-logo.svg'
 import TrayMenuApp from './pages/TrayMenu/TrayMenuApp'
+import NotificationPage from './pages/Notifications/NotificationPage'
+import BootScreen from './components/ui/BootScreen/BootScreen'
 import './styles/fonts.css'
 import './styles/globals.css'
 import '@xterm/xterm/css/xterm.css'
@@ -19,6 +21,49 @@ declare global {
 // chat preload в этом окне (это frameless-меню, ему нужен только UI).
 function isTrayMenuRoute(): boolean {
   return window.location.hash.replace('#/', '') === 'tray-menu'
+}
+
+/**
+ * Вспомогательные окна (overlay, голос, spotlight, уведомления) — тоже
+ * отдельные лёгкие точки входа: монтируем ТОЛЬКО их страницу, минуя App.
+ *
+ * Раньше они рендерили тот же App, что и главное окно, и до early-return по
+ * route успевали выполнить ВСЕ его хуки: проверку авторизации, загрузку
+ * чатов/проектов/последних 50 сообщений, восстановление файловых вкладок,
+ * gateway polling, messenger WS, подписки расширений. Каждое вспомогательное
+ * окно держало полный набор данных в памяти ради одного экрана. Причём окна
+ * после закрытия лишь скрываются — эти данные оставались занятыми до выхода
+ * из приложения.
+ */
+function getAuxRoute(): 'overlay' | 'voice' | 'spotlight' | null {
+  const hash = window.location.hash.replace('#/', '')
+  if (hash === 'overlay' || hash === 'voice' || hash === 'spotlight') return hash
+  return null
+}
+
+function isNotificationRoute(): boolean {
+  return window.location.hash.replace('#/', '') === 'notifications'
+}
+
+const AuxPage = (() => {
+  const route = getAuxRoute()
+  if (route === 'overlay') return lazy(() => import('./pages/Overlay/OverlayPage'))
+  if (route === 'voice') return lazy(() => import('./pages/Voice/VoicePage'))
+  if (route === 'spotlight') return lazy(() => import('./pages/Spotlight/SpotlightPage'))
+  return null
+})()
+
+function rootContent(): ReactNode {
+  if (isTrayMenuRoute()) return <TrayMenuApp />
+  if (isNotificationRoute()) return <NotificationPage />
+  if (AuxPage) {
+    return (
+      <Suspense fallback={<BootScreen status="Загрузка…" />}>
+        <AuxPage />
+      </Suspense>
+    )
+  }
+  return <App />
 }
 
 /**
@@ -152,7 +197,7 @@ document.addEventListener('drop', (e) => e.preventDefault())
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <RootErrorBoundary>
-      {isTrayMenuRoute() ? <TrayMenuApp /> : <App />}
+      {rootContent()}
     </RootErrorBoundary>
   </React.StrictMode>
 )

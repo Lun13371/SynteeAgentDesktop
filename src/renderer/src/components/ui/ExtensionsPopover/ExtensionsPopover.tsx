@@ -157,6 +157,12 @@ export default function ExtensionsPopover({ open, projectId, onClose, onInstalle
     // со статусом 'connecting' и живым таймером. Может закрыть сам.
   }
 
+  const handleSkillInstalledDirect = (_packageName: string) => {
+    setPendingInstall(null)
+    // Popover остаётся открытым: список скиллов уже перечитан, новый пакет
+    // виден в дереве, а его команда — в меню «/».
+  }
+
   return createPortal(
     <>
     <AnimatePresence>
@@ -299,6 +305,7 @@ export default function ExtensionsPopover({ open, projectId, onClose, onInstalle
         onCancel={() => setPendingInstall(null)}
         onInstalled={handleInstalled}
         onMcpInstalledDirect={handleMcpInstalledDirect}
+        onSkillInstalledDirect={handleSkillInstalledDirect}
       />
     )}
     </>,
@@ -314,7 +321,7 @@ function SkillsTab({ projectId, projects, onInstallRequest, onInstalled }: { pro
   const setView = useExtensionsStore(s => s.setSkillsCatalogView)
 
   if (view === 'catalog') {
-    return <SkillsCatalog onBack={() => setView('installed')} onInstallRequest={onInstallRequest} />
+    return <SkillsCatalog onBack={() => setView('installed')} onInstallRequest={onInstallRequest} projectId={projectId} projects={projects} />
   }
   if (view === 'detail') {
     return <SkillsDetail onBack={() => setView('catalog')} onInstallRequest={onInstallRequest} />
@@ -1698,53 +1705,208 @@ function CuratedSkillsGrid({ onInstall }: { onInstall: (repo: CuratedSkillRepo) 
   )
 }
 
-function UrlInstallBox({ onInstalled }: { onInstalled: (count: number) => void }): JSX.Element {
-  const [url, setUrl] = useState('')
-  const [installing, setInstalling] = useState(false)
-  const [error, setError] = useState('')
+interface SkillInspectResult {
+  ok: boolean
+  canceled?: boolean
+  error?: string
+  stagingId?: string
+  packageName?: string
+  summary?: {
+    packageName: string
+    skills: Array<{ name: string; description: string }>
+    commands: string[]
+    scripts: number
+    references: number
+    totalFiles: number
+    sizeBytes: number
+  }
+}
 
-  const install = async () => {
-    if (!url.trim()) return
-    setError('')
-    setInstalling(true)
+/**
+ * «Добавить скилл»: URL / архив / папка → предпросмотр → установка.
+ * Приложение само скачивает и раскладывает пакет в папку с его именем
+ * (без агента и без расхода токенов). Перед установкой видно, сколько
+ * скиллов и команд найдено и куда будет положен пакет.
+ */
+function AddSkillBox({ projectId, projects, onInstalled }: {
+  projectId?: string
+  projects: Project[]
+  onInstalled: (message: string) => void
+}): JSX.Element {
+  const [mode, setMode] = useState<'url' | 'archive' | 'folder'>('url')
+  const [url, setUrl] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [preview, setPreview] = useState<SkillInspectResult | null>(null)
+  const [packageName, setPackageName] = useState('')
+  const [scopeId, setScopeId] = useState<string>(projectId ?? 'global')
+  const [overwrite, setOverwrite] = useState(false)
+
+  const reset = () => { setPreview(null); setError('') }
+
+  const applyPreview = (res: SkillInspectResult) => {
+    if (res.canceled) return
+    if (!res.ok || !res.stagingId || !res.summary) {
+      setError(res.error || 'Не удалось прочитать источник')
+      return
+    }
+    setPreview(res)
+    setPackageName(res.packageName || res.summary.packageName)
+  }
+
+  const inspectUrl = async () => {
+    if (!url.trim() || busy) return
+    setBusy(true); setError(''); setPreview(null)
     try {
-      const result = await window.syntee.skills.installFromUrl({
-        url: url.trim(),
-        scope: 'global',
-      }) as { ok: boolean; installed: number; error?: string }
-      if (!result.ok) {
-        setError(result.error || 'Не удалось установить')
-      } else {
-        setUrl('')
-        onInstalled(result.installed)
-      }
+      const res = await window.syntee.skills.inspectInstall({ url: url.trim() }) as SkillInspectResult
+      applyPreview(res)
     } catch (e) {
       setError((e as Error).message)
     } finally {
-      setInstalling(false)
+      setBusy(false)
+    }
+  }
+
+  const inspectDisk = async (kind: 'folder' | 'archive') => {
+    if (busy) return
+    setBusy(true); setError(''); setPreview(null)
+    try {
+      const res = await window.syntee.skills.inspectInstallFromDisk({ mode: kind }) as SkillInspectResult
+      applyPreview(res)
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const cancelPreview = () => {
+    if (preview?.stagingId) void window.syntee.skills.cancelStaged({ stagingId: preview.stagingId })
+    reset()
+  }
+
+  const install = async () => {
+    if (!preview?.stagingId || busy) return
+    setBusy(true); setError('')
+    try {
+      const project = projects.find(p => p.id === scopeId)
+      const scope = scopeId === 'global' || !project ? ('global' as const) : { workdir: project.workdir }
+      const result = await window.syntee.skills.installStaged({
+        stagingId: preview.stagingId,
+        packageName: packageName.trim() || preview.packageName,
+        scope,
+        overwrite,
+      }) as { ok: boolean; installed: number; packageName?: string; commands?: string[]; error?: string }
+      if (!result.ok) {
+        setError(result.error || 'Не удалось установить')
+        return
+      }
+      reset()
+      setUrl('')
+      setOverwrite(false)
+      onInstalled(`Установлено скиллов: ${result.installed}${result.commands?.length ? `, команд: ${result.commands.length}` : ''} → папка «${result.packageName}»`)
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setBusy(false)
     }
   }
 
   return (
     <div className="ext-url-install">
-      <div className="ext-detail-section-title">Установить по URL (глобально)</div>
-      <div className="ext-form-row">
-        <input
-          className="ext-form-input"
-          value={url}
-          onChange={e => setUrl(e.target.value)}
-          placeholder="https://github.com/user/repo или прямая ссылка на .md-файл"
-          disabled={installing}
-        />
-        <button
-          className="ext-action-btn ext-action-btn--primary"
-          onClick={install}
-          disabled={installing || !url.trim()}
-        >
-          {installing ? 'Установка…' : 'Установить'}
-        </button>
+      <div className="ext-detail-section-title">Добавить скилл — пакет получит свою папку</div>
+      <div className="ext-add-tabs" role="tablist" aria-label="Источник скилла">
+        {([
+          { key: 'url' as const, label: 'URL', icon: 'link' },
+          { key: 'archive' as const, label: 'Архив .zip / .skill', icon: 'archive' },
+          { key: 'folder' as const, label: 'Папка', icon: 'folder' },
+        ]).map(item => (
+          <button
+            key={item.key}
+            role="tab"
+            aria-selected={mode === item.key}
+            className={`ext-add-tab${mode === item.key ? ' ext-add-tab--active' : ''}`}
+            onClick={() => { reset(); setMode(item.key) }}
+            disabled={busy}
+          >
+            <AppIcon name={item.icon as Parameters<typeof AppIcon>[0]['name']} size="xs" />
+            {item.label}
+          </button>
+        ))}
       </div>
+      {mode === 'url' ? (
+        <div className="ext-form-row">
+          <input
+            className="ext-form-input"
+            value={url}
+            onChange={e => setUrl(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter') void inspectUrl() }}
+            placeholder="GitHub-репозиторий, .zip/.skill или прямая ссылка на .md"
+            disabled={busy}
+          />
+          <button className="ext-action-btn ext-action-btn--primary" onClick={inspectUrl} disabled={busy || !url.trim()}>
+            {busy ? 'Проверка…' : 'Проверить'}
+          </button>
+        </div>
+      ) : (
+        <div className="ext-form-row">
+          <span className="ext-form-label">{mode === 'archive' ? 'Архив скилла (.zip, .skill)' : 'Папка с пакетом'}</span>
+          <button className="ext-action-btn" onClick={() => inspectDisk(mode)} disabled={busy}>
+            <AppIcon name={mode === 'archive' ? 'archive' : 'folder'} size="xs" />
+            {busy ? 'Чтение…' : 'Выбрать…'}
+          </button>
+        </div>
+      )}
       {error && <div className="ext-scope-error">{error}</div>}
+      {preview?.summary && preview.stagingId && (
+        <div className="ext-add-preview">
+          <div className="ext-add-preview-stats">
+            <span>{preview.summary.skills.length} скиллов</span>
+            <span>{preview.summary.commands.length} команд</span>
+            <span>{preview.summary.scripts} скриптов</span>
+            <span>{preview.summary.references} .md</span>
+            <span>{Math.max(1, Math.round(preview.summary.sizeBytes / 1024))} КБ</span>
+          </div>
+          {preview.summary.skills.length > 0 && (
+            <ul className="ext-add-preview-list">
+              {preview.summary.skills.slice(0, 8).map(skill => (
+                <li key={skill.name}><b>{skill.name}</b>{skill.description ? ` — ${skill.description.slice(0, 100)}` : ''}</li>
+              ))}
+              {preview.summary.skills.length > 8 && <li>…ещё {preview.summary.skills.length - 8}</li>}
+            </ul>
+          )}
+          {preview.summary.commands.length > 0 && (
+            <div className="ext-add-preview-commands">
+              Команды: {preview.summary.commands.slice(0, 6).map(cmd => cmd.split('/').pop()?.replace(/\.(md|toml)$/i, '')).join(', ')}
+              {preview.summary.commands.length > 6 ? ' …' : ''}
+            </div>
+          )}
+          <div className="ext-form-row">
+            <span className="ext-form-label">Папка пакета</span>
+            <input className="ext-form-input" value={packageName} onChange={e => setPackageName(e.target.value)} disabled={busy} />
+          </div>
+          <div className="ext-add-scope">
+            <label className="ext-add-radio">
+              <input type="radio" checked={scopeId === 'global'} onChange={() => setScopeId('global')} /> Глобально
+            </label>
+            {projects.map(project => (
+              <label key={project.id} className="ext-add-radio" title={project.workdir}>
+                <input type="radio" checked={scopeId === project.id} onChange={() => setScopeId(project.id)} /> {project.name}
+              </label>
+            ))}
+          </div>
+          <label className="ext-add-radio">
+            <input type="checkbox" checked={overwrite} onChange={e => setOverwrite(e.target.checked)} />
+            {' '}Перезаписать, если пакет уже установлен
+          </label>
+          <div className="ext-form-actions">
+            <button className="ext-action-btn" onClick={cancelPreview} disabled={busy}>Отмена</button>
+            <button className="ext-action-btn ext-action-btn--primary" onClick={install} disabled={busy || !packageName.trim()}>
+              {busy ? 'Установка…' : 'Установить'}
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
@@ -1752,9 +1914,13 @@ function UrlInstallBox({ onInstalled }: { onInstalled: (count: number) => void }
 function SkillsCatalog({
   onBack,
   onInstallRequest,
+  projectId,
+  projects,
 }: {
   onBack: () => void
   onInstallRequest: (skill: MarketplaceSkill) => void
+  projectId?: string
+  projects: Project[]
 }): JSX.Element {
   const [query, setQuery] = useState('')
   const [urlMsg, setUrlMsg] = useState('')
@@ -1793,10 +1959,11 @@ function SkillsCatalog({
     onInstallRequest(fakeSkill)
   }
 
-  const handleUrlInstalled = async (count: number) => {
-    setUrlMsg(`Установлено скиллов: ${count}`)
+  const handleUrlInstalled = async (message: string) => {
+    setUrlMsg(message)
     await reloadSkills()
-    setTimeout(() => setUrlMsg(''), 3000)
+    try { await window.syntee.commands.reload() } catch { /* ok */ }
+    setTimeout(() => setUrlMsg(''), 4000)
   }
 
   // Remote поиск — ТОЛЬКО по кнопке
@@ -1835,8 +2002,8 @@ function SkillsCatalog({
         )}
       </div>
 
-      {/* URL-установка — всегда видна */}
-      <UrlInstallBox onInstalled={handleUrlInstalled} />
+      {/* Установка без агента: URL / архив / папка + предпросмотр */}
+      <AddSkillBox projectId={projectId} projects={projects} onInstalled={handleUrlInstalled} />
       {urlMsg && <div className="ext-scope-success">{urlMsg}</div>}
 
       {/* Локальные результаты (мгновенно) */}
@@ -2019,6 +2186,7 @@ function ScopeDialog({
   onCancel,
   onInstalled,
   onMcpInstalledDirect,
+  onSkillInstalledDirect,
 }: {
   pending: PendingInstall
   currentProjectId?: string
@@ -2026,6 +2194,8 @@ function ScopeDialog({
   onInstalled: (chatId: string, projectId: string | undefined, userMsg: Message) => void
   /** Прямая установка MCP (без агента) — сервер уже записан и подключается. */
   onMcpInstalledDirect?: (serverName: string) => void
+  /** Прямая установка скилла (без агента) — пакет уже лежит в своей папке. */
+  onSkillInstalledDirect?: (packageName: string) => void
 }): JSX.Element {
   const [projects, setProjects] = useState<Project[]>([])
   const [target, setTarget] = useState<InstallTarget>(currentProjectId ? { type: 'project', projectId: currentProjectId, workdir: '' } : { type: 'global' })
@@ -2177,6 +2347,24 @@ function ScopeDialog({
         await useExtensionsStore.getState().loadMcpServers()
         onMcpInstalledDirect?.(result.serverName)
         return
+      }
+
+      // ── Skills: прямая установка (без агента) ──
+      // Репозиторий целиком раскладывается в <skills>/<имя-репозитория>/ с
+      // сохранением структуры (skills/, commands/, scripts/). Если прямая
+      // установка не удалась — запасной путь через агента.
+      if (pending.kind === 'skill') {
+        const direct = await window.syntee.skills.installFromUrl({
+          url: pending.skill.htmlUrl,
+          scope,
+        }) as { ok: boolean; installed: number; packageName?: string; commands?: string[]; error?: string }
+        if (direct.ok) {
+          await useExtensionsStore.getState().reloadSkills(projectId)
+          try { await window.syntee.commands.reload() } catch { /* ok */ }
+          onSkillInstalledDirect?.(direct.packageName ?? pending.skill.name)
+          return
+        }
+        setError(`Прямая установка не удалась (${direct.error ?? 'неизвестная ошибка'}). Устанавливаю через агента…`)
       }
 
       // ── Skills: установка через агента (нужен git clone) ──

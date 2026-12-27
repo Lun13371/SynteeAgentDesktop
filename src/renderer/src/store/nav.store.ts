@@ -15,6 +15,14 @@ interface NavStore extends Navigation {
   toggleMainPage: (p: MainPage) => void
   openSettings: (section?: SettingsSection) => void
   setSettingsSection: (section: SettingsSection) => void
+  /**
+   * Одноразовый сигнал для страницы памяти: с каким проектом её открыли
+   * (клик по иконке памяти в сайдбаре). MemoryPage забирает значение через
+   * consumeMemoryProject() и дальше живёт своей жизнью.
+   */
+  memoryProjectId: string | null
+  openMemory: (projectId?: string | null) => void
+  consumeMemoryProject: () => string | null
   goBack: () => boolean
   goForward: () => boolean
   canGoBack: () => boolean
@@ -55,9 +63,19 @@ export const useNavStore = create<NavStore>((set, get) => {
     settingsSection: 'general',
     history: ['chat'],
     historyIndex: 0,
+    memoryProjectId: null,
     setMainPage: (p) => push(p),
     toggleMainPage: (p) => push(latest().mainPage === p ? 'chat' : p),
     openSettings: (section) => push('settings', section ?? 'general'),
+    openMemory: (projectId) => {
+      set({ memoryProjectId: projectId ?? null })
+      push('memory')
+    },
+    consumeMemoryProject: () => {
+      const id = get().memoryProjectId
+      if (id) set({ memoryProjectId: null })
+      return id
+    },
     setSettingsSection: (section) => {
       if (requested) requested.settingsSection = section
       set({ settingsSection: section })

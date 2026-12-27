@@ -65,6 +65,7 @@ const GROUP_OVERRIDES: Record<string, string> = {
 const LABEL_OVERRIDES: Record<string, string> = {
   execute_code: 'Скрипт вместо серии вызовов (Code Mode)',
   manage_dots: 'Фоновые агенты Dots',
+  read_chat: 'Чтение прикреплённого чата (только когда чат прикреплён к запросу)',
 }
 
 export interface ToolEntry { name: string; label: string }

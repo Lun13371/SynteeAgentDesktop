@@ -67,6 +67,8 @@ export default defineConfig({
           index: resolve('src/main/index.ts'),
           'ai-worker': resolve('src/main/workers/ai-worker.ts'),
           'whisper-worker': resolve('src/main/workers/whisper-worker.ts'),
+          'gigaam-worker': resolve('src/main/workers/gigaam-worker.ts'),
+          'vad-worker': resolve('src/main/workers/vad-worker.ts'),
           'plugin-host': resolve('src/core/plugins/pluginHost.ts'),
         },
         external: ['better-sqlite3', '@huggingface/transformers', 'onnxruntime-node'],

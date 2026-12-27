@@ -6,6 +6,7 @@ import type { Message, Attachment, ToolOutputMode, ReplyTarget } from '../../../
 import type { SlashCommand } from '../../../../../shared/slashCommands'
 import { initChatSend, hydrateFromMain, enqueuePendingUserMsg } from '../../../hooks/useChatRunSubscription'
 import { useChatAutoscroll } from '../../../hooks/useChatAutoscroll'
+import { useMessageJump } from '../../../hooks/useMessageJump'
 import { useBackgroundLoadFullChat } from '../../../hooks/useBackgroundLoadFullChat'
 import { useContextCounter } from '../../../hooks/useContextCounter'
 import { useChatEditor } from '../../../hooks/useChatEditor'
@@ -18,7 +19,7 @@ import Logo from '../Logo/Logo'
 import { useChatStore, EMPTY_LIVE, selectIsLargeChat } from '../../../store/chat.store'
 import { computeLiveChanges } from '../../../utils/changes'
 import { playDoneSound } from '../../../utils/sounds'
-import { parseSlashCommandWithCustom } from '../../../../../shared/slashCommands'
+import { parseSlashCommandWithCustom, resolveCommandPrompt, hydrateCommands } from '../../../../../shared/slashCommands'
 // Общие классы чата (chat-main/chat-messages/chat-skeleton/chat-empty-state/
 // chat-scroll-down-btn/chat-older-spin). ChatPage keep-alive и тоже импортирует
 // этот CSS — Vite дедуплицирует, двойной загрузки нет.
@@ -55,18 +56,21 @@ interface VirtualMessageItemProps {
   rateLimitSec?: number
   shouldAnimate: boolean
   editorAvailable?: boolean
+  /** Подсветка сообщения после перехода из навигатора (миникарта). */
+  flash?: boolean
 }
 
 const VirtualMessageItem = memo(function VirtualMessageItem({
   msg, vItemStart, vItemIndex, measureRef, toolOutputMode,
   onPin, onCopy, onReply, onRewind, liveThinking,
-  isStreaming, isWaiting, rateLimitSec, shouldAnimate, editorAvailable,
+  isStreaming, isWaiting, rateLimitSec, shouldAnimate, editorAvailable, flash,
 }: VirtualMessageItemProps) {
   return (
     <div
       data-index={vItemIndex}
       data-msg-id={msg.id}
       ref={measureRef}
+      className={flash ? 'chat-msg-flash' : undefined}
       style={{ ...itemStyle, transform: `translateY(${vItemStart}px)` }}
     >
       <MessageBubble
@@ -99,7 +103,8 @@ const VirtualMessageItem = memo(function VirtualMessageItem({
   prev.isWaiting === next.isWaiting &&
   prev.rateLimitSec === next.rateLimitSec &&
   prev.shouldAnimate === next.shouldAnimate &&
-  prev.editorAvailable === next.editorAvailable
+  prev.editorAvailable === next.editorAvailable &&
+  prev.flash === next.flash
 )
 
 // ── SplitChatPane — второй параллельный чат (сплит-панель) ──────────────────
@@ -218,6 +223,9 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
   const [customCommands, setCustomCommands] = useState<SlashCommand[]>([])
 
   const scrollContainerRef = useRef<HTMLDivElement>(null)
+  // Контент ленты (высота virtualizer.getTotalSize()) — Smart Scroll следит
+  // за его ростом/сжатием через ResizeObserver.
+  const chatContentRef = useRef<HTMLDivElement>(null)
   const chatInputWrapRef = useRef<HTMLDivElement>(null)
 
   // ── Загрузка модели / reasoning при монтировании ──
@@ -255,13 +263,26 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
     return () => { cancelled = true }
   }, [])
 
+  // Скиллы/плагины изменились — перечитываем команды (включая /-команды скиллов).
+  useEffect(() => {
+    const reload = () => {
+      window.syntee.commands.list({ projectWorkdir: currentWorkdir })
+        .then((cmds: unknown) => setCustomCommands(hydrateCommands(cmds as SlashCommand[])))
+        .catch(() => {})
+    }
+    const offSkills = window.syntee.on('skills:updated', reload)
+    const offPlugins = window.syntee.on('plugins:changed', reload)
+    return () => { offSkills?.(); offPlugins?.() }
+  }, [currentWorkdir])
+
   // Загрузка кастомных команд и modes/draft для этого chatId
   useEffect(() => {
     let cancelled = false
     ;(async () => {
       try {
         const cmds = await window.syntee.commands.list({ projectWorkdir: currentWorkdir }) as SlashCommand[]
-        if (!cancelled) setCustomCommands(cmds)
+        // IPC не переносит функцию systemPrompt — восстанавливаем из шаблона.
+        if (!cancelled) setCustomCommands(hydrateCommands(cmds))
       } catch { /* ok */ }
       if (!chat || isIncognito) {
         setDraft('')
@@ -377,7 +398,9 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
   const {
     showScrollDownBtn,
     pin: pinAutoscroll,
-    unpin: unpinAutoscroll,
+    beginJump: beginScrollJump,
+    endJump: endScrollJump,
+    isJumping: isScrollJumping,
     syncScrollState,
     handleScroll,
     handleWheel,
@@ -386,6 +409,7 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
     handleTouchMove,
   } = useChatAutoscroll({
     scrollContainerRef,
+    contentRef: chatContentRef,
     isStreaming: isTyping,
     onScrollExtra: () => {
       const el = scrollContainerRef.current
@@ -652,6 +676,22 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
     })
   }, [virtualizer])
 
+  // ── Переход к сообщению из навигатора (та же механика, что в ChatPage) ────
+  const {
+    jumpToIndex: jumpToMessageIndex,
+    flashId: jumpFlashId,
+    returnTarget: jumpReturnTarget,
+    returnToPrevious: jumpReturnToPrevious,
+  } = useMessageJump({
+    virtualizer,
+    scrollContainerRef,
+    messages: displayMessages,
+    beginJump: beginScrollJump,
+    endJump: endScrollJump,
+    isJumping: isScrollJumping,
+    chatId,
+  })
+
   // ── Отправка ──
   const handleSend = useCallback(async (text: string) => {
     const raw = text.trim()
@@ -672,22 +712,26 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
 
     const displayContent = raw
     let aiContent: string = raw
-    let oneShotSkill: { name: string; instructions: string } | undefined
+    let oneShotSkill: { name: string; instructions: string; baseDir?: string } | undefined
     let oneShotAllowedTools: string[] | undefined
     let oneShotMode: 'ask' | 'plan' | 'code' | undefined
 
     if (slash) {
-      const sysPrompt = slash.command.systemPrompt(slash.args)
+      const sysPrompt = resolveCommandPrompt(slash.command, slash.args)
       if (sysPrompt) aiContent = sysPrompt
       if (slash.command.custom) {
         if (slash.command.mode) oneShotMode = slash.command.mode
         if (slash.command.allowedTools?.length) oneShotAllowedTools = slash.command.allowedTools
       }
-      if (slash.command.skill) {
+      // Точный id (команды скиллов), иначе уникальное имя — как в ChatPage.
+      const skillTarget = slash.command.skillId ?? slash.command.skill
+      if (skillTarget) {
         try {
-          const skills = await window.syntee.skills.getAll({ projectId: chat?.projectId }) as Array<{ name: string; instructions: string }>
-          const found = skills.find(s => s.name === slash.command.skill)
-          if (found) oneShotSkill = { name: found.name, instructions: found.instructions }
+          const skills = await window.syntee.skills.getAll({ projectId: chat?.projectId }) as Array<{ id?: string; name: string; instructions: string; baseDir?: string }>
+          const byId = skills.find(s => s.id === skillTarget)
+          const byName = byId ? [] : skills.filter(s => s.name === skillTarget)
+          const found = byId ?? (byName.length === 1 ? byName[0] : undefined)
+          if (found) oneShotSkill = { name: found.name, instructions: found.instructions, baseDir: found.baseDir }
         } catch { /* ok */ }
       }
     }
@@ -752,7 +796,8 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
     } else {
       addMessage(userMsg)
       initChatSend(chatId)
-      requestAnimationFrame(() => pinAutoscroll(true))
+      // Мгновенный прыжок; низ дожимает окно «липкого низа» движка.
+      pinAutoscroll(true)
     }
   }, [chatId, customCommands, replyTo, isIncognito, planningMode, askMode, imageMode, activeMode, reasoningValue, addMessage, setMessagesWindow, pinAutoscroll, chat])
 
@@ -851,7 +896,7 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
             </div>
           )}
           <ChatRemeasureContext.Provider value={requestRemeasure}>
-            <div style={{ height: virtualizer.getTotalSize(), width: '100%', position: 'relative' }}>
+            <div ref={chatContentRef} style={{ height: virtualizer.getTotalSize(), width: '100%', position: 'relative' }}>
               {virtualizer.getVirtualItems().map(vItem => {
                 const msg = displayMessages[vItem.index]
                 const isLive = msg.id === 'split-live-streaming-bubble'
@@ -878,6 +923,7 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
                     rateLimitSec={isLive ? liveRateLimitSec : undefined}
                     shouldAnimate={shouldAnimate}
                     editorAvailable={!isIncognito}
+                    flash={jumpFlashId === msg.id}
                   />
                 )
               })}
@@ -891,7 +937,11 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
         virtualizer={virtualizer}
         messages={displayMessages}
         scrollContainerRef={scrollContainerRef}
-        onJump={unpinAutoscroll}
+        onJumpIndex={jumpToMessageIndex}
+        historyPartial={hasOlderMessages}
+        totalCount={chat?.messageCount}
+        returnLabel={jumpReturnTarget?.label ?? null}
+        onReturn={jumpReturnToPrevious}
       />
 
       <AnimatePresence>

@@ -1,9 +1,7 @@
 import * as React from 'react'
 import { useState, useMemo, memo, useCallback, useEffect, useRef } from 'react'
-import { copyToClipboard } from '@renderer/utils/clipboard'
 import { motion, AnimatePresence } from 'framer-motion'
-import remarkGfm from 'remark-gfm'
-import remarkMath from 'remark-math'
+import { copyToClipboard } from '@renderer/utils/clipboard'
 import rehypeKatex from 'rehype-katex'
 import { formatTokens, formatTokensFull, formatDuration } from '@shared/format'
 import { containsMathMarkers } from '@shared/mathNormalize'
@@ -15,6 +13,9 @@ import { useToast } from '../Toast/Toast'
 // используемых экспортов выпиливался из прод-бандла, и подсветка отключалась.
 import Logo from '../Logo/Logo'
 import AttachmentPreviewModal from '../AttachmentPreviewModal/AttachmentPreviewModal'
+import ChatMediaCard from '../ChatMedia/ChatMediaCard'
+import { openMediaViewer, toMediaSrc } from '../../../utils/mediaViewer'
+import { toFileUrl } from '../../../utils/openFilePath'
 import type { Message, ToolOutputMode, Attachment, ToolStep } from '../../../../../shared/types'
 import { splitFinalFromIters, stripFinalMarkersStreaming } from '../../../../../shared/finalAnswer'
 import AppIcon from '../AppIcon/AppIcon'
@@ -27,10 +28,15 @@ import AgentCard, { type AgentCardData } from '../AgentCard/AgentCard'
 import OrchestrationCard, { type OrchestrationRunStatus } from '../OrchestrationCard/OrchestrationCard'
 import type { OrchestrationProgress } from '../../../utils/orchestrationProgress'
 import ThinkingBlock from '../ThinkingBlock/ThinkingBlock'
-import { useUIStore, type AvatarStyle } from '../../../store/ui.store'
+import { useUIStore, type AvatarStyle, type MediaViewItem } from '../../../store/ui.store'
 import { useChatStore } from '../../../store/chat.store'
 import { tabActions } from '../../../store/tabs.store'
-import { remarkFilePaths, PATH_RE, isValidPathMatch } from '../../../utils/remarkFilePaths'
+import { PATH_RE, isValidPathMatch } from '../../../utils/remarkFilePaths'
+import {
+  CHAT_REMARK_STREAM,
+  CHAT_REMARK_FULL,
+  CHAT_REMARK_MATH_FULL,
+} from '../../../utils/chatRemarkPlugins'
 import { openFilePath } from '../../../utils/openFilePath'
 import FilePathLink from '../FilePathLink/FilePathLink'
 import {
@@ -42,6 +48,7 @@ import {
 } from '../../../../../shared/attachmentMarkdown'
 import '../InlineAttachmentRenderer/InlineAttachmentRenderer.css'
 import 'katex/dist/katex.min.css'
+import { MessageCompletionGlow } from './CompletionGlow'
 import './MessageBubble.css'
 import { SystemDivider } from './SystemDivider'
 import {
@@ -177,6 +184,14 @@ function normalizeAgent(raw: Record<string, unknown> & { id: string }): AgentCar
     finishedAt: raw.finishedAt as number | undefined,
     role: raw.role as string | undefined,
     steps,
+    // Ход работы с рассуждениями: в плоский steps они не попадают
+    // (SubagentRunState.normalizeStep отбрасывает thought) — только сюда.
+    iterations: Array.isArray(raw.iterations) && raw.iterations.length > 0
+      ? (raw.iterations as AgentCardData['iterations'])
+      : undefined,
+    thinking: (raw.thinking as string | null) ?? undefined,
+    thinkingMs: (raw.thinkingMs as number | null) ?? undefined,
+    isThinkingLive: raw.isThinkingLive === true ? true : undefined,
   }
 }
 
@@ -208,6 +223,21 @@ function AgentCardLive({ agentId, task }: {
         setAgent(normalized)
       }
     })
+    // Лёгкий стрим-патч: рассуждение/текст идут токенами, полный record на
+    // каждый токен не шлётся. Без этого строка «Размышляет…» появлялась бы
+    // только на границе раунда (thinking_done приходит в agent:update).
+    const offStream = window.syntee.on('agent:stream', (raw: unknown) => {
+      const patch = raw as { id?: string; thinking?: string; thinkingMs?: number; isThinkingLive?: boolean } | undefined
+      if (!patch || patch.id !== agentId) return
+      setAgent(prev => prev
+        ? {
+            ...prev,
+            thinking: patch.thinking ?? prev.thinking,
+            thinkingMs: patch.thinkingMs ?? prev.thinkingMs,
+            isThinkingLive: patch.isThinkingLive ?? prev.isThinkingLive,
+          }
+        : prev)
+    })
     // agent:spawn — main эмитит сразу при регистрации записи (status='pending'),
     // ДО первого step. Без этого карточка рисует 'pending' + '…' пока не придёт
     // первый agent:update с реальной моделью.
@@ -223,7 +253,7 @@ function AgentCardLive({ agentId, task }: {
         setAgent(initial)
       }
     })
-    return () => { off(); offSpawn() }
+    return () => { off(); offSpawn(); offStream() }
   }, [agentId])
 
   const status = (agent?.status ?? 'pending') as 'pending' | 'running' | 'done' | 'error' | 'cancelled'
@@ -244,7 +274,11 @@ function AgentCardLive({ agentId, task }: {
         createdAt: agent?.createdAt ?? Date.now(),
         finishedAt: agent?.finishedAt,
         role: agent?.role,
-        steps: agent?.steps as Array<{ type: string; toolName?: string; toolArgs?: Record<string, unknown>; content: string; success?: boolean; timestamp: number }> | undefined,
+        steps: agent?.steps,
+        iterations: agent?.iterations,
+        thinking: agent?.thinking,
+        thinkingMs: agent?.thinkingMs,
+        isThinkingLive: agent?.isThinkingLive,
       }}
       live={status === 'pending' || status === 'running'}
       onClick={() => {
@@ -387,13 +421,22 @@ function renderAttachChip(
       className={`inline-attach inline-attach--${att.kind}${clickable ? ' inline-attach--clickable' : ''}`}
       onClick={clickable ? (e) => {
         e.stopPropagation()
-        if (isEntity) handleEntityChipClick(att)
-        else onPreviewAttachment?.(att)
+        if (isEntity) { handleEntityChipClick(att); return }
+        // Картинки/видео/аудио вложений → встроенный просмотрщик правой
+        // панели (единый просмотр для чата, markdown и карточек тулов).
+        if (att.kind === 'image' || att.kind === 'video' || att.kind === 'audio') {
+          const src = att.dataUrl || (att.path ? toFileUrl(att.path) : '')
+          if (src) {
+            openMediaViewer({ src, kind: att.kind, name: att.name, path: att.path, size: att.size, mime: att.mime })
+            return
+          }
+        }
+        onPreviewAttachment?.(att)
       } : undefined}
       title={title}
     >
       {att.kind === 'image' && att.dataUrl && <img src={att.dataUrl} alt={att.name} className="inline-attach-thumb" />}
-      {att.kind === 'image' && !att.dataUrl && att.path && <img src={`file://${att.path}`} alt={att.name} className="inline-attach-thumb" />}
+      {att.kind === 'image' && !att.dataUrl && att.path && <img src={toFileUrl(att.path)} alt={att.name} className="inline-attach-thumb" loading="lazy" decoding="async" />}
       {att.kind !== 'image' && (
         <span className="inline-attach-icon">
           {att.kind === 'audio' ? (
@@ -629,6 +672,14 @@ const MessageContent = memo(function MessageContent({
     return toolSteps.filter(s => s.type === 'tool_result' && s.imageUrl)
   }, [isUser, toolSteps, liveIters, message])
 
+  // Галерея сгенерированных картинок (несколько за сообщение) — навигация
+  // стрелками в просмотрщике. Одна картинка → как обычная карточка.
+  const toolGallery = useMemo<MediaViewItem[]>(() => (
+    toolImages.length > 1
+      ? toolImages.map(s => ({ src: toMediaSrc(s.imageUrl!), kind: 'image' as const, name: 'Сгенерированное изображение' }))
+      : []
+  ), [toolImages])
+
   // ── Единая лента хода работы сообщения ────────────────────────────────
   // Раньше ToolChain рендерился на КАЖДУЮ итерацию → в чате появлялась
   // стопка «Выполнено за 356мс · 1 действие», «… 21мс · 1 действие».
@@ -704,11 +755,12 @@ const MessageContent = memo(function MessageContent({
     liveThinking?.isLive === true
   )
 
-  // Текущее рассуждение уходит внутрь ленты, только если у последней итерации
-  // есть тулы (иначе оно рендерится отдельным блоком ниже — без дубля).
-  const liveThinkingInChain = isStreaming && (liveIters?.[liveIters.length - 1]?.steps.length ?? 0) > 0
-    ? liveThinking
-    : undefined
+  // Текущее рассуждение живёт ВНУТРИ ленты всегда, когда лента показана —
+  // в том числе если модель думает ПОСЛЕ последнего тула. Раньше условие
+  // требовало тулы у последней итерации, и такое рассуждение оказывалось
+  // отдельным блоком ЗА лентой работы. Нет ленты (тулов ещё не было) —
+  // блок рисуется отдельно, как и раньше.
+  const liveThinkingInChain = isStreaming && chainStepCount > 0 ? liveThinking : undefined
 
   // ── Контент под шагом ВНУТРИ ленты ────────────────────────────────────
   // Карточки саб-агентов рендерятся одним слотом под своей итерацией: блок
@@ -772,8 +824,11 @@ const MessageContent = memo(function MessageContent({
   // stat-проверки дедуплицированы кэшем pathStatus (один IPC на уникальный
   // путь за сессию). Частичный путь во время печати → missing → простой
   // текст; допечатался → чип. Прогрессивное улучшение без шторма ре-рендеров.
-  const streamingRemark = useMemo(() => [remarkGfm, remarkFilePaths], [])
-  const fullRemark = useMemo(() => hasMath ? [remarkGfm, remarkMath, remarkFilePaths] : [remarkGfm, remarkFilePaths], [hasMath])
+  // Наборы remark-плагинов — общие константы (utils/chatRemarkPlugins):
+  // GFM (singleTilde off) + кликабельные пути + стили текста/свотчи цветов/
+  // якоря/галерея; в финальном рендере добавляется список источников.
+  const streamingRemark = CHAT_REMARK_STREAM
+  const fullRemark = hasMath ? CHAT_REMARK_MATH_FULL : CHAT_REMARK_FULL
   const emptyRehype = useMemo<readonly unknown[]>(() => [], [])
   const fullRehype = useMemo(() => hasMath
     ? [[rehypeKatex, { errorColor: 'var(--danger, #e5484d)' }]]
@@ -910,7 +965,10 @@ const MessageContent = memo(function MessageContent({
                 <div key={i} className={`message-iteration${editorActive ? ' message-iteration--editing' : ''}`}>
                   {/* Рассуждение: в ленте (выше) для итераций с тулами; здесь —
                       только когда тулов нет, и целиком в режиме редактора. */}
-                  {iter.thinking && (editorActive || !hasSteps) && (
+                  {/* Рассуждение итерации без тулов уже попало в сводку ленты
+                      («Размышления · Nс»), когда лента отрисована — отдельный
+                      блок снаружи не нужен, иначе оно висит за работой. */}
+                  {iter.thinking && (editorActive || (!hasSteps && chainStepCount === 0)) && (
                     <ThinkingBlock text={iter.thinking} thinkingMs={iter.thinkingMs} />
                   )}
                   {editorActive ? (
@@ -947,16 +1005,13 @@ const MessageContent = memo(function MessageContent({
                   {iter.steps
                     .filter(s => s.type === 'tool_result' && s.imageUrl)
                     .map(s => (
-                      <div key={s.id} className="message-image-wrap">
-                        <img
-                          src={`file://${s.imageUrl}`}
-                          alt="Сгенерированное изображение"
-                          className="message-image"
-                          loading="lazy"
-                          decoding="async"
-                          onClick={() => window.open(`file://${s.imageUrl}`, '_blank')}
-                        />
-                      </div>
+                      <ChatMediaCard
+                        key={s.id}
+                        src={s.imageUrl!}
+                        kind="image"
+                        name="Сгенерированное изображение"
+                        variant="chat"
+                      />
                     ))}
                 </div>
                 )
@@ -979,31 +1034,26 @@ const MessageContent = memo(function MessageContent({
             (renderIterExtra) — отдельного блока здесь больше нет. */}
 
         {/* Сгенерированные изображения из tool steps — мемоизированные */}
-        {!isUser && !liveIters?.length && toolImages.map(s => (
-          <div key={s.id} className="message-image-wrap">
-            <img
-              src={`file://${s.imageUrl}`}
-              alt="Сгенерированное изображение"
-              className="message-image"
-              loading="lazy"
-              decoding="async"
-              onClick={() => window.open(`file://${s.imageUrl}`, '_blank')}
-            />
-          </div>
+        {!isUser && !liveIters?.length && toolImages.map((s, i) => (
+          <ChatMediaCard
+            key={s.id}
+            src={s.imageUrl!}
+            kind="image"
+            name="Сгенерированное изображение"
+            variant="chat"
+            gallery={toolGallery.length ? toolGallery : undefined}
+            galleryIndex={i}
+          />
         ))}
 
         {/* Сгенерированное изображение */}
         {message.imageUrl && (
-          <div className="message-image-wrap">
-            <img
-              src={message.imageUrl}
-              alt="Generated"
-              className="message-image"
-              loading="lazy"
-              decoding="async"
-              onClick={() => window.open(message.imageUrl, '_blank')}
-            />
-          </div>
+          <ChatMediaCard
+            src={message.imageUrl}
+            kind="image"
+            name="Сгенерированное изображение"
+            variant="chat"
+          />
         )}
 
         {/* Thinking block — только для обычного чата (без итераций).
@@ -1070,7 +1120,7 @@ const MessageContent = memo(function MessageContent({
                 <div key={ii} className="message-segment">
                   {/* Итерация без тулов (финальный ответ / чистый reasoning) —
                       её текст и рассуждение остаются в сообщении. */}
-                  {iter.thinking && !hasSteps && (
+                  {iter.thinking && !hasSteps && chainStepCount === 0 && (
                     <ThinkingBlock text={iter.thinking} thinkingMs={iter.thinkingMs} />
                   )}
                   {!hasSteps && iterText && (
@@ -1112,9 +1162,9 @@ const MessageContent = memo(function MessageContent({
                 текст ещё в store до save). text убран из liveThinking —
                 ThinkingBlock читает его из store через storeChatId. */}
             {liveThinking && (liveThinking.isLive || liveThinking.ms !== undefined) &&
-              // Если у последней итерации есть тулы — live-thinking уже
-              // отрендерен последней строкой её цепочки (единая лента).
-              !(isStreaming && liveIters[liveIters.length - 1]?.steps?.length > 0) && (
+              // Если лента отрисована — live-thinking уже внутри неё
+              // (единая лента, в том числе когда тулов у итерации нет).
+              !liveThinkingInChain && (
               <ThinkingBlock
                 liveText={liveThinking?.text}
                 thinkingMs={liveThinking.ms}
@@ -1259,6 +1309,10 @@ const MessageContent = memo(function MessageContent({
             live-рендера с нестандартным id. */}
         {!isUser && !editorActive && !isLiveBubble && !isStreaming && messageSteps.length > 0 && (
           <MessageFileChanges steps={messageSteps} workdir={workdir} />
+        )}
+
+        {message.finishReason === 'done' && !editorActive && (
+          <MessageCompletionGlow key={message.id} message={message} />
         )}
 
         {/* Footer: кнопки действий + время + панель статистики */}

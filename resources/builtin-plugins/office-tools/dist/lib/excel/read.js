@@ -1,12 +1,23 @@
 // read — чтение .xlsx (exceljs): meta | values | formulas | full
 const fs = require('fs')
 const ExcelJS = require('exceljs')
+const { Package } = require('../core/ooxml')
+const safefile = require('../core/safefile')
+const XO = require('./ooxml')
 const { parseRange, rangeToString, cellToPlainValue, cellToFormula, cellToSpecValue, parseRef, numToLetters } = require('./cells')
 const { unmapStyle } = require('./styles')
+
+const MAX_FULL_CELLS = 20000
 
 async function loadWorkbook(path) {
   const wb = new ExcelJS.Workbook()
   await wb.xlsx.readFile(path)
+  return wb
+}
+
+async function loadWorkbookBuffer(buffer) {
+  const wb = new ExcelJS.Workbook()
+  await wb.xlsx.load(buffer)
   return wb
 }
 
@@ -41,6 +52,16 @@ function workbookStats(wb) {
   return stats
 }
 
+/** Сводка для excel_edit: stats + preview первого листа (первые 10 строк). */
+function summarize(wb) {
+  const stats = workbookStats(wb)
+  const ws = wb.worksheets[0]
+  if (!ws) return { stats, preview: { name: null, rows: [], totalRows: 0, totalCols: 0 } }
+  const ur = usedRange(ws)
+  const rows = ur.empty ? [] : matrixValues(ws, { c1: ur.c1, r1: ur.r1, c2: ur.c2, r2: Math.min(ur.r2, ur.r1 + 9) }, 'values')
+  return { stats, preview: { name: ws.name, rows, totalRows: ur.empty ? 0 : ur.r2, totalCols: ur.empty ? 0 : ur.c2 } }
+}
+
 function findSheet(wb, sheetName) {
   if (!sheetName) return wb.worksheets[0]
   const ws = wb.getWorksheet(sheetName)
@@ -69,6 +90,18 @@ function matrixValues(ws, rng, mode) {
     out.push(rowArr)
   }
   return out
+}
+
+/** Сколько строк/колонок листа скрыто. */
+function countHiddenRows(ws) {
+  let n = 0
+  ws.eachRow({ includeEmpty: true }, (row) => { if (row.hidden) n++ })
+  return n
+}
+function countHiddenCols(ws) {
+  let n = 0
+  for (const col of ws.columns || []) if (col && col.hidden) n++
+  return n
 }
 
 /**
@@ -130,7 +163,11 @@ function cfRuleToSpec(r) {
 /** readWorkbook(path, { sheet, range, mode }) */
 async function readWorkbook(path, opts) {
   const { sheet, range, mode } = opts || {}
-  const wb = await loadWorkbook(path)
+  const buffer = fs.readFileSync(path)
+  const version = safefile.versionOf(buffer)
+  const wb = await loadWorkbookBuffer(buffer)
+  let pkg = null
+  const getPkg = () => (pkg || (pkg = Package.fromBuffer(buffer)))
 
   if (mode === 'meta') {
     const sheets = wb.worksheets.map((ws) => {
@@ -145,19 +182,58 @@ async function readWorkbook(path, opts) {
         return has
       })()
       const merged = ws.model && ws.model.merges ? ws.model.merges.slice() : []
+      const sp = ws.sheetProtection || null
+      const protection = {}
+      if (sp) {
+        for (const k of ['selectLockedCells', 'selectUnlockedCells', 'formatCells', 'formatColumns', 'formatRows', 'insertRows', 'insertColumns', 'insertHyperlinks', 'deleteRows', 'deleteColumns', 'sort', 'autoFilter', 'pivotTables']) {
+          if (sp[k] != null) protection[k] = !!sp[k]
+        }
+        if (sp.objects === false) protection.objects = false
+        if (sp.scenarios === false) protection.scenarios = false
+      }
+      const dvModel = ws.dataValidations && ws.dataValidations.model
+      const cfList = Array.isArray(ws.conditionalFormattings) ? ws.conditionalFormattings : []
       return {
         name: ws.name,
         rowCount: ur.empty ? 0 : ur.r2,
         columnCount: ur.empty ? 0 : ur.c2,
         merged,
         hasFormulas,
+        hidden: ws.state === 'veryHidden' ? 'veryHidden' : (ws.state && ws.state !== 'visible' ? true : false),
+        hiddenRows: countHiddenRows(ws),
+        hiddenColumns: countHiddenCols(ws),
+        protected: !!(sp && sp.sheet),
+        protection: Object.keys(protection).length ? protection : null,
+        dataValidations: dvModel ? Object.keys(dvModel).length : 0,
+        conditionalFormattings: cfList.length,
       }
     })
-    return { meta: { stats: workbookStats(wb) }, sheets }
+    const definedNames = XO.parseDefinedNames(getPkg().text('xl/workbook.xml') || '')
+    return {
+      version,
+      meta: {
+        stats: workbookStats(wb),
+        definedNames: definedNames.map((d) => d.name),
+        hiddenSheets: sheets.filter((s) => s.hidden).length,
+        protectedSheets: sheets.filter((s) => s.protected).length,
+      },
+      sheets,
+    }
   }
 
   if (mode === 'full') {
+    const p = getPkg()
+    const wbXml = p.text('xl/workbook.xml') || ''
+    const definedNames = XO.parseDefinedNames(wbXml)
+    const theme = p.text('xl/theme/theme1.xml') || undefined
+    const book = XO.Book.fromBuffer(buffer)
+    const partByName = new Map(book.sheets.map((s) => [s.name, s.part]))
+
     const spec = { sheets: [] }
+    if (definedNames.length) spec.definedNames = definedNames
+    if (theme) spec.theme = theme
+    let truncated = false
+    let emitted = 0
     for (const ws of wb.worksheets) {
       const sheetSpec = { name: ws.name, rows: [] }
       const ur = usedRange(ws)
@@ -177,12 +253,13 @@ async function readWorkbook(path, opts) {
 
       // Ячейки
       for (let r = 1; r <= ur.r2; r++) {
+        if (truncated) break
         const rowCells = []
         let any = false
         for (let c = 1; c <= ur.c2; c++) {
           const cell = ws.getRow(r).getCell(c)
           const val = cellToSpecValue(cell)
-          const hasVal = val.formula != null || val.value !== null && val.value !== undefined && val.value !== ''
+          const hasVal = val.formula != null || (val.value !== null && val.value !== undefined && val.value !== '')
           const style = unmapStyle(cell)
           const numFmt = cell.numFmt && cell.numFmt !== 'General' ? cell.numFmt : null
           const note = cell.note
@@ -192,10 +269,14 @@ async function readWorkbook(path, opts) {
             if (text) comment = { text }
           }
           if (hasVal || style || numFmt || val.hyperlink || comment) {
+            if (emitted >= MAX_FULL_CELLS) { truncated = true; break }
+            emitted++
             any = true
             const cs = {}
-            if (val.formula != null) cs.formula = val.formula
-            else if (val.value !== null && val.value !== undefined) cs.value = val.value
+            if (val.formula != null) {
+              cs.formula = val.formula
+              if (val.value !== undefined) cs.value = val.value // кэшированный результат
+            } else if (val.value !== null && val.value !== undefined) cs.value = val.value
             if (val.hyperlink) cs.hyperlink = val.hyperlink
             if (numFmt) cs.numFmt = numFmt
             if (style) cs.style = style
@@ -219,7 +300,7 @@ async function readWorkbook(path, opts) {
       // Freeze
       const view = ws.views && ws.views[0]
       if (view && view.state === 'frozen') {
-        const ref = require('./cells').numToLetters((view.xSplit || 0) + 1) + ((view.ySplit || 0) + 1)
+        const ref = numToLetters((view.xSplit || 0) + 1) + ((view.ySplit || 0) + 1)
         sheetSpec.freeze = ref
       }
 
@@ -229,14 +310,32 @@ async function readWorkbook(path, opts) {
         sheetSpec.autoFilter = typeof af === 'string' ? af : rangeToString({ c1: af.from.col, r1: af.from.row, c2: af.to.col, r2: af.to.row })
       }
 
-      // Защита
-      if (ws.sheetProtection && (ws.sheetProtection.sheet || Object.keys(ws.sheetProtection).some((k) => k !== 'sheet'))) {
+      // Защита (флаги + пароль/хеш из raw XML: exceljs не читает password="XXXX")
+      {
         const sp = ws.sheetProtection
         const prot = {}
-        for (const k of ['selectLockedCells', 'selectUnlockedCells', 'formatCells', 'formatColumns', 'formatRows', 'insertRows', 'insertColumns', 'insertHyperlinks', 'deleteRows', 'deleteColumns', 'sort', 'autoFilter', 'pivotTables']) {
-          if (sp[k] != null) prot[k] = !!sp[k]
+        if (sp) {
+          for (const k of ['selectLockedCells', 'selectUnlockedCells', 'formatCells', 'formatColumns', 'formatRows', 'insertRows', 'insertColumns', 'insertHyperlinks', 'deleteRows', 'deleteColumns', 'sort', 'autoFilter', 'pivotTables']) {
+            if (sp[k] != null) prot[k] = !!sp[k]
+          }
+          if (sp.objects === false) prot.objects = false
+          if (sp.scenarios === false) prot.scenarios = false
+          if (sp.algorithmName) {
+            prot.algorithmName = sp.algorithmName
+            if (sp.hashValue) prot.hashValue = sp.hashValue
+            if (sp.saltValue) prot.saltValue = sp.saltValue
+            if (sp.spinCount != null) prot.spinCount = sp.spinCount
+          }
         }
-        if (Object.keys(prot).length) sheetSpec.protection = prot
+        const part = partByName.get(ws.name)
+        const sheetXml = part ? p.text(part) : null
+        const raw = sheetXml ? XO.rawSheetProtection(sheetXml) : null
+        if (raw) {
+          Object.assign(prot, raw)
+          if (raw.password) prot.passwordIsHash = true
+        }
+        const hasFlags = sp && (sp.sheet || Object.keys(sp).some((k) => k !== 'sheet'))
+        if (hasFlags || (raw && raw.password)) sheetSpec.protection = prot
       }
 
       // Data validation (сохраняем при edit: иначе правило теряется на пересборке)
@@ -250,8 +349,8 @@ async function readWorkbook(path, opts) {
         }
         const dvList = []
         for (const [dv, addrs] of groups) {
-          for (const range of compactAddrRanges(addrs)) {
-            const entry = { range }
+          for (const rng of compactAddrRanges(addrs)) {
+            const entry = { range: rng }
             if (dv.type && dv.type !== 'any') entry.type = dv.type
             if (dv.allowBlank === false) entry.allowBlank = false
             if (dv.showErrorMessage === false) entry.showErrorMessage = false
@@ -305,7 +404,12 @@ async function readWorkbook(path, opts) {
 
       spec.sheets.push(sheetSpec)
     }
-    return { spec }
+    const res = { spec, version }
+    if (truncated) {
+      res.truncated = true
+      res.hint = 'Спека обрезана на ' + MAX_FULL_CELLS + ' ячейках. Читайте нужный лист по частям через excel_read mode "values" с параметром range (например "A1:Z200").'
+    }
+    return res
   }
 
   // values | formulas (default values)
@@ -318,19 +422,22 @@ async function readWorkbook(path, opts) {
   }
   const values = matrixValues(ws, rng, mode === 'formulas' ? 'formulas' : 'values')
 
-  // preview: первые 10 строк used range (без range-ограничения)
-  const previewRows = matrixValues(ws, { c1: ur.c1, r1: ur.r1, c2: ur.c2, r2: Math.min(ur.r2, ur.r1 + 9) }, 'values')
+  // preview: первые 10 строк запрошенного диапазона (или used range)
+  const previewRows = matrixValues(ws, { c1: rng.c1, r1: rng.r1, c2: rng.c2, r2: Math.min(rng.r2, rng.r1 + 9) }, 'values')
+  const totalRows = ur.empty && !range ? 0 : (rng.r2 - rng.r1 + 1)
+  const totalCols = ur.empty && !range ? 0 : (rng.c2 - rng.c1 + 1)
 
   return {
+    version,
     preview: {
       name: ws.name,
       rows: previewRows,
-      totalRows: ur.empty ? 0 : ur.r2,
-      totalCols: ur.empty ? 0 : ur.c2,
+      totalRows,
+      totalCols,
     },
     meta: { stats: workbookStats(wb) },
     values,
   }
 }
 
-module.exports = { readWorkbook, loadWorkbook, usedRange, workbookStats }
+module.exports = { readWorkbook, loadWorkbook, loadWorkbookBuffer, summarize, usedRange, workbookStats }

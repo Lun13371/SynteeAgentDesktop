@@ -7,7 +7,9 @@ import AppIcon, { type IconName } from '../../components/ui/AppIcon/AppIcon'
 import IconButton from '../../components/ui/IconButton/IconButton'
 import Toggle from '../../components/ui/Toggle/Toggle'
 import { useSettingsStore } from '../../store/settings.store'
+import { useNavStore } from '../../store/nav.store'
 import MemoryGraphTab from './MemoryGraphTab'
+import MemoryInsightsTab from './MemoryInsightsTab'
 import { useToast } from '../../components/ui/Toast/Toast'
 import { whileHoverSm, whileTapSm, whileHoverTiny, whileTapTiny, whileHoverWide, whileTapWide, whileHoverListItem, whileTapListItem, springHover } from '../../utils/motionPresets'
 import './MemoryPage.css'
@@ -123,7 +125,10 @@ export default function MemoryPage() {
   const [searchMode, setSearchMode] = useState<SearchMode>('list')
   const [searchInput, setSearchInput] = useState('')
   const [search, setSearch] = useState('')
-  const [filterScope, setFilterScope] = useState<string>('')
+  // Одноразовый сигнал из сайдбара: «открыть память этого проекта».
+  // Забираем его при монтировании — дальше фильтр живёт своей жизнью.
+  const [filterProjectId, setFilterProjectId] = useState<string>(() => useNavStore.getState().consumeMemoryProject() ?? '')
+  const [filterScope, setFilterScope] = useState<string>(() => (filterProjectId ? 'project' : ''))
   const [filterKind, setFilterKind] = useState<string>('')
   const [filterCategory, setFilterCategory] = useState<string>('')
   const [adding, setAdding] = useState(false)
@@ -137,9 +142,9 @@ export default function MemoryPage() {
   const [newImportance, setNewImportance] = useState<number>(0.5)
   const [newCatName, setNewCatName] = useState('')
   const [newCatLabel, setNewCatLabel] = useState('')
-  const [activeTab, setActiveTab] = useState<'list' | 'graph'>('list')
+  const [activeTab, setActiveTab] = useState<'list' | 'graph' | 'insights'>('list')
   const [projects, setProjects] = useState<Array<{ id: string; name: string; workdir: string }>>([])
-  const [selectedProjectId, setSelectedProjectId] = useState<string>('')
+  const [selectedProjectId, setSelectedProjectId] = useState<string>(() => filterProjectId)
   const [expandedItems, setExpandedItems] = useState<Set<string>>(new Set())
   const [showOverflow, setShowOverflow] = useState(false)
   const [showFilterPopover, setShowFilterPopover] = useState(false)
@@ -147,6 +152,20 @@ export default function MemoryPage() {
   const [hasMore, setHasMore] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
   const loadingRef = useRef(false)
+
+  // Повторный клик по памяти другого проекта, когда страница уже открыта:
+  // навигация не перемонтирует MemoryPage, поэтому слушаем сигнал явно.
+  const pendingMemoryProject = useNavStore(s => s.memoryProjectId)
+  /* eslint-disable react-hooks/set-state-in-effect -- сигнал приходит из
+     навигационного store (внешний источник), а не из производного состояния. */
+  useEffect(() => {
+    const id = useNavStore.getState().consumeMemoryProject()
+    if (!id) return
+    setFilterProjectId(id)
+    setFilterScope('project')
+    setSelectedProjectId(id)
+  }, [pendingMemoryProject])
+  /* eslint-enable react-hooks/set-state-in-effect */
 
   // Виртуализация списка — рендерим только видимые элементы
   const listRef = useRef<HTMLDivElement>(null)
@@ -175,6 +194,7 @@ export default function MemoryPage() {
         query: search,
         scope: filterScope || 'all',
         kind: filterKind || undefined,
+        projectId: filterProjectId || undefined,
         limit: 50,
       }) || []
       setItems(results)
@@ -184,12 +204,13 @@ export default function MemoryPage() {
       if (filterScope) filter.scope = filterScope
       if (filterKind) filter.kind = filterKind
       if (filterCategory) filter.category = filterCategory
+      if (filterProjectId) filter.projectId = filterProjectId
       if (search) filter.search = search
       const all = await (window.syntee as any).memory?.getAll(filter) || []
       setItems(all)
       setHasMore(all.length >= PAGE_SIZE)
     }
-  }, [searchMode, search, filterScope, filterKind, filterCategory])
+  }, [searchMode, search, filterScope, filterKind, filterCategory, filterProjectId])
 
   // Подгрузка следующей страницы (infinite scroll)
   const loadMore = useCallback(async () => {
@@ -202,6 +223,7 @@ export default function MemoryPage() {
       if (filterScope) filter.scope = filterScope
       if (filterKind) filter.kind = filterKind
       if (filterCategory) filter.category = filterCategory
+      if (filterProjectId) filter.projectId = filterProjectId
       if (search) filter.search = search
       const more = await (window.syntee as any).memory?.getAll(filter) || []
       if (more.length > 0) {
@@ -212,7 +234,7 @@ export default function MemoryPage() {
       loadingRef.current = false
       setLoadingMore(false)
     }
-  }, [hasMore, searchMode, items.length, filterScope, filterKind, filterCategory, search])
+  }, [hasMore, searchMode, items.length, filterScope, filterKind, filterCategory, filterProjectId, search])
 
   // Auto-load when scrolling near the bottom
   useEffect(() => {
@@ -338,6 +360,7 @@ export default function MemoryPage() {
     setFilterKind('')
     setFilterScope('')
     setFilterCategory('')
+    setFilterProjectId('')
     setSearch('')
     setSearchInput('')
   }
@@ -410,9 +433,27 @@ export default function MemoryPage() {
         </div>
       </div>
 
-      {/* Табы: Записи | Граф — segmented control со скользящим pill */}
+      {/* Скоуп по проекту: пришёл из сайдбара (клик по иконке памяти проекта) */}
+      {filterProjectId && (
+        <div className="memory-project-scope">
+          <AppIcon name="folder" size="xs" />
+          <span className="memory-project-scope-label">
+            Только проект: <strong>{projects.find(p => p.id === filterProjectId)?.name ?? 'выбранный'}</strong>
+          </span>
+          <button
+            type="button"
+            className="memory-project-scope-clear"
+            onClick={() => { setFilterProjectId(''); setFilterScope(''); setSelectedProjectId('') }}
+            title="Показать память всех проектов"
+          >
+            <AppIcon name="x" size="xs" />
+          </button>
+        </div>
+      )}
+
+      {/* Табы: Записи | Граф | Задачи и диагностика — segmented control со скользящим pill */}
       <div className="memory-tabs" role="tablist" aria-label="Разделы памяти">
-        {(['list', 'graph'] as const).map(t => (
+        {(['list', 'graph', 'insights'] as const).map(t => (
           <motion.button
             key={t}
             role="tab"
@@ -430,8 +471,8 @@ export default function MemoryPage() {
                 transition={{ type: 'spring', stiffness: 420, damping: 34 }}
               />
             )}
-            <AppIcon name={t === 'list' ? 'listChecks' : 'gitBranch'} size="sm" />
-            <span className="memory-tab-label">{t === 'list' ? 'Записи' : 'Граф знаний'}</span>
+            <AppIcon name={t === 'list' ? 'listChecks' : t === 'graph' ? 'gitBranch' : 'activity'} size="sm" />
+            <span className="memory-tab-label">{t === 'list' ? 'Записи' : t === 'graph' ? 'Граф знаний' : 'Задачи и диагностика'}</span>
           </motion.button>
         ))}
       </div>
@@ -813,6 +854,17 @@ export default function MemoryPage() {
       {activeTab === 'graph' && (
         <div className="memory-graph-container">
           <MemoryGraphTab
+            selectedProjectId={selectedProjectId}
+            onSelectProject={setSelectedProjectId}
+            projects={projects}
+          />
+        </div>
+      )}
+
+      {/* Задачи проекта и диагностика памяти */}
+      {activeTab === 'insights' && (
+        <div className="memory-graph-container">
+          <MemoryInsightsTab
             selectedProjectId={selectedProjectId}
             onSelectProject={setSelectedProjectId}
             projects={projects}

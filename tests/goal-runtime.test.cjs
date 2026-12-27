@@ -165,6 +165,17 @@ const tokenHelpers = {
   computeRequestContextSnapshot: () => ({ estimated: 0, breakdown: {} }),
 }
 const { Agent } = load('src/core/agent/Agent.ts', {
+  '../context/projectExperience': { projectToolProfile: () => [] },
+  '../context/activeContext': { ActiveContext: class {
+    budget() { return { prepare: 40000, light: 60000, auto: 75000, pressure: 89600, target: 100000, tail: 12800, hard: 120000 } }
+    bind() { return {} }
+    prepare() {}
+    observe() {}
+    compact() { return false }
+    allow() { return true }
+    project() { return false }
+    stalled() { return false }
+  } },
   '../context/planProgress': load('src/core/context/planProgress.ts'),
   './toolSchedule': load('src/core/agent/toolSchedule.ts'),
   './subagentBatches': load('src/core/agent/subagentBatches.ts'),
@@ -183,8 +194,8 @@ const { Agent } = load('src/core/agent/Agent.ts', {
   '../tokens/usageTracker': tokenHelpers,
   '../../shared/assistants': assistants,
   '../context/constitution': load('src/core/context/constitution.ts', { '../../shared/assistants': assistants }),
-  '../context/janitor': load('src/core/context/janitor.ts', { '../../shared/assistants': assistants, '../tokens/usageTracker': tokenHelpers }),
-  '../ai/shared': { MAX_TOOL_TIMEOUT_MS: 100, MAX_RUN_COMMAND_TIMEOUT_MS: 100 }, '../../shared/subagent-roles': empty,
+  '../context/janitor': load('src/core/context/janitor.ts', { '../../shared/assistants': assistants, '../tokens/usageTracker': tokenHelpers, './contextRecall': load('src/core/context/contextRecall.ts') }),
+  '../ai/shared': { MAX_TOOL_TIMEOUT_MS: 100, MAX_RUN_COMMAND_TIMEOUT_MS: 100, MAX_MEDIA_TOOL_TIMEOUT_MS: 100 }, '../../shared/subagent-roles': empty,
   '../logger': { log() {} }, './utils': { FALLBACK_SYSTEM_PROMPT: 'test', normalizeToolName: x => x, dropOldestRoundsIfOverflow: x => x },
   './validateArgs': empty, './toolDispatcher': { ToolDispatcher: class {
     resetForRun() { this.fileMap = new Map() }

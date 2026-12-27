@@ -336,8 +336,17 @@ function startPolling(entry: Entry): void {
   stopPolling(entry)
   // Интервал — без force: если чтение ещё в полёте, оно дедуплицируется, а не
   // запускает параллельный git (раньше поллинг плодил лишние процессы).
-  entry.localTimer = setInterval(() => { void readBranches(entry, { force: false }) }, LOCAL_POLL_MS)
-  entry.remoteTimer = setInterval(() => { void refreshRemote(entry, { force: false }) }, REMOTE_POLL_MS)
+  entry.localTimer = setInterval(() => {
+    // Скрытое окно (трей/свёрнуто) git не опрашивает: ветки всё равно не видны,
+    // а каждый тик — отдельный процесс `git branch`. Хук дёрнет чтение сразу
+    // при возврате видимости (visibilitychange в useEffect ниже).
+    if (typeof document !== 'undefined' && document.hidden) return
+    void readBranches(entry, { force: false })
+  }, LOCAL_POLL_MS)
+  entry.remoteTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return
+    void refreshRemote(entry, { force: false })
+  }, REMOTE_POLL_MS)
 }
 
 function stopPolling(entry: Entry): void {
@@ -462,7 +471,16 @@ export function useGitBranches(
     void readBranches(entry, { force: false })
     void refreshRemote(entry, { force: false })
     startPolling(entry)
+    // Пока окно было скрыто, тики пропускались — при возврате читаем сразу,
+    // чтобы список не ждал следующего интервала.
+    const onVisible = (): void => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      void readBranches(entry, { force: false })
+      void refreshRemote(entry, { force: false })
+    }
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
     return () => {
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
       entry.activeHooks = Math.max(0, entry.activeHooks - 1)
       if (entry.activeHooks === 0) stopPolling(entry)
     }

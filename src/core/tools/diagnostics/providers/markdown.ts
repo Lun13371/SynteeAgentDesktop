@@ -31,21 +31,24 @@ function parseMarkdown(text: string): { entries: DiagnosticEntry[]; error?: stri
 
 export const markdownProvider: DiagnosticProvider = {
   name: 'markdown',
-  extensions: ['.md', '.mdx'],
+  // .markdown детектился, но не попадал в filesFor (был только .md/.mdx) —
+  // файл молча выпадал из проверки.
+  extensions: ['.md', '.markdown', '.mdx'],
+  advisory: true,
   detect(dir) {
     return hasAnyMarker(dir, ['.markdownlint.json', '.markdownlint.yaml', '.markdownlint.yml', '.markdownlintignore', '.markdownlint-cli2.jsonc']) ||
       hasFileMatching(dir, ['.md', '.markdown'])
   },
   async run(dir, files?) {
     if (!await isCommandAvailable('markdownlint --version', dir)) {
-      return { entries: [], note: 'markdownlint not installed — Markdown diagnostics skipped' }
+      return { entries: [], unavailable: true, note: 'markdownlint not installed — Markdown diagnostics skipped' }
     }
     let targets = files?.length ? files.map((file) => resolve(dir, file)) : []
     if (!targets.length) {
       try { targets = readdirSync(dir).filter((file) => file.endsWith('.md') || file.endsWith('.markdown')).map((file) => resolve(dir, file)) }
       catch { /* no root markdown files */ }
     }
-    if (!targets.length) return { entries: [], note: 'no Markdown files found' }
+    if (!targets.length) return { entries: [], unavailable: true, note: 'no Markdown files found' }
 
     const result = await runDiagnosticCommand(`markdownlint --json ${targets.map((file) => `"${file}"`).join(' ')}`, dir, 60_000)
     const parsed = parseMarkdown(result.stdout)
@@ -53,6 +56,6 @@ export const markdownProvider: DiagnosticProvider = {
     const stderr = result.stderr.trim()
     const stderrIsJson = stderr.startsWith('[') || stderr.startsWith('{')
     const failure = parsed.error || commandFailure(result, 'markdownlint', entries.length)
-    return { entries, failed: [failure, stderr && !stderrIsJson ? `markdownlint stderr: ${stderr.slice(0, 500)}` : undefined].filter(Boolean).join('; ') || undefined }
+    return { entries, checkedFiles: targets, failed: [failure, stderr && !stderrIsJson ? `markdownlint stderr: ${stderr.slice(0, 500)}` : undefined].filter(Boolean).join('; ') || undefined }
   }
 }

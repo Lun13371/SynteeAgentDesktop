@@ -1,6 +1,6 @@
 // excel.roundtrip.test.js — регрессия: excel_read full сохраняет dataValidation,
 // conditionalFormatting, комментарии, высоты/скрытие строк-колонок, цвет ярлыка;
-// excel_edit пишет .bak-бэкап; новые операции применяются.
+// excel_edit сохраняет версию оригинала в истории (не .bak); новые операции применяются.
 const fs = require('fs')
 const path = require('path')
 const { buildWorkbook } = require('../dist/lib/excel/spec')
@@ -34,6 +34,7 @@ async function main() {
     }],
   })
   fs.writeFileSync(FILE, built.buffer)
+  try { fs.unlinkSync(FILE + '.bak') } catch { /* старый .bak от прошлых прогонов */ }
 
   console.log('== applyOps (новые операции + бэкап) ==')
   const res = await applyOps(FILE, [
@@ -43,7 +44,8 @@ async function main() {
     { op: 'find_replace', sheet: 'Данные', find: 'новое', replace: 'заменено' },
   ])
   check('applied.length=4', res.applied.length === 4, res.applied)
-  check('.bak бэкап создан', !!res.backup && fs.existsSync(res.backup), res.backup)
+  check('версия оригинала в истории (backup.file)', !!res.backup && !!res.backup.file && fs.existsSync(res.backup.file), res.backup)
+  check('рядом с файлом .bak не создаётся', !fs.existsSync(FILE + '.bak'))
 
   console.log('== read full: сохранение фич ==')
   const full = await readWorkbook(FILE, { mode: 'full' })

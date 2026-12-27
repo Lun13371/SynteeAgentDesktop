@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useChartPreviewStore } from '../../../store/chartPreview.store'
-import { parseChart, AxisChart, PieChart } from '../MessageBubble/ChartBlock'
+import { parseChart, ChartView } from '../MessageBubble/ChartBlock'
 import { svgCache, getMermaid } from '../MessageBubble/MermaidBlock'
 import { downloadSvgAsPng } from '../../../utils/downloadSvg'
 import AppIcon from '../AppIcon/AppIcon'
@@ -302,9 +302,7 @@ export default function ChartPreviewPanel() {
           }}
         >
           {preview.kind === 'chart' && chartParsed && chartParsed !== 'incomplete' && (
-            chartParsed.type === 'pie' || chartParsed.type === 'donut'
-              ? <PieChart spec={chartParsed} />
-              : <AxisChart spec={chartParsed} />
+            <ChartView spec={chartParsed} />
           )}
           {preview.kind === 'chart' && (chartParsed === null || chartParsed === 'incomplete') && (
             <div className="cpp-error">Не удалось разобрать спеку графика</div>

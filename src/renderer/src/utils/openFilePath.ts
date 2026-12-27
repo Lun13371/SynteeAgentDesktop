@@ -42,7 +42,14 @@ function toast(message: string, type: 'error' | 'info' = 'error'): void {
 
 /** Нормализация под file:// URL (для инлайн-превью картинок). */
 export function toFileUrl(absPath: string): string {
-  const p = absPath.replace(/\\/g, '/')
+  // Экранируем символы, которые ломают разбор file://-URL: `#` (фрагмент),
+  // `?` (query) и `%` (процент-кодирование). Раньше путь `C:\a#1.png` давал
+  // URL, обрезанный на `#`, и картинка/видео не открывались.
+  const p = absPath
+    .replace(/\\/g, '/')
+    .replace(/%/g, '%25')
+    .replace(/#/g, '%23')
+    .replace(/\?/g, '%3F')
   return p.startsWith('/') ? `file://${p}` : `file:///${p}`
 }
 

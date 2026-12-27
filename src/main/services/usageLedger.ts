@@ -27,6 +27,20 @@ interface Totals {
   last_cost_reported: number
 }
 
+export function getLastChatCacheUsage(chatId: string, db: Database.Database = getDB()): {
+  cacheRead?: number; cacheWrite?: number; inputTokens?: number
+} {
+  const row = db.prepare(`SELECT input_tokens, cache_read_tokens, cache_write_tokens
+    FROM ai_usage_requests WHERE chat_id = ? AND finished = 1
+    ORDER BY timestamp DESC LIMIT 1`).get(chatId) as {
+      input_tokens?: number | null; cache_read_tokens?: number | null; cache_write_tokens?: number | null
+    } | undefined
+  if (!row) return {}
+  const n = (v: number | null | undefined): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined
+  return { inputTokens: n(row.input_tokens), cacheRead: n(row.cache_read_tokens), cacheWrite: n(row.cache_write_tokens) }
+}
+
 export function getChatCost(chatId: string, db: Database.Database = getDB()): ChatCostSnapshot {
   const row = db.prepare('SELECT * FROM ai_usage_totals WHERE chat_id = ?').get(chatId) as Totals | undefined
   return { chatId, sessionCostCents: row?.priced_requests ? row.total_cents : null,

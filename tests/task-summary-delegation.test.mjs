@@ -26,6 +26,7 @@ function serviceHarness(text) {
       updateDelegatedRequest: () => {}, delegatedRequestListeners: new Set(),
     }
     if (name.endsWith('/ipc/chatShared')) return { activeRuns: new Map(), activeRunMeta: new Map(), chatQueues: new Map(), runStatusListeners: new Set() }
+    if (name === '../../shared/finalAnswer') return { stripFinalMarkers: value => String(value ?? '').replace(/<\/?final_answer>/gi, '') }
     throw new Error(`Unexpected import ${name}`)
   }, module, module.exports)
   return { api: module.exports, reads: () => reads }

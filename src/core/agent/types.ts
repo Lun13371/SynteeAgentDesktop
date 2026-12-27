@@ -42,6 +42,8 @@ export interface AgentStep {
   janitorArchiveId?: string
   /** type:'janitor' — все действия одного скана (одна карточка на скан). */
   janitorActions?: Array<{ kind: string; description: string; tokensSaved: number; archiveId?: string }>
+  /** Структурированный итог get_diagnostics: статус, покрытие, delta. */
+  diagnostic?: import('../../shared/types/diagnostics').DiagnosticReportMeta
 }
 
 export interface ContextCountedInfo {
@@ -148,12 +150,12 @@ export interface AgentCallbacks {
    * Round-trip в main-процесс, где есть доступ к McpManager и SkillManager.
    * Возвращает текстовый отчёт для агента.
    */
-  onListExtensions?: (options?: { scope?: string; query?: string; offset?: number }) => Promise<string>
+  onListExtensions?: (options?: { scope?: string; query?: string; offset?: number; limit?: number; includeDisabled?: boolean }, signal?: AbortSignal) => Promise<string>
   /**
    * Получить инструкции скила по имени. Round-trip в main-процесс.
    * Возвращает текст инструкций.
    */
-  onGetSkill?: (name: string) => Promise<string>
+  onGetSkill?: (name: string, options?: { section?: string }, signal?: AbortSignal) => Promise<string>
   /**
    * ask_user-тул: задать уточняющие вопросы пользователю через UI-панель.
    * Round-trip через main-процесс → renderer (QuestionPanel). Блокирует
@@ -196,11 +198,15 @@ export interface AgentCallbacks {
    */
   onRecallMemory?: (params: {
     query: string
+    /** search (default) | read | resume | tasks | recent */
+    mode?: string
+    /** id записи для mode=read (memory item id или message id) */
+    id?: string
     kind?: string
     scope?: string
     projectId?: string
     limit?: number
-    sources?: string[] // 'memory' | 'messages' | 'summaries' | 'agent_logs' | 'pinned'
+    sources?: string[] // 'memory' | 'messages' | 'summaries' | 'agent_logs' | 'pinned' | 'graph'
     crossProject?: boolean
   }) => Promise<{
     success: boolean
@@ -209,10 +215,13 @@ export interface AgentCallbacks {
       title: string | null
       content: string
       score: number
+      id?: string
       // memory-specific:
       kind?: string
       scope?: string
       key?: string | null
+      status?: string
+      updatedAt?: number
       // chat-specific (messages/pinned/summaries/agent_logs):
       chatId?: string
       chatTitle?: string
@@ -231,11 +240,15 @@ export interface AgentCallbacks {
   onProjectMap?: (args: {
     action: 'search' | 'semantic' | 'callers' | 'callees' | 'file' | 'overview'
       | 'god' | 'communities' | 'path' | 'explain' | 'affected' | 'subsystem'
+      /** Внутреннее действие get_diagnostics: зависимые файлы для mode=affected. */
+      | 'affected_files'
     query?: string
     /** Второй узел для action=path. */
     to?: string
     path?: string
     nodeId?: string
+    /** Входные файлы для action=affected_files. */
+    paths?: string[]
     limit?: number
     /** Макс. глубина для path/affected. */
     depth?: number
@@ -252,6 +265,13 @@ export interface AgentCallbacks {
    * готовый текстовый отчёт для модели (форматирование в main).
    */
   onManageChats?: (params: import('../../shared/delegatedChats').ManageChatsParams) => Promise<import('../../shared/delegatedChats').ManageChatsResult>
+  /**
+   * read_chat-тул: чтение чата, прикреплённого пользователем к ТЕКУЩЕМУ
+   * запросу. Round-trip в main (в воркере нет БД). Список разрешённых chat_id
+   * формирует main из вложений запроса — модель их не передаёт, поэтому
+   * колбэк не принимает allowlist: доверять аргументам модели нельзя.
+   */
+  onReadChat?: (request: import('../../shared/readChat').ReadChatRequest) => Promise<import('../../shared/readChat').ReadChatResult>
   onManageDots?: (params: {
     action: 'create' | 'list' | 'get' | 'update' | 'delete' | 'wake'
     dotId?: string
@@ -292,9 +312,12 @@ export interface AgentCallbacks {
     amount?: number
     tabId?: string
     reason?: string
-    capability?: 'browser_control' | 'image_generation'
+    /** request_access: браузер/картинки — тумблеры чата; skill/mcp — доступ к расширению. */
+    capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp'
+    /** request_access для skill/mcp: id из list_extensions. */
+    extensionId?: string
     ms?: number
-  }) => Promise<{ success: boolean; output?: string; error?: string; enabled?: boolean; capability?: 'browser_control' | 'image_generation'; imageBase64?: string }>
+  }) => Promise<{ success: boolean; output?: string; error?: string; enabled?: boolean; capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp'; imageBase64?: string; tools?: Array<Record<string, unknown>> }>
 }
 
 export interface AgentSummaryDetails {

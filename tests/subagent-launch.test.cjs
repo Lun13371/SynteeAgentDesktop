@@ -7,6 +7,13 @@ const ts = require('typescript')
 
 const source = readFileSync(join(__dirname, '../src/main/managers/AgentManager.ts'), 'utf8')
 const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
+// Run-state «хода работы» суб-агента (итерации/thinking) — реальный модуль,
+// как и в проде: AgentManager импортирует его как значение (new SubagentRunState).
+const runStateExports = {}
+new Function('require', 'exports', ts.transpileModule(
+  readFileSync(join(__dirname, '../src/core/agent/subagentRunState.ts'), 'utf8'),
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
+).outputText)(() => ({}), runStateExports)
 const sharedWorkdir = join(process.cwd(), 'shared-test-project')
 const worktree = id => ({ worktreePath: join(sharedWorkdir, id), branch: `test/${id}`, baseSha: 'test' })
 const tick = () => new Promise(resolve => setImmediate(resolve))
@@ -15,6 +22,7 @@ function setup(limit, createSubagentWorktree = async (_dir, id) => worktree(id))
   const discarded = []
   const deps = {
     path: require('node:path'),
+    '../../core/agent/subagentRunState': runStateExports,
     '../../core/agent/browserWorkerBroker': { disposeBrowserWorkerBroker: () => {} },
     '../../shared/subagent-roles': {
       getSubagentRole: (id = 'implementer') => id === 'researcher'

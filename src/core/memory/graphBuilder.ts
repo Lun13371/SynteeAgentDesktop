@@ -1,11 +1,17 @@
 /**
- * graphBuilder — orchestration: full rebuild + incremental updates.
+ * graphBuilder — orchestration: rebuild + incremental updates.
  *
- * buildProjectGraph: полная перестройка графа проекта.
- *   1. Очистка старого графа
- *   2. Извлечение из всех memory_items kind=project_decision/convention (heuristic)
- *   3. Conversation nodes из chat_summaries
- *   4. Prune isolated nodes
+ * buildProjectGraph: СИНХРОНИЗАЦИЯ графа проекта (не destructive wipe).
+ *   1. Heuristic-извлечение из всех memory_items project_decision/convention
+ *      (идемпотентный upsert: узлы/рёбра обновляются, а не пересоздаются)
+ *   2. Conversation nodes из chat_summaries (upsert)
+ *   3. Удаление только осиротевших узлов, чей memory_item удалён
+ *
+ * Раньше здесь был deleteProjectGraph + только эвристика: перестройка
+ * (кнопка UI или первый промпт проекта с пустым графом) безвозвратно
+ * убивала весь LLM-извлечённый подграф — file/symbol/task узлы и рёбра
+ * affects/implemented_in/supersedes/references — и conversation-узлы,
+ * которые тут же сносил pruneIsolatedNodes.
  *
  * incrementalUpdateDecision: вызывается после save_memory kind=project_decision.
  *   Heuristic extraction из нового/обновлённого решения.
@@ -17,8 +23,6 @@
 import type Store from 'electron-store'
 import { getDB } from '../db/handle'
 import {
-  deleteProjectGraph,
-  pruneIsolatedNodes,
   upsertNode,
 } from './graphStore'
 import {
@@ -30,11 +34,12 @@ import type { MemoryItem } from './MemoryStore'
 
 // ─── FULL REBUILD ────────────────────────────────────────────────────────────
 
-let _buildingProjects = new Set<string>()
+const _buildingProjects = new Set<string>()
 
 /**
- * Полная перестройка графа проекта.
- * Удаляет ВСЕ узлы/рёбра проекта и строит заново из всех источников.
+ * Синхронизация графа проекта: добавляет недостающие heuristic-узлы и
+ * conversation-узлы, обновляет существующие, НЕ удаляет LLM-подграф.
+ * Удаляются только узлы, привязанные к исчезнувшим memory_items.
  *
  * @returns статистика: { nodes, edges, decisions, conversations }
  */
@@ -49,15 +54,12 @@ export function buildProjectGraph(projectId: string): {
   }
   _buildingProjects.add(projectId)
   try {
-  // 1. Полная очистка графа проекта
-  deleteProjectGraph(projectId)
-
   let totalNodes = 0
   let totalEdges = 0
   let decisions = 0
   let conversations = 0
 
-  // 2. Извлечение из всех memory_items kind=project_decision (heuristic)
+  // 1. Извлечение из всех memory_items kind=project_decision (heuristic)
   const db = getDB()
   const decisionsRows = db.prepare(
     `SELECT id, title, content FROM memory_items
@@ -118,8 +120,15 @@ export function buildProjectGraph(projectId: string): {
     conversations++
   }
 
-  // 4. Prune isolated nodes (без рёбер, кроме pinned)
-  pruneIsolatedNodes(projectId)
+  // 4. Удаляем только узлы-сироты, чей исходный memory_item исчез из БД.
+  //    Остальные узлы (включая LLM-подграф и conversation-узлы без рёбер)
+  //    сохраняются — перестройка не должна терять накопленные связи.
+  db.prepare(
+    `DELETE FROM memory_graph_nodes
+     WHERE project_id = ? AND pinned = 0
+       AND source_kind = 'memory_item' AND source_id IS NOT NULL
+       AND source_id NOT IN (SELECT id FROM memory_items)`
+  ).run(projectId)
 
   return {
     nodes: totalNodes,

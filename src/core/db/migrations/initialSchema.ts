@@ -246,6 +246,13 @@ export function runInitialSchema(db: Database.Database): void {
   if (!projectCols.find(c => c.name === 'disabled_discovery_files')) {
     db.prepare(`ALTER TABLE projects ADD COLUMN disabled_discovery_files TEXT`).run()
   }
+  // sources_trust — JSON-политика доверия к источникам проекта:
+  // { mcp, skills, commands, plugins, notify }. Определяет, включаются ли
+  // автоматически НОВЫЕ источники (MCP/скиллы/команды/плагины), появившиеся
+  // в папке проекта, и слать ли уведомление о них.
+  if (!projectCols.find(c => c.name === 'sources_trust')) {
+    db.prepare(`ALTER TABLE projects ADD COLUMN sources_trust TEXT`).run()
+  }
   if (!projectCols.find(c => c.name === 'color')) {
     db.prepare(`ALTER TABLE projects ADD COLUMN color TEXT`).run()
   }
@@ -446,6 +453,10 @@ export function runInitialSchema(db: Database.Database): void {
     -- (AgentCardLive читает agent:get) и сохранить полный ToolChain в AgentPanel.
     -- FK ON DELETE CASCADE — при удалении чата подчищаются и его саб-агенты.
     -- steps — JSON AgentStep[] (полные, с content/diff/toolArgs).
+    -- iterations — JSON SubagentIteration[] (итерации «рассуждение → тулы»):
+    -- правая панель рисует их тем же ToolChain/ThinkingBlock, что и сообщение
+    -- основного чата. thinking/thinking_ms — reasoning прогона (ранее не
+    -- персистился вовсе, после рестарта блок «Размышление» исчезал).
     CREATE TABLE IF NOT EXISTS subagents (
       id             TEXT PRIMARY KEY,
       parent_id      TEXT,
@@ -461,7 +472,10 @@ export function runInitialSchema(db: Database.Database): void {
       finished_at    INTEGER,
       error          TEXT,
       workdir        TEXT,
-      isolation_mode TEXT
+      isolation_mode TEXT,
+      iterations     TEXT,
+      thinking       TEXT,
+      thinking_ms    INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_subagents_chat ON subagents(chat_id);
     CREATE INDEX IF NOT EXISTS idx_subagents_parent ON subagents(parent_id);

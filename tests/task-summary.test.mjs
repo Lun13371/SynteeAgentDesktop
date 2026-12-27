@@ -6,9 +6,10 @@ import { URL } from 'node:url'
 import { createRequire } from 'node:module'
 import ts from 'typescript'
 import * as summaryHelpers from '../src/shared/types/taskSummary.ts'
+import * as goalHelpers from '../src/shared/types/goal.ts'
 
 const require = createRequire(import.meta.url)
-import { ensureTaskSummaryStateRow, isExplicitTaskContinuation, classifyDiagnosticOutcome, isVerificationCommand } from '../src/shared/types/taskSummary.ts'
+import { ensureTaskSummaryStateRow, isExplicitTaskContinuation, classifyDiagnosticOutcome, diagnosticCheckFromMeta, isVerificationCommand } from '../src/shared/types/taskSummary.ts'
 
 test('persisted task API survives updates, retains pins and recovers interrupted work', () => {
   const db = new Database(':memory:')
@@ -20,6 +21,7 @@ test('persisted task API survives updates, retains pins and recovers interrupted
   new Function('require', 'module', 'exports', js)(name => {
     if (name === './handle') return { getDB: () => db }
     if (name.endsWith('/taskSummary')) return summaryHelpers
+    if (name.endsWith('/shared/types/goal')) return goalHelpers
     return require(name)
   }, module, module.exports)
   const api = module.exports
@@ -83,22 +85,23 @@ test('delegated request persistence maps task source/read explicitly and avoids 
 })
 
 test('participant hydration is identity-based, bounded, and uses authoritative status', () => {
-  const ipc = readFileSync(new URL('../src/main/ipc/chat.ipc.ts', import.meta.url), 'utf8')
+  const ipc = readFileSync(new URL('../src/main/ipc/taskSummary.ipc.ts', import.meta.url), 'utf8')
   assert.match(ipc, /messageIds\.has\(agent\.parentId\)/)
   assert.match(ipc, /messageIds\.has\(sourceMessageId\)/)
   assert.match(ipc, /requestState\(request\.chatId, request\.requestId\)/)
   assert.match(ipc, /slice\(0, 6000\)/)
   assert.match(ipc, /participants\.slice\(-50\)/)
-  assert.ok(ipc.includes('broadcastTaskSummary = emitTaskSummary'))
+  assert.ok(ipc.includes('setBroadcastTaskSummary(emitTaskSummary)'))
   assert.ok(!ipc.includes("if (!task || task.status === 'running') return"))
 })
 
 test('incognito task summary and delegated persistence are guarded', () => {
   const service = readFileSync(new URL('../src/main/services/delegatedChats.ts', import.meta.url), 'utf8')
-  const ipc = readFileSync(new URL('../src/main/ipc/chat.ipc.ts', import.meta.url), 'utf8')
+  const taskSummaryIpc = readFileSync(new URL('../src/main/ipc/taskSummary.ipc.ts', import.meta.url), 'utf8')
+  const chatSend = readFileSync(new URL('../src/main/ipc/chatSendEngine.ts', import.meta.url), 'utf8')
   assert.match(service, /context\.incognito \|\| !source \|\| source\.isIncognito/)
-  assert.match(ipc, /if \(!params\.incognito && !params\.sideChatParentId\)/)
-  assert.match(ipc, /child\.isIncognito/)
+  assert.match(chatSend, /if \(!params\.incognito && !params\.sideChatParentId\)/)
+  assert.match(taskSummaryIpc, /child\.isIncognito/)
 })
 
 test('diagnostic status never passes unsupported, incomplete or failed checks', () => {
@@ -107,4 +110,31 @@ test('diagnostic status never passes unsupported, incomplete or failed checks', 
   assert.equal(classifyDiagnosticOutcome({ supported: true, completed: true, executionFailed: true }), 'unknown')
   assert.equal(classifyDiagnosticOutcome({ supported: true, completed: true, findingsFailed: true }), 'failed')
   assert.equal(classifyDiagnosticOutcome({ supported: true, completed: true }), 'passed')
+  // Найденные ошибки важнее неполного покрытия: агент должен их исправить.
+  assert.equal(classifyDiagnosticOutcome({ supported: true, completed: false, findingsFailed: true }), 'failed')
+})
+
+test('structured diagnostics meta drives the task-summary check instead of text regexes', () => {
+  const base = {
+    reportId: 'diag_x', scope: 'project', newCount: 0, resolvedCount: 0, existingCount: 0,
+    requestedFiles: 0, checkedFiles: 0, failedChecks: 0, complete: true, baseline: false,
+    errors: 0, warnings: 0, status: 'clean',
+  }
+  assert.equal(diagnosticCheckFromMeta(base).status, 'passed')
+  assert.match(diagnosticCheckFromMeta(base).summary, /CLEAN · project scope/)
+
+  // PARTIAL больше не выглядит как пройденная проверка (раньше regex её не узнавал).
+  const partial = diagnosticCheckFromMeta({ ...base, status: 'partial', complete: false, failedChecks: 1 })
+  assert.equal(partial.status, 'unknown')
+  assert.match(partial.summary, /PARTIAL/)
+
+  const findings = diagnosticCheckFromMeta({ ...base, status: 'findings', errors: 3, newCount: 2 })
+  assert.equal(findings.status, 'failed')
+  assert.match(findings.summary, /3 error\(s\), 2 new/)
+
+  assert.equal(diagnosticCheckFromMeta({ ...base, status: 'unsupported', complete: false }).status, 'unknown')
+  assert.equal(diagnosticCheckFromMeta({ ...base, status: 'unavailable', complete: false }).status, 'unknown')
+
+  const files = diagnosticCheckFromMeta({ ...base, status: 'clean', requestedFiles: 4, checkedFiles: 4 })
+  assert.match(files.summary, /coverage 4\/4 files/)
 })

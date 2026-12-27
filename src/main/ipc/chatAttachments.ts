@@ -2,7 +2,7 @@ import * as path from 'path'
 import { app } from 'electron'
 import type { BrowserWindow } from 'electron'
 import type Store from 'electron-store'
-import { getAllChats, getProjectById, getAllProjects, getChatModel, getChatSummary, getMessagesPage, getChatWorkdirContext } from '../../core/db'
+import { getAllChats, getProjectById, getAllProjects, getChatModel, getChatSummary, getMessagesPage, getChatWorkdirContext, getWorkingMemory, getTaskSummaryState, getDB } from '../../core/db'
 import { stripAttachTokens } from '../../shared/attachmentMarkdown'
 import { stripPlanTags } from '../../shared/planParser'
 import { getToolSettings, isToolDisabled } from '../../shared/toolSettings'
@@ -106,26 +106,13 @@ export async function processAttachmentsAndStream(store: Store,
         try {
           const chat = getAllChats().find(c => c.id === att.chatId)
           if (!chat) throw new Error('Чат не найден (удалён?)')
-          const parts: string[] = [`Чат «${chat.title}» (${chat.messageCount ?? '?'} сообщений, обновлён ${new Date(chat.updatedAt).toLocaleString('ru')})`]
-          const summary = getChatSummary(att.chatId)
-          if (summary) parts.push(`Краткое содержание чата:\n${summary.slice(0, 2000)}${summary.length > 2000 ? '\n…(обрезано)' : ''}`)
-          // Последние сообщения: getMessagesPage без курсора = новейшие N в ASC.
-          // Берём с запасом (system-сообщения отфильтруются), slice(-6) — итог.
-          const msgs = getMessagesPage(att.chatId, 12).messages.filter(m => m.role !== 'system').slice(-6)
-          if (msgs.length > 0) {
-            const dialog = msgs.map(m => {
-              const who = m.role === 'user' ? 'Пользователь' : 'Ассистент'
-              const clean = stripAttachTokens(stripPlanTags(m.content)).trim()
-              return `${who}: ${clean.slice(0, 600)}${clean.length > 600 ? '…' : ''}`
-            }).join('\n\n')
-            parts.push(`Последние сообщения (${msgs.length}):\n${dialog}`)
-          }
-          textBlocks.push(`─── Чат: ${chat.title} ───\n${parts.join('\n\n')}\n─── Конец чата: ${chat.title} ───`)
+          const briefing = buildAttachedChatBriefing(att.chatId, chat.title)
+          textBlocks.push(briefing.text)
           processedFiles.push({
             name: att.name,
             kind: att.kind,
             status: 'text_inlined',
-            detail: `Чат: summary + ${Math.min(6, Math.max(0, (chat.messageCount ?? 0)))} последних сообщений инлайнено`,
+            detail: `Чат: структурированный брифинг (${briefing.chars} симв.) + read_chat`,
           })
         } catch (e) {
           hasErrors = true
@@ -482,7 +469,100 @@ export async function processAttachmentsAndStream(store: Store,
     return { content: augmentedContent, result, imageParts }
   }
 
-  /**
+/**
+ * Структурированный брифинг прикреплённого чата.
+ *
+ * Зачем: раньше в контекст уходил только summary (первые 2000 симв.) и 6
+ * последних реплик по 600 симв. — по такому превью нельзя понять, что было
+ * задачей, что реально сделали, какие проверки прошли и что осталось.
+ *
+ * Теперь брифинг собирается из уже сохранённых в БД фактов (карточка задачи,
+ * резюме сжатия, рабочая память, последние сообщения) без вызова модели —
+ * дешево и точно. Полная история доступна инструментом read_chat, который
+ * main добавляет в тулсет ТОЛЬКО для этого запроса (см. chatSendEngine).
+ *
+ * Бюджет ограничен: прикрепление чата не должно съедать контекст.
+ */
+export function buildAttachedChatBriefing(chatId: string, title?: string): { text: string; chars: number } {
+  const CHAT_BRIEF_MAX = 3_500
+  const chat = (() => { try { return getAllChats().find(c => c.id === chatId) } catch { return undefined } })()
+  const chatTitle = title ?? chat?.title ?? 'Чат'
+  const parts: string[] = [`Чат «${chatTitle}» (chat_id: ${chatId}; ${chat?.messageCount ?? '?'} сообщений, обновлён ${chat?.updatedAt ? new Date(chat.updatedAt).toLocaleString('ru') : '?'})`]
+
+  // ── Факты: карточка задачи (план, проверки, изменения, остаток) ──
+  const taskState = (() => { try { return getTaskSummaryState(chatId) } catch { return undefined } })()
+  const task = taskState?.tasks[taskState.tasks.length - 1]
+  if (task) {
+    parts.push(`Карточка задачи: «${task.title}» — статус ${task.status}`)
+    const done = task.todo.filter(item => item.status === 'done').map(item => item.text)
+    const open = task.todo.filter(item => item.status === 'pending' || item.status === 'in_progress').map(item => item.text)
+    if (done.length) parts.push(`Выполнено: ${done.slice(0, 10).map(text => `- ${text}`).join(' ')}`)
+    if (open.length) parts.push(`Осталось: ${open.slice(0, 10).map(text => `- ${text}`).join(' ')}`)
+    if (task.summary) parts.push(`Итог задачи: ${task.summary.slice(0, 600)}`)
+    if (task.remaining) parts.push(`Что осталось (по карточке): ${task.remaining.slice(0, 400)}`)
+    if (task.checks.length) {
+      parts.push(`Проверки: ${task.checks.slice(0, 6).map(check =>
+        `${check.title} — ${check.status === 'passed' ? 'пройдена' : check.status === 'failed' ? 'ОШИБКА' : 'не подтверждена'}`).join('; ')}`)
+    }
+    if (task.changes.length) {
+      const paths = [...new Set(task.changes.map(change => change.path))]
+      parts.push(`Изменённые файлы (${paths.length}): ${paths.slice(0, 12).join(', ')}`)
+    }
+  }
+
+  // ── Первоначальная задача: первый запрос пользователя ──
+  const firstUser = (() => {
+    try {
+      const row = getDB().prepare(
+        "SELECT content FROM messages WHERE chat_id = ? AND role = 'user' AND hidden_from_context = 0 ORDER BY created_at ASC LIMIT 1",
+      ).get(chatId) as { content?: string } | undefined
+      const clean = stripAttachTokens(stripPlanTags(row?.content ?? '')).trim()
+      return clean ? clean.slice(0, 500) : ''
+    } catch { return '' }
+  })()
+  if (firstUser) parts.push(`Первоначальный запрос пользователя:\n${firstUser}`)
+
+  // ── Резюме сжатия (если чат сжимался) ──
+  const summary = (() => { try { return getChatSummary(chatId) } catch { return '' } })()
+  if (summary) parts.push(`Резюме сжатия (начало):\n${summary.slice(0, 1_400)}${summary.length > 1_400 ? '\n…(обрезано, полностью — read_chat mode=summary)' : ''}`)
+
+  // ── Рабочая память чата ──
+  const workingMemory = (() => { try { return getWorkingMemory(chatId) } catch { return '' } })()
+  if (workingMemory) parts.push(`Рабочая память чата:\n${workingMemory.slice(0, 700)}${workingMemory.length > 700 ? '\n…(обрезано)' : ''}`)
+
+  // ── Последние сообщения (4 — где остановились) ──
+  const messages = (() => {
+    try {
+      return getMessagesPage(chatId, 10).messages
+        .filter(message => message.role !== 'system' && !message.hiddenFromContext)
+        .slice(-4)
+    } catch { return [] }
+  })()
+  if (messages.length) {
+    const dialog = messages.map(message => {
+      const who = message.role === 'user' ? 'Пользователь' : 'Ассистент'
+      const clean = stripAttachTokens(stripPlanTags(message.content)).trim()
+      return `${who}: ${clean.slice(0, 500)}${clean.length > 500 ? '…' : ''}`
+    }).join('\n\n')
+    parts.push(`Последние сообщения (${messages.length}):\n${dialog}`)
+  }
+
+  // ── Как читать дальше ──
+  parts.push(
+    `Полная история доступна инструментом read_chat (chat_id="${chatId}"): `
+    + 'mode=overview (паспорт), timeline (оглавление), summary, search (поиск решений), '
+    + 'messages/message (оригинал по номерам), tools (что вызывалось и с каким результатом), '
+    + 'changes (файлы и команды), tasks (план/проверки/остаток). '
+    + 'Брифинг выше — выжимка, а не весь чат: перед выводами о деталях читай оригинал.',
+  )
+
+  const body = parts.join('\n\n')
+  const clipped = body.length > CHAT_BRIEF_MAX ? `${body.slice(0, CHAT_BRIEF_MAX)}\n…(брифинг обрезан)` : body
+  const text = `─── Чат: ${chatTitle} ───\n${clipped}\n─── Конец чата: ${chatTitle} ───`
+  return { text, chars: text.length }
+}
+
+/**
  * Короткий стабильный хэш пути: имя нормализованной копии вложения
  * переиспользуется между отправками, а не плодит дубликаты.
  */

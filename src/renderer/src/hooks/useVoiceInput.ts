@@ -1,20 +1,50 @@
 /**
- * useVoiceInput — голосовой ввод в инпут-баре ChatInput.
+ * useVoiceInput — единый хук голосового ввода Syntee.
  *
- * Стейт-машина: idle → requesting-mic → recording → transcribing → idle.
+ * Переиспользуется везде: инпут-бар чата, голосовое окно, настройки (тест
+ * распознавания), будущие плагины/оверлей. Хук не знает, какая модель
+ * установлена и куда уходит звук — он лишь:
+ *   1. захватывает микрофон в PCM 16 кГц mono (pcmCapture.ts);
+ *   2. шлёт чанки в живую сессию движка (main: voice:stream:*);
+ *   3. отдаёт наружу состояние, накопленный текст, уровень и итог.
  *
- * Поток:
- *  1. start(): navigator.mediaDevices.getUserMedia({audio:true}) → MediaRecorder
- *     (webm/opus). Копит чанки в стейт 'recording'.
- *  2. stop(): recorder.stop() → Blob → AudioContext resample в 16kHz mono
- *     Float32Array (для локального Whisper) ИЛИ ArrayBuffer webm (для Groq).
- *  3. transcribe(): IPC voice:transcribe (local) или voice:transcribeGroq.
- *  4. Возвращает { text } — рендер анимированно печатает его по словам.
+ * Стейт-машина: idle → requesting → recording → transcribing → idle.
+ * Из requesting/recording/transcribing можно выйти в idle двумя путями:
+ * stop() (с распознаванием) и cancel() (без него).
  *
- * Без стриминга — только финальное распознавание после стопа (точнее, без
- * галлюцинаций от коротких interim-клипов).
+ * Текст во время записи собирается из двух частей:
+ *   - confirmedText — уже закрытые сегменты (события `final`);
+ *   - partialText — предпросмотр незакрытого сегмента (события `partial`),
+ *     пропущенный через PartialStabilizer, чтобы в поле не мелькала каша.
+ * `transcript` = confirmed + partial: именно его показывают интерфейсы.
+ * После остановки итог приходит из движка целиком и заменяет transcript.
+ *
+ * Итог приходит двумя путями:
+ *   - `stop()` возвращает текст (ручная остановка);
+ *   - `onComplete(text, { autoStop })` — для авто-стопа по паузе и для тех,
+ *     кому удобнее колбэк (голосовое окно, чат). Колбэк вызывается ровно
+ *     один раз на запись и не вызывается после cancel().
+ *
+ * Защиты от «вечных» индикаторов:
+ *   - старт (сессия + микрофон) ограничен таймаутом;
+ *   - modelLoading снимается на 100 %, на transcribe/done/error и по
+ *     страховочному таймауту;
+ *   - сообщение прогресса живёт максимум несколько секунд.
+ *
+ * ВАЖНО про гонку старта: раньше «страховочная» отмена позднего старта
+ * срабатывала и при успешном старте (флаг startAccepted выставлялся уже
+ * после await), из-за чего сессия отменялась и микрофон закрывался сразу
+ * после включения — таймер шёл, а текста не было. Теперь отмена позднего
+ * старта живёт только в ветке ошибки/таймаута, а сам запуск привязан к
+ * объекту попытки (attempt.cancelled), который не зависит от порядка
+ * микрозадач.
  */
 import { useState, useRef, useCallback, useEffect } from 'react'
+import { useSettingsStore } from '../store/settings.store'
+import { startPcmCapture, type PcmCapture } from '../voice/pcmCapture'
+import { describeVoiceProgress } from '@shared/voice'
+import { PartialStabilizer } from '@shared/voicePartial'
+import { joinSegments } from '@shared/voiceText'
 
 export type VoiceState = 'idle' | 'requesting' | 'recording' | 'transcribing' | 'error'
 
@@ -24,247 +54,489 @@ export interface VoiceProgress {
   message?: string
 }
 
+export interface VoiceInputOptions {
+  /** Запись завершена и есть итоговый текст. Вызывается один раз на запись. */
+  onComplete?: (text: string, meta: { autoStop: boolean }) => void
+}
+
 export interface UseVoiceInputResult {
   state: VoiceState
   progress: VoiceProgress | null
   error: string | null
   recordingSec: number
-  /** Фоновая загрузка модели (true пока модель качается/инициализируется). */
+  /** Фоновая загрузка/инициализация модели (кнопка показывает прогресс). */
   modelLoading: boolean
+  /** Подтверждённые фразы текущей записи (закрытые сегменты). */
+  confirmedText: string
+  /** Предварительный текст незакрытого сегмента (живой режим). */
+  partialText: string
+  /** Текущий текст записи целиком: confirmed + partial. */
+  transcript: string
+  /** Уровень микрофона 0…1 для индикатора. */
+  level: number
+  /** Включён ли живой режим в настройках. */
+  live: boolean
+  /** Идёт запись или подготовка к ней (можно отменить). */
   start: () => Promise<void>
   stop: () => Promise<string>
   cancel: () => void
 }
 
-const MIME_CANDIDATES = [
-  'audio/webm;codecs=opus',
-  'audio/webm',
-  'audio/ogg;codecs=opus',
-  'audio/mp4',
-]
+/** Сколько ждём запуска сессии и микрофона, прежде чем сдаться. */
+const START_TIMEOUT_MS = 20_000
+/** Страховка: индикатор загрузки модели не может гореть дольше. */
+const MODEL_LOADING_TIMEOUT_MS = 20_000
+/** Страховка: сообщение прогресса гаснет само. */
+const PROGRESS_TIMEOUT_MS = 8_000
+/** Сколько держится сообщение об ошибке, не сломавшее запись. */
+const ERROR_CLEAR_MS = 4_000
 
-function pickMime(): string {
-  if (typeof MediaRecorder === 'undefined') return ''
-  for (const m of MIME_CANDIDATES) {
-    if (MediaRecorder.isTypeSupported(m)) return m
-  }
-  return ''
+class TimeoutError extends Error {}
+
+/** Промис с таймаутом — чтобы не залипнуть на зависшем getUserMedia/IPC. */
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new TimeoutError(message)), ms)
+    promise.then(
+      value => { clearTimeout(timer); resolve(value) },
+      err => { clearTimeout(timer); reject(err) },
+    )
+  })
 }
 
-/** Максимальное абсолютное значение амплитуды — для детекта тишины. */
-function maxAbs(pcm: Float32Array): number {
-  let m = 0
-  for (let i = 0; i < pcm.length; i++) {
-    const a = Math.abs(pcm[i])
-    if (a > m) m = a
-  }
-  return m
+/** Состояние одной попытки запуска. Живёт независимо от порядка микрозадач. */
+interface Attempt {
+  cancelled: boolean
 }
 
-export function useVoiceInput(opts?: {
-  provider?: 'local' | 'groq'
-  modelSize?: 'tiny' | 'base'
-}): UseVoiceInputResult {
-  const provider = opts?.provider ?? 'local'
-  const modelSize = opts?.modelSize ?? 'tiny'
+export function useVoiceInput(opts: VoiceInputOptions = {}): UseVoiceInputResult {
+  const autoStopMs = useSettingsStore(s => Number(s.settings['sttAutoStopMs']) || 0)
+  const live = useSettingsStore(s => s.settings['sttLive'] !== false)
 
   const [state, setState] = useState<VoiceState>('idle')
   const [progress, setProgress] = useState<VoiceProgress | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [recordingSec, setRecordingSec] = useState(0)
   const [modelLoading, setModelLoading] = useState(false)
+  const [confirmedText, setConfirmedText] = useState('')
+  const [partialText, setPartialText] = useState('')
+  const [level, setLevel] = useState(0)
 
-  const recorderRef = useRef<MediaRecorder | null>(null)
-  const streamRef = useRef<MediaStream | null>(null)
-  const chunksRef = useRef<Blob[]>([])
-  const audioCtxRef = useRef<AudioContext | null>(null)
+  const stateRef = useRef<VoiceState>('idle')
+  const captureRef = useRef<PcmCapture | null>(null)
+  const sessionIdRef = useRef<string | null>(null)
+  const attemptRef = useRef<Attempt | null>(null)
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
-  const startTsRef = useRef<number>(0)
-  const progressUnsubRef = useRef<(() => void) | null>(null)
+  const startTsRef = useRef(0)
+  const speechSeenRef = useRef(false)
+  const autoStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const autoStopMsRef = useRef(autoStopMs)
+  const onCompleteRef = useRef(opts.onComplete)
+  const progressClearRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const modelLoadingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const errorClearRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const mountedRef = useRef(true)
+  /** Переживает ли текущая запись: после cancel() её результат не нужен. */
+  const discardRef = useRef(false)
+  // Внутренняя остановка записи — нужна обработчику событий (авто-стоп).
+  const finishRef = useRef<((auto: boolean) => Promise<string>) | null>(null)
 
-  // Подписка на прогресс инференса из main (для local Whisper). Срабатывает
-  // и при фоновом преварме модели.
-  useEffect(() => {
-    if (provider !== 'local') return
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const api = (window as any).syntee
-    if (!api?.voice?.onProgress) return
-    progressUnsubRef.current = api.voice.onProgress((info: VoiceProgress) => {
-      setProgress(info)
-      if (info.stage === 'loading-model') {
-        setModelLoading(true)
-        if (info.progress === 100) setModelLoading(false)
-      } else if (info.stage === 'transcribing' || info.stage === 'done') {
-        setModelLoading(false)
-      } else if (info.stage === 'error') {
-        setModelLoading(false)
-        setTimeout(() => setProgress(null), 800)
-      }
-    })
-    return () => { progressUnsubRef.current?.() }
-  }, [provider])
+  // ── Накопление текста ───────────────────────────────────────────────────
+  const confirmedRef = useRef('')
+  const partialShownRef = useRef('')
+  const lastFinalIndexRef = useRef(-1)
+  const stabilizerRef = useRef(new PartialStabilizer())
 
-  const stopTimer = useCallback(() => {
+  const setConfirmed = useCallback((next: string) => {
+    confirmedRef.current = next
+    if (mountedRef.current) setConfirmedText(next)
+  }, [])
+
+  const setPartialShown = useCallback((next: string) => {
+    partialShownRef.current = next
+    if (mountedRef.current) setPartialText(next)
+  }, [])
+
+  /** Полный сброс накопленного текста (старт новой записи / отмена). */
+  const resetTranscript = useCallback(() => {
+    confirmedRef.current = ''
+    partialShownRef.current = ''
+    lastFinalIndexRef.current = -1
+    stabilizerRef.current.reset()
+    if (mountedRef.current) {
+      setConfirmedText('')
+      setPartialText('')
+    }
+  }, [])
+
+  // Актуальные настройки/колбэки для обработчиков событий, подписанных один
+  // раз при монтировании. Пишем в эффектах, а не во время рендера.
+  useEffect(() => { autoStopMsRef.current = autoStopMs }, [autoStopMs])
+  useEffect(() => { onCompleteRef.current = opts.onComplete }, [opts.onComplete])
+
+  const transition = useCallback((next: VoiceState) => {
+    stateRef.current = next
+    if (mountedRef.current) setState(next)
+  }, [])
+
+  const clearTimers = useCallback(() => {
     if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null }
+    if (autoStopTimerRef.current) { clearTimeout(autoStopTimerRef.current); autoStopTimerRef.current = null }
   }, [])
 
-  const cleanupStream = useCallback(() => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach(t => t.stop())
-      streamRef.current = null
-    }
-    recorderRef.current = null
-    chunksRef.current = []
+  const clearProgressSoon = useCallback((delayMs: number) => {
+    if (progressClearRef.current) clearTimeout(progressClearRef.current)
+    progressClearRef.current = setTimeout(() => {
+      progressClearRef.current = null
+      if (mountedRef.current) setProgress(null)
+    }, delayMs)
   }, [])
 
-  // Декодирует webm Blob → 16kHz mono Float32Array через AudioContext.
-  const decodeToPcm16k = useCallback(async (blob: Blob): Promise<Float32Array> => {
-    const arrayBuf = await blob.arrayBuffer()
-    const AC: typeof AudioContext = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-    const ctx = new AC({ sampleRate: 16000 })
-    audioCtxRef.current = ctx
-    try {
-      const audioBuf = await ctx.decodeAudioData(arrayBuf)
-      const ch0 = audioBuf.getChannelData(0)
-      return new Float32Array(ch0)
-    } finally {
-      try { ctx.close() } catch { /* ignore */ }
-      audioCtxRef.current = null
+  /** Включает/выключает индикатор загрузки модели со страховочным таймаутом. */
+  const setModelLoadingSafe = useCallback((value: boolean) => {
+    if (modelLoadingTimerRef.current) {
+      clearTimeout(modelLoadingTimerRef.current)
+      modelLoadingTimerRef.current = null
     }
+    if (mountedRef.current) setModelLoading(value)
+    if (!value) return
+    modelLoadingTimerRef.current = setTimeout(() => {
+      modelLoadingTimerRef.current = null
+      if (mountedRef.current) setModelLoading(false)
+    }, MODEL_LOADING_TIMEOUT_MS)
   }, [])
 
-  const start = useCallback(async () => {
-    if (state !== 'idle' && state !== 'error') return
-    setError(null)
-    setProgress(null)
-    setState('requesting')
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      })
-      streamRef.current = stream
-      const mime = pickMime()
-      const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream)
-      recorderRef.current = rec
-      chunksRef.current = []
-      rec.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) chunksRef.current.push(e.data)
-      }
-      rec.start(100)
-      startTsRef.current = Date.now()
-      setRecordingSec(0)
-      stopTimer()
-      timerRef.current = setInterval(() => {
-        setRecordingSec(Math.floor((Date.now() - startTsRef.current) / 1000))
-      }, 500)
-      setState('recording')
-      console.log('[useVoiceInput] recording started, mime=%s tracks=%d', mime || rec.mimeType, stream.getAudioTracks().length)
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : 'Не удалось получить доступ к микрофону'
-      console.error('[useVoiceInput] getUserMedia FAILED:', e)
-      setError(msg)
-      setState('error')
-      cleanupStream()
-    }
-  }, [state, cleanupStream, stopTimer])
+  // ── Подписки: события сессии + прогресс моделей ─────────────────────────
+  useEffect(() => {
+    mountedRef.current = true
+    const voice = window.syntee?.voice
+    if (!voice) return
 
-  const stop = useCallback(async (): Promise<string> => {
-    if (state !== 'recording') return ''
-    stopTimer()
-    const rec = recorderRef.current
-    if (!rec) { cleanupStream(); setState('idle'); return '' }
-
-    setState('transcribing')
-    setProgress({ stage: 'transcribing', message: 'Распознавание...' })
-
-    const stopped: Promise<Blob> = new Promise((resolve) => {
-      rec.onstop = () => {
-        const blob = new Blob(chunksRef.current, { type: rec.mimeType || 'audio/webm' })
-        resolve(blob)
+    const unsubEvents = voice.stream.onEvent((ev) => {
+      if (!sessionIdRef.current || ev.sessionId !== sessionIdRef.current) return
+      switch (ev.type) {
+        case 'partial': {
+          // Пустой partial не стирает показанное: сессия шлёт его при закрытии
+          // сегмента, а следом придёт final (там и очистим предпросмотр).
+          if (!ev.text) break
+          const shown = stabilizerRef.current.push(ev.text)
+          if (shown !== partialShownRef.current) setPartialShown(shown)
+          break
+        }
+        case 'final': {
+          // Индекс — защита от повторной/запоздавшей доставки финала.
+          if (ev.index <= lastFinalIndexRef.current) break
+          lastFinalIndexRef.current = ev.index
+          if (ev.text) setConfirmed(joinSegments([confirmedRef.current, ev.text]))
+          // Сегмент закрыт: предпросмотр больше не нужен, новый начнётся с чистого.
+          stabilizerRef.current.reset()
+          setPartialShown('')
+          break
+        }
+        case 'level':
+          setLevel(ev.value)
+          break
+        case 'speech':
+          if (ev.active) {
+            speechSeenRef.current = true
+            if (autoStopTimerRef.current) { clearTimeout(autoStopTimerRef.current); autoStopTimerRef.current = null }
+          } else if (speechSeenRef.current && autoStopMsRef.current > 0) {
+            if (autoStopTimerRef.current) clearTimeout(autoStopTimerRef.current)
+            autoStopTimerRef.current = setTimeout(() => {
+              autoStopTimerRef.current = null
+              void finishRef.current?.(true)
+            }, autoStopMsRef.current)
+          }
+          break
+        case 'error':
+          setError(ev.message)
+          break
       }
     })
-    try {
-      rec.stop()
-    } catch { /* already stopped */ }
-    const blob = await stopped
-    cleanupStream()
-    console.log('[useVoiceInput] stopped: blob size=%d, chunks=%d', blob.size, chunksRef.current.length)
 
-    try {
-      if (provider === 'groq') {
-        const ab = await blob.arrayBuffer()
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const api = (window as any).syntee
-        const text = (await api.voice.transcribeGroq(ab)) as string
-        console.log('[useVoiceInput] groq result: %j (%d chars)', text, text.length)
-        setProgress({ stage: 'done' })
-        setTimeout(() => setProgress(null), 600)
-        setState('idle')
-        return text
-      } else {
-        const pcm = await decodeToPcm16k(blob)
-        console.log('[useVoiceInput] pcm ready: %d samples (%.2fs), max abs=%.4f', pcm.length, pcm.length / 16000, maxAbs(pcm))
-        if (pcm.length < 1600) {
-          throw new Error('Запись слишком короткая (<0.1с) — говорите дольше')
-        }
-        if (maxAbs(pcm) < 0.01) {
-          throw new Error('Аудио тишина — проверьте микрофон / уровень громкости')
-        }
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const api = (window as any).syntee
-        const text = (await api.voice.transcribe(pcm, { modelSize })) as string
-        console.log('[useVoiceInput] whisper result: %j (%d chars)', text, text.length)
-        setProgress({ stage: 'done' })
-        setTimeout(() => setProgress(null), 600)
-        setState('idle')
-        return text
-      }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : 'Ошибка распознавания'
-      console.error('[useVoiceInput] transcribe FAILED:', e)
-      setError(msg)
-      setProgress({ stage: 'error', message: msg })
-      setTimeout(() => setProgress(null), 2500)
-      setState('error')
+    const unsubProgress = voice.onProgress((p) => {
+      if (progressClearRef.current) { clearTimeout(progressClearRef.current); progressClearRef.current = null }
+      setProgress({ stage: p.stage, progress: p.progress, message: p.message })
+      // Правило «прогресс → индикатор» — чистая функция describeVoiceProgress:
+      // 100 % любой стадии всегда гасит индикатор загрузки, а сообщение
+      // прогресса гаснет само (иначе «GigaAM готова» висела вечно).
+      const effect = describeVoiceProgress(p)
+      if (effect.modelLoading !== null) setModelLoadingSafe(effect.modelLoading)
+      clearProgressSoon(effect.clearAfterMs ?? PROGRESS_TIMEOUT_MS)
+    })
+
+    return () => {
+      mountedRef.current = false
+      unsubEvents()
+      unsubProgress()
+      if (progressClearRef.current) clearTimeout(progressClearRef.current)
+      if (modelLoadingTimerRef.current) clearTimeout(modelLoadingTimerRef.current)
+      if (errorClearRef.current) clearTimeout(errorClearRef.current)
+    }
+  }, [clearProgressSoon, setModelLoadingSafe, setConfirmed, setPartialShown])
+
+  // ── Внутренняя остановка (ручная или по паузе) ──────────────────────────
+  const finish = useCallback(async (auto: boolean): Promise<string> => {
+    const sid = sessionIdRef.current
+    attemptRef.current = null
+    if (!sid) {
+      // Нечего останавливать: возвращаем хук в рабочее состояние, чтобы
+      // интерфейс не остался в «записи» без сессии.
+      clearTimers()
+      if (stateRef.current !== 'idle') transition('idle')
       return ''
     }
-  }, [state, cleanupStream, provider, modelSize, stopTimer, decodeToPcm16k])
-
-  const cancel = useCallback(() => {
-    stopTimer()
-    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-      try { recorderRef.current.stop() } catch { /* ignore */ }
+    clearTimers()
+    transition('transcribing')
+    const capture = captureRef.current
+    captureRef.current = null
+    try { await capture?.stop() } catch { /* поток уже закрыт */ }
+    try {
+      const res = await window.syntee.voice.stream.stop(sid)
+      if (sessionIdRef.current === sid) sessionIdRef.current = null
+      // Пока шло распознавание, пользователь мог отменить запись.
+      if (discardRef.current) {
+        transition('idle')
+        return ''
+      }
+      const text = (res.text || '').trim()
+      if (mountedRef.current) {
+        setLevel(0)
+        setRecordingSec(0)
+        // Итог движка авторитетный: заменяем им накопленное.
+        setConfirmed(text)
+        stabilizerRef.current.reset()
+        setPartialShown('')
+        if (res.error) setError(res.error)
+      }
+      if (res.error && !text) {
+        transition('error')
+        return ''
+      }
+      transition('idle')
+      if (text) onCompleteRef.current?.(text, { autoStop: auto })
+      return text
+    } catch (e) {
+      if (sessionIdRef.current === sid) sessionIdRef.current = null
+      if (discardRef.current) {
+        transition('idle')
+        return ''
+      }
+      const msg = e instanceof Error ? e.message : String(e)
+      if (mountedRef.current) {
+        setError(msg)
+        stabilizerRef.current.reset()
+        setPartialShown('')
+        setLevel(0)
+        setRecordingSec(0)
+      }
+      transition('error')
+      return ''
     }
-    cleanupStream()
-    setProgress(null)
-    setError(null)
-    setRecordingSec(0)
-    setState('idle')
-  }, [cleanupStream, stopTimer])
+  }, [clearTimers, transition, setConfirmed, setPartialShown])
 
-  // Cleanup при unmount.
+  // finish нужен обработчику событий (авто-стоп) — держим в ref.
+  useEffect(() => { finishRef.current = finish }, [finish])
+
+  const start = useCallback(async () => {
+    if (stateRef.current !== 'idle' && stateRef.current !== 'error') return
+    const voiceApi = window.syntee?.voice
+    if (!voiceApi) {
+      setError('Голосовой движок недоступен')
+      transition('error')
+      return
+    }
+    // Новая попытка: всё, что относилось к прошлой, больше не актуально.
+    const attempt: Attempt = { cancelled: false }
+    attemptRef.current = attempt
+    discardRef.current = false
+    resetTranscript()
+    setError(null)
+    setLevel(0)
+    setRecordingSec(0)
+    speechSeenRef.current = false
+    setProgress(null)
+    transition('requesting')
+
+    let sid: string | null = null
+    let capture: PcmCapture | null = null
+    const isStale = (): boolean => attempt.cancelled || attemptRef.current !== attempt
+
+    try {
+      // Сначала сессия в main (модель/VAD поднимаются там), потом микрофон —
+      // так первый чанк не теряется. Оба шага под таймаутом: зависший IPC или
+      // неотвечающий микрофон не должны оставлять UI в «requesting».
+      //
+      // Поздний старт гасим ТОЛЬКО в ветке ошибки: при успешном старте
+      // отменять нечего (раньше именно это и ломало запись — сессию
+      // отменяли сразу после создания, а микрофон закрывали сразу после
+      // открытия).
+      const pendingStart = voiceApi.stream.start()
+      let started: { sessionId: string }
+      try {
+        started = await withTimeout(
+          pendingStart,
+          START_TIMEOUT_MS,
+          'Движок распознавания не отвечает — попробуйте ещё раз',
+        )
+      } catch (e) {
+        void pendingStart
+          .then(late => voiceApi.stream.cancel(late.sessionId))
+          .catch(() => { /* ignore */ })
+        throw e
+      }
+      sid = started.sessionId
+      // Пользователь мог отменить запись, пока поднималась сессия.
+      if (isStale()) {
+        void voiceApi.stream.cancel(sid).catch(() => { /* ignore */ })
+        return
+      }
+      sessionIdRef.current = sid
+
+      const chunkSize = 2048
+      const pendingCapture = startPcmCapture({
+        chunkSamples: chunkSize,
+        onChunk: (pcm) => {
+          // Хвост записи досылаем даже во время finish(): последний
+          // недобранный чанк уходит в pcmCapture.stop() и не должен теряться.
+          if (attempt.cancelled) return
+          const active = sessionIdRef.current
+          if (active) voiceApi.stream.chunk(active, pcm)
+        },
+      })
+      try {
+        capture = await withTimeout(
+          pendingCapture,
+          START_TIMEOUT_MS,
+          'Микрофон не отвечает — проверьте доступ к нему в системе',
+        )
+      } catch (e) {
+        // Микрофон, открывшийся после таймаута, сразу закрываем — иначе он
+        // остался бы активным и «занятым» для следующих попыток.
+        void pendingCapture.then(c => c.stop()).catch(() => { /* ignore */ })
+        throw e
+      }
+      if (isStale()) {
+        void capture.stop().catch(() => { /* ignore */ })
+        capture = null
+        void voiceApi.stream.cancel(sid).catch(() => { /* ignore */ })
+        if (sessionIdRef.current === sid) sessionIdRef.current = null
+        return
+      }
+      captureRef.current = capture
+      capture = null // владение перешло в ref
+      startTsRef.current = Date.now()
+      if (mountedRef.current) setRecordingSec(0)
+      timerRef.current = setInterval(() => {
+        if (mountedRef.current) setRecordingSec(Math.floor((Date.now() - startTsRef.current) / 1000))
+      }, 250)
+      transition('recording')
+    } catch (e) {
+      // Микрофон не дали / сессия не поднялась / таймаут — прибираем за собой.
+      if (capture) void capture.stop().catch(() => { /* ignore */ })
+      if (captureRef.current === capture) captureRef.current = null
+      if (sid) void voiceApi.stream.cancel(sid).catch(() => { /* ignore */ })
+      if (sessionIdRef.current === sid) sessionIdRef.current = null
+      clearTimers()
+      if (isStale()) {
+        transition('idle')
+        return
+      }
+      const msg = e instanceof TimeoutError
+        ? e.message
+        : e instanceof Error ? e.message : 'Не удалось начать запись'
+      setError(msg)
+      transition('error')
+    }
+  }, [transition, resetTranscript, clearTimers])
+
+  const stop = useCallback((): Promise<string> => finish(false), [finish])
+
+  /**
+   * Отмена записи. Работает из любого состояния, включая requesting и
+   * transcribing: именно этого не хватало, когда кнопка «залипала».
+   */
+  const cancel = useCallback(() => {
+    discardRef.current = true
+    const attempt = attemptRef.current
+    attemptRef.current = null
+    if (attempt) attempt.cancelled = true
+    const sid = sessionIdRef.current
+    sessionIdRef.current = null
+    clearTimers()
+    const capture = captureRef.current
+    captureRef.current = null
+    if (capture) void capture.stop().catch(() => { /* ignore */ })
+    if (sid) void window.syntee.voice?.stream.cancel(sid).catch(() => { /* ignore */ })
+    resetTranscript()
+    if (mountedRef.current) {
+      setLevel(0)
+      setRecordingSec(0)
+      setError(null)
+      setProgress(null)
+    }
+    setModelLoadingSafe(false)
+    transition('idle')
+  }, [clearTimers, setModelLoadingSafe, transition, resetTranscript])
+
+  // Cleanup при unmount — обязательно отменяем сессию, иначе модель будет
+  // ждать чанки, а микрофон останется занятым.
   useEffect(() => {
     return () => {
-      stopTimer()
-      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-        try { recorderRef.current.stop() } catch { /* ignore */ }
-      }
-      cleanupStream()
-      if (audioCtxRef.current) { try { audioCtxRef.current.close() } catch { /* ignore */ } }
-      progressUnsubRef.current?.()
+      clearTimers()
+      const attempt = attemptRef.current
+      attemptRef.current = null
+      if (attempt) attempt.cancelled = true
+      const sid = sessionIdRef.current
+      sessionIdRef.current = null
+      if (captureRef.current) { void captureRef.current.stop().catch(() => { /* ignore */ }) }
+      captureRef.current = null
+      if (sid) void window.syntee.voice?.stream.cancel(sid).catch(() => { /* ignore */ })
     }
-  }, [cleanupStream, stopTimer])
+  }, [clearTimers])
 
-  // Авто-сброс error → idle через 3.5с (чтобы бейдж ошибки не висел вечно).
+  // Авто-сброс ошибки, чтобы бейдж не висел вечно.
   useEffect(() => {
     if (state !== 'error') return
     const t = setTimeout(() => {
+      if (stateRef.current !== 'error') return
       setError(null)
-      setProgress(null)
-      setState('idle')
-    }, 3500)
+      transition('idle')
+    }, ERROR_CLEAR_MS)
     return () => clearTimeout(t)
-  }, [state])
+  }, [state, transition])
 
-  return { state, progress, error, recordingSec, modelLoading, start, stop, cancel }
+  // Ошибка сегмента, не сломавшая запись (state остался recording/idle),
+  // тоже не должна висеть вечно.
+  useEffect(() => {
+    if (!error || state === 'error') return
+    if (errorClearRef.current) clearTimeout(errorClearRef.current)
+    errorClearRef.current = setTimeout(() => {
+      errorClearRef.current = null
+      if (mountedRef.current) setError(null)
+    }, ERROR_CLEAR_MS)
+    return () => {
+      if (errorClearRef.current) { clearTimeout(errorClearRef.current); errorClearRef.current = null }
+    }
+  }, [error, state])
+
+  const transcript = confirmedText
+    ? (partialText ? joinSegments([confirmedText, partialText]) : confirmedText)
+    : partialText
+
+  return {
+    state,
+    progress,
+    error,
+    recordingSec,
+    modelLoading,
+    confirmedText,
+    partialText,
+    transcript,
+    level,
+    live,
+    start,
+    stop,
+    cancel,
+  }
 }

@@ -141,8 +141,11 @@ async function main() {
   check('stats.lists = 3', built.stats.lists === 3)
   check('stats.words > 30', built.stats.words > 30, built.stats.words)
   check('stats.approxPages >= 1', built.stats.approxPages >= 1)
-  // 6 заголовков контента + заголовок "Оглавление" перед TOC
-  check('outline: 7 заголовков', built.outline.length === 7, built.outline)
+  // 6 заголовков контента; заголовок «Оглавление» перед TOC — стиль
+  // TOCHeading (визуально заголовок, но не глава: иначе он попадает в само
+  // оглавление)
+  check('outline: 6 заголовков (TOC-заголовок не глава)', built.outline.length === 6, built.outline)
+  check('заголовок оглавления не в outline', !built.outline.some(h => h.text === 'Оглавление'), built.outline)
   check('outline[0] = h1', built.outline[0].level === 1 && built.outline[0].text === 'Тестовый документ')
 
   // --- sniffing размеров PNG ---

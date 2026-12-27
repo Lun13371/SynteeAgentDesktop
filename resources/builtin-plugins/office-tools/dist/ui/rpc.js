@@ -73,6 +73,31 @@ function registerHandlers(syntee) {
     return { ok: true }
   })
 
+  // ── 2.0: история версий, сравнение, откат, проверки ──
+  syntee.ui.handle('getHistory', async ({ path }) => {
+    const fs = require('fs')
+    if (!path || !fs.existsSync(path)) return { path: null, versions: [] }
+    const history = require('../lib/core/history')
+    const safefile = require('../lib/core/safefile')
+    return {
+      path,
+      current: safefile.versionOf(fs.readFileSync(path)),
+      versions: history.list(path).map(v => ({ id: v.id, at: v.at, size: v.size })),
+    }
+  })
+  syntee.ui.handle('diffVersion', async ({ path, version }) => {
+    const { officeHistory } = require('../tools/office')
+    return { text: await officeHistory({ path, action: 'diff', version }) }
+  })
+  syntee.ui.handle('restoreVersion', async ({ path, version }) => {
+    const { officeRestore } = require('../tools/office')
+    return { text: await officeRestore({ path, version }) }
+  })
+  syntee.ui.handle('checkFile', async ({ path, fix }) => {
+    const { checkFile } = require('../lib/checks')
+    return checkFile(path, { fix: !!fix })
+  })
+
   // ── Шаблоны ──
   syntee.ui.handle('getTemplates', async () => {
     const templates = require('../lib/templates')

@@ -48,6 +48,7 @@ function parseGradle(output: string): DiagnosticEntry[] {
 
 export const javaProvider: DiagnosticProvider = {
   name: 'java',
+  executesProjectCode: true,
 
   detect(dir) {
     return existsSync(join(dir, 'pom.xml')) ||

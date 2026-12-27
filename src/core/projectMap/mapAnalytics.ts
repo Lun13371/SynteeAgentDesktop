@@ -89,15 +89,33 @@ const ANALYTICS_TYPES: CodeEdgeType[] = ['calls', 'references', 'imports']
 // ─── Кэш снапшота графа ──────────────────────────────────────────────────────
 
 const snapshotCache = new Map<string, GraphSnapshot>()
+/**
+ * LRU-потолок кеша снимков: один снимок — до 20k узлов и 120k рёбер
+ * (несколько МБ), а ключ — projectId. Без лимита каждый открытый/запрошенный
+ * проект оставлял снимок до выхода из приложения. Держим только последние
+ * 2 проекта (активный + предыдущий); всё остальное пересобирается из SQLite
+ * по требованию.
+ */
+const SNAPSHOT_CACHE_CAP = 2
 
 /** Инвалидировать кэш (после пересборки/инкремента). */
 export function invalidateAnalytics(projectId: string): void {
   snapshotCache.delete(projectId)
 }
 
+/** Полная очистка кеша снимков (при остановке/выключении карты проектов). */
+export function clearAnalyticsCache(): void {
+  snapshotCache.clear()
+}
+
 export function getSnapshot(projectId: string): GraphSnapshot {
   const cached = snapshotCache.get(projectId)
-  if (cached) return cached
+  if (cached) {
+    // LRU: свежий хит переставляем в конец (Map хранит insertion-order).
+    snapshotCache.delete(projectId)
+    snapshotCache.set(projectId, cached)
+    return cached
+  }
 
   // Один дополнительный ряд отличает усечённую выборку от ровно заполненной.
   // Читаем отдельно: getGraph также загрузил бы ненужный второй набор рёбер.
@@ -140,6 +158,11 @@ export function getSnapshot(projectId: string): GraphSnapshot {
     coverage: { nodesTruncated, edgesTruncated }, builtAt: Date.now(),
   }
   snapshotCache.set(projectId, snapshot)
+  while (snapshotCache.size > SNAPSHOT_CACHE_CAP) {
+    const oldest = snapshotCache.keys().next().value
+    if (oldest === undefined) break
+    snapshotCache.delete(oldest)
+  }
   return snapshot
 }
 

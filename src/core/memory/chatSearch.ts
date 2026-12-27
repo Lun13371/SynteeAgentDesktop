@@ -67,20 +67,42 @@ export function sanitizeFtsQuery(query: string): string | null {
   const cleaned = trimmed.replace(/"/g, ' ').trim()
   if (cleaned.length < 3) return null
 
-  // Для длинных запросов — разбиваем на слова и ищем через OR
-  // Это даёт больше результатов (не требует точного совпадения всей фразы)
-  if (cleaned.length > 60) {
-    const words = cleaned.split(/\s+/)
-      .filter(w => w.length >= 3) // trigram требует минимум 3 символа
-      .slice(0, 8) // не больше 8 слов (FTS5 лимит)
-    if (words.length === 0) return null
-    if (words.length === 1) return `"${words[0]}"`
-    // OR-запрос: каждое слово как phrase
-    return words.map(w => `"${w}"`).join(' OR ')
-  }
+  const words = ftsTerms(cleaned)
+  if (words.length === 0) return null
+  if (words.length === 1) return `"${words[0]}"`
+  // OR по словам — для ЛЮБОГО запроса, а не только длиннее 60 символов.
+  // Раньше короткий русский вопрос превращался в точную фразу
+  // '"почему ломалось сжатие контекста"' и не находил перефразировки;
+  // теперь каждое слово ищется отдельным trigram-фразой.
+  return words.map(w => `"${w}"`).join(' OR ')
+}
 
-  // Для коротких запросов — phrase query (точная подстрока)
-  return `"${cleaned}"`
+/**
+ * Слова запроса для FTS5 trigram. Русские слова ≥6 символов усекаются на
+ * 2 символа окончания: trigram-фраза требует непрерывного совпадения, и
+ * 'память' не находил 'памяти', а 'памя' находит обе словоформы.
+ */
+function ftsTerms(query: string): string[] {
+  const words = query.split(/\s+/).filter(w => w.length >= 3)
+  const out: string[] = []
+  for (const raw of words) {
+    let w = raw
+    if (/^[а-яё]+$/i.test(w) && w.length >= 6) w = w.slice(0, w.length - 2)
+    if (!out.includes(w)) out.push(w)
+    if (out.length >= 8) break
+  }
+  return out
+}
+
+/**
+ * Абсолютная оценка bm25 (0..1). Раньше использовалась min-max нормализация
+ * внутри top-5: лучшее из найденного всегда получало ~1.0, даже если все
+ * совпадения слабые, и слабое сообщение обгоняло сильную запись памяти.
+ */
+function bm25Quality(bm25Score: number): number {
+  const q = Math.max(0, -bm25Score)
+  if (q <= 0) return 0.35
+  return q / (q + 2)
 }
 
 /** Scope filter для JOIN с chats. Возвращает [whereClause, args[]]. */
@@ -162,29 +184,8 @@ export function searchMessagesFTS(query: string, projectId?: string, limit = DEF
 
   if (rows.length === 0) return []
 
-  // Нормализуем score: bm25 отрицательный, чем ближе к 0 тем релевантнее.
-  // Конвертируем в 0..1 через сигмоиду. Для LIKE-fallback — фиксированный score.
-  let maxBm25 = -Infinity
-  let minBm25 = Infinity
-  for (const r of rows) {
-    if (r.bm25_score > maxBm25) maxBm25 = r.bm25_score
-    if (r.bm25_score < minBm25) minBm25 = r.bm25_score
-  }
-  const range = maxBm25 - minBm25
-
   return rows.map(r => {
-    let normalized: number
-    if (ftsQuery && range > 0) {
-      // -bm25 (больше = релевантнее), нормализуем в [0..1]
-      const inverted = -r.bm25_score
-      const invertedMax = -minBm25
-      const invertedMin = -maxBm25
-      normalized = (inverted - invertedMin) / (invertedMax - invertedMin)
-    } else if (ftsQuery) {
-      normalized = 0.7 // все одинаковые — даём базовый score
-    } else {
-      normalized = 0.3 // LIKE fallback — низкий score
-    }
+    const normalized = ftsQuery ? bm25Quality(r.bm25_score) : 0.3
     return {
       source: 'messages' as const,
       content: truncate(r.content),
@@ -263,30 +264,11 @@ export function searchChatSummaries(query: string, projectId?: string, limit = D
 
   if (rows.length === 0) return []
 
-  // Нормализуем score: bm25 отрицательный, инвертируем и масштабируем в 0..1.
-  let maxBm25 = -Infinity
-  let minBm25 = Infinity
-  for (const r of rows) {
-    if (r.bm25_score > maxBm25) maxBm25 = r.bm25_score
-    if (r.bm25_score < minBm25) minBm25 = r.bm25_score
-  }
-  const range = maxBm25 - minBm25
-
   const now = Date.now()
   const RECENT_WINDOW = 30 * 24 * 60 * 60 * 1000 // 30 дней
 
   return rows.map(r => {
-    let normalized: number
-    if (ftsQuery && range > 0) {
-      const inverted = -r.bm25_score
-      const invertedMax = -minBm25
-      const invertedMin = -maxBm25
-      normalized = (inverted - invertedMin) / (invertedMax - invertedMin)
-    } else if (ftsQuery) {
-      normalized = 0.65 // все одинаковые — базовый score для FTS5
-    } else {
-      normalized = 0.3 // LIKE fallback — низкий score
-    }
+    const normalized = ftsQuery ? bm25Quality(r.bm25_score) : 0.3
     // Recency boost: свежие резюме чуть выше (до +0.15)
     const age = now - r.updated_at
     const recencyBoost = Math.max(0, 1 - age / RECENT_WINDOW) * 0.15
@@ -312,24 +294,31 @@ export function searchChatSummaries(query: string, projectId?: string, limit = D
  */
 export function searchAgentLogs(query: string, projectId?: string, limit = DEFAULT_LIMIT, crossProject = false): SearchSourceResult[] {
   const db = getDB()
-  const likePattern = `%${query.trim().toLowerCase()}%`
+  // Раньше искалась одна точная фраза `LIKE '%весь запрос%'` — многословный
+  // русский вопрос почти всегда давал 0. Теперь OR по словам запроса, а
+  // score считается по числу совпавших слов (а не фиксированный за подстроку
+  // 'error' в любом логе).
+  const words = query.trim().toLowerCase().split(/\s+/).filter(w => w.length >= 3).slice(0, 6)
+  if (words.length === 0) return []
+  const patterns = words.map(w => `%${w}%`)
   const scope = scopeFilter(projectId, crossProject)
   const cutoff = Date.now() - 14 * 24 * 60 * 60 * 1000
+  const cond = patterns.map(() => `(LOWER(COALESCE(al.tool, '')) LIKE ?
+            OR LOWER(COALESCE(al.args, '')) LIKE ?
+            OR LOWER(COALESCE(al.result, '')) LIKE ?
+            OR LOWER(COALESCE(al.error, '')) LIKE ?)`).join(' OR ')
 
   const rows = db.prepare(
     `SELECT al.id, al.tool, al.args, al.result, al.error, al.created_at,
             al.chat_id, c.title
      FROM agent_logs al
      LEFT JOIN chats c ON c.id = al.chat_id
-     WHERE (LOWER(COALESCE(al.tool, '')) LIKE ?
-            OR LOWER(COALESCE(al.args, '')) LIKE ?
-            OR LOWER(COALESCE(al.result, '')) LIKE ?
-            OR LOWER(COALESCE(al.error, '')) LIKE ?)
+     WHERE (${cond})
        AND ${scope.where}
        AND al.created_at > ?
      ORDER BY al.created_at DESC
      LIMIT ?`
-  ).all(likePattern, likePattern, likePattern, likePattern, ...scope.args, cutoff, limit) as Array<{
+  ).all(...patterns.flatMap(p => [p, p, p, p]), ...scope.args, cutoff, limit) as Array<{
     id: string
     tool: string | null
     args: string | null
@@ -342,12 +331,11 @@ export function searchAgentLogs(query: string, projectId?: string, limit = DEFAU
 
   if (rows.length === 0) return []
 
-  // Score: error matches приоритетнее (0.8), result matches (0.6), args/tool (0.4)
-  const q = query.trim().toLowerCase()
   return rows.map(r => {
-    let score = 0.4 // базовый
-    if (r.error && r.error.toLowerCase().includes(q)) score = 0.8
-    else if (r.result && r.result.toLowerCase().includes(q)) score = 0.6
+    const hay = `${r.tool ?? ''} ${r.args ?? ''} ${r.result ?? ''} ${r.error ?? ''}`.toLowerCase()
+    const matched = words.filter(w => hay.includes(w)).length
+    // Больше совпавших слов → выше score; ошибки чуть приоритетнее.
+    const score = Math.min(0.65, 0.15 + matched * 0.12 + (r.error && matched > 0 ? 0.05 : 0))
 
     // Формируем content: tool + result/error (args могут быть огромными — truncate жёстче)
     const parts: string[] = []
@@ -434,26 +422,8 @@ export function searchPinnedMessages(query: string, projectId?: string, limit = 
 
   if (rows.length === 0) return []
 
-  let maxBm25 = -Infinity
-  let minBm25 = Infinity
-  for (const r of rows) {
-    if (r.bm25_score > maxBm25) maxBm25 = r.bm25_score
-    if (r.bm25_score < minBm25) minBm25 = r.bm25_score
-  }
-  const range = maxBm25 - minBm25
-
   return rows.map(r => {
-    let normalized: number
-    if (ftsQuery && range > 0) {
-      const inverted = -r.bm25_score
-      const invertedMax = -minBm25
-      const invertedMin = -maxBm25
-      normalized = (inverted - invertedMin) / (invertedMax - invertedMin)
-    } else if (ftsQuery) {
-      normalized = 0.7
-    } else {
-      normalized = 0.3
-    }
+    let normalized = ftsQuery ? bm25Quality(r.bm25_score) : 0.3
     // Pinned boost: +0.2 (но не больше 1)
     normalized = Math.min(1, normalized + 0.2)
     return {

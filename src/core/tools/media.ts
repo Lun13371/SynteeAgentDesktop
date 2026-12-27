@@ -7,7 +7,6 @@ import { resolveToolPath, type ToolResult } from './_shared'
 
 export interface MediaToolArgs { path: string; question?: string; task?: 'analyze' | 'transcribe' }
 export interface MediaToolOptions { signal?: AbortSignal; timeoutMs?: number; modelRole?: 'main' | 'subagent' }
-const MAX_MEDIA_BYTES = 14 * 1024 * 1024 // base64 + JSON remains below Gemini's 20MB inline request limit
 const AUDIO_MIMES: Record<string, string> = { '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.flac': 'audio/flac', '.ogg': 'audio/ogg', '.aac': 'audio/aac', '.aiff': 'audio/aiff', '.aif': 'audio/aiff' }
 const VIDEO_MIMES: Record<string, string> = { '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.mpeg': 'video/mpeg', '.mpg': 'video/mpeg' }
 
@@ -38,11 +37,11 @@ async function analyzeMediaFile(kind: MediaKind, args: MediaToolArgs, store: Sto
     const mime = (kind === 'audio' ? AUDIO_MIMES : VIDEO_MIMES)[ext]
     if (!mime) throw new Error(`Unsupported ${kind} file type ${ext || '(none)'}. Supported: ${Object.keys(kind === 'audio' ? AUDIO_MIMES : VIDEO_MIMES).join(', ')}. No automatic conversion is performed.`)
     const client = new AIClient(store)
-    client.validateMediaAssignment(kind, opts.modelRole)
+    const transport = client.validateMediaAssignment(kind, opts.modelRole)
     handle = await open(path, 'r')
     const stat = await handle.stat()
     if (!stat.isFile()) throw new Error('Path must refer to a regular local file.')
-    if (stat.size === 0 || stat.size > MAX_MEDIA_BYTES) throw new Error(`Media must be non-empty and at most 14 MiB (inline request limit). File size: ${stat.size} bytes. Split or convert the file first.`)
+    if (stat.size === 0 || stat.size > transport.maxBytes) throw new Error(`Media must be non-empty and at most ${Math.max(1, Math.floor(transport.maxBytes / (1024 * 1024)))} MiB (inline request limit for ${transport.type}). File size: ${stat.size} bytes. Split or convert the file first.`)
     // Bounded read on the same handle prevents file-growth races from bypassing the size limit.
     const data = Buffer.alloc(stat.size)
     let offset = 0

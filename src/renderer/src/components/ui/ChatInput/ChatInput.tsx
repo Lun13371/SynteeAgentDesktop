@@ -4,8 +4,8 @@ import ApprovalModeSelector from '../ApprovalModeSelector/ApprovalModeSelector'
 import ContextRing from '../ContextRing/ContextRing'
 import AttachmentPreviewModal from '../AttachmentPreviewModal/AttachmentPreviewModal'
 import { ProtectedVarsModal } from '../ProtectedVarsModal/ProtectedVarsModal'
-import { filterCommands, resolveSlashContext, getCommandArguments } from '../../../../../shared/slashCommands'
-import type { SlashCommand } from '../../../../../shared/slashCommands'
+import { filterCommands, resolveSlashContext, getCommandArguments, commandCategory } from '../../../../../shared/slashCommands'
+import type { SlashCommand, SlashCommandCategory } from '../../../../../shared/slashCommands'
 import { findMentionTokenNearCaret, mentionToAttachment } from '../../../../../shared/mentions'
 import type { Attachment, MentionItem, ApprovalMode, AutoModeSettings, LastTurnChanges, ProjectPermissionOverride } from '../../../../../shared/types'
 import type { OrchestrationModel, OrchestrationSelection } from '../../../../../shared/orchestration'
@@ -13,6 +13,8 @@ import { validateOrchestration, type OrchestrationIssueText } from '../../../uti
 import type { ContextInfo } from '../../../hooks/useContextCounter'
 import { useUIStore } from '../../../store/ui.store'
 import { useSettingsStore } from '../../../store/settings.store'
+import { readCompactPrefs } from '../../../utils/compactThresholds'
+import { resolveActiveContextBudget } from '../../../utils/contextBudget'
 import { useChatStore } from '../../../store/chat.store'
 import { tabActions } from '../../../store/tabs.store'
 import { playSendSound, playSteerSound } from '../../../utils/sounds'
@@ -88,6 +90,21 @@ interface ChatInputProps {
   workdir?: string
   /** Статистика сжатий сессии для ContextRing (кол-во + сэкономлено токенов). */
   compactSessionStats?: { count: number; totalTokensSaved: number }
+  /** Предпросмотр лёгкой очистки инструментов для кольца контекста. */
+  cleanupPreview?: import('../../../../../shared/compactPreview').CleanupPreview | null
+  /** Слот над инпут-блоком (напоминание о сжатии контекста). Рендерится
+   *  внутри .chat-input-wrap — контейнер абсолютный, снаружи карточка
+   *  не встала бы над полем. */
+  aboveInput?: React.ReactNode
+  /** Запуск существующего /compact из панели кольца контекста. */
+  onCompact?: (args?: string) => void | Promise<void>
+  /** Отмена идущего сжатия (кнопка в кольце контекста). */
+  onCompactCancel?: () => void
+  /** В этом чате прямо сейчас идёт сжатие (manual или фоновое). */
+  compactActive?: boolean
+  /** Текущий этап операции — показывается в кольце вместо «Сжать сейчас». */
+  compactPhase?: import('../../../../../shared/compactState').CompactPhase
+  compactTrigger?: import('../../../../../shared/compactState').CompactTrigger
   goal?: import('../../../../../shared/types/goal').ChatGoal | null
   onGoalChange?: (goal: import('../../../../../shared/types/goal').ChatGoal | null) => void
   /** Кастомные slash-команды (из .md-файлов). Загружаются в ChatPage и
@@ -160,6 +177,9 @@ function ChatInput({
   replyTo, onCancelReply,
   isGenerating, onStop,
   contextInfo, showContextRing = true,
+  cleanupPreview,
+  aboveInput, onCompact,
+  onCompactCancel, compactActive, compactPhase, compactTrigger,
   value, onChangeValue,
   inputHistory = [],
   mainModelId = '',
@@ -204,6 +224,22 @@ function ChatInput({
   const [projOverride, setProjOverride] = useState<ProjectPermissionOverride | null>(null)
   const [slashCmds, setSlashCmds] = useState<SlashCommand[]>([])
   const [slashIdx, setSlashIdx] = useState(0)
+  // Слеш-меню 2.0: категория (вкладка), счётчики по категориям и карточка
+  // подробностей выбранной команды. Карточка не сворачивается пользователем —
+  // она всегда видна, а прячется сама, только когда окно узкое и нужно отдать
+  // место списку команд (см. SlashMenu).
+  const [slashCategory, setSlashCategory] = useState<SlashCommandCategory | 'all'>('all')
+  const [slashCounts, setSlashCounts] = useState<Partial<Record<SlashCommandCategory | 'all', number>> | undefined>(undefined)
+  /**
+   * Закрывает слеш-меню целиком: список, счётчики вкладок и выбранную
+   * категорию. Без сброса категории меню оставалось висеть пустым
+   * («Ничего не найдено») уже после того, как ввод перестал быть командой.
+   */
+  const closeSlashMenu = () => {
+    setSlashCmds([])
+    setSlashCounts(undefined)
+    setSlashCategory('all')
+  }
   // Превью вложения из чипов инпут-бара (модалка-лайтбокс)
   const [previewAttachment, setPreviewAttachment] = useState<Attachment | null>(null)
   // ── Защищённые переменные (секреты) ──
@@ -315,16 +351,16 @@ function ChatInput({
     prevClearTokenRef.current = clearDraftToken
     if (liveTextRef.current === '') return
     applyLive('')
-    setSlashCmds([])
+    closeSlashMenu()
     setMentionItems([])
     mentionTokenRef.current = null
     if (textareaRef.current) textareaRef.current.style.height = 'auto'
   }, [clearDraftToken, applyLive])
 
-  // ── Голосовой ввод (STT) в инпут-баре — вынесен в хук useChatInputVoice ──
-  // Провайдер и размер модели читаются из персистентных настроек (electron-store).
-  // 'local' — локальный Whisper (оффлайн), 'groq' — Groq API fallback.
-  const { voice, isVoiceTyping, handleMicClick } = useChatInputVoice({
+  // ── Голосовой ввод (STT) — вынесен в хук useChatInputVoice ──
+  // Хук работает с единым движком (src/core/voice): провайдер, модель и
+  // живой режим берутся из настроек «Голос → Голосовой ввод».
+  const { voice, handleMicClick } = useChatInputVoice({
     value: liveText,
     onChangeValue: applyLive,
     textareaRef,
@@ -469,6 +505,25 @@ function ChatInput({
     argDismissedRef.current = null
   }, [chatId])
 
+  // Фильтр слеш-меню по запросу + выбранной категории. Счётчики считаются
+  // по полному совпадению запроса (до фильтра категории) — вкладки показывают,
+  // сколько команд каждого типа нашлось.
+  const filterSlash = (text: string, category: SlashCommandCategory | 'all') => {
+    if (text.startsWith('/') && text.length <= SLASH_MAX_CHARS && !text.includes(' ')) {
+      const all = filterCommands(text, customCommands)
+      const counts: Partial<Record<SlashCommandCategory | 'all', number>> = { all: all.length, system: 0, skills: 0, commands: 0, plugins: 0 }
+      for (const cmd of all) {
+        const cat = commandCategory(cmd)
+        counts[cat] = (counts[cat] ?? 0) + 1
+      }
+      setSlashCounts(counts)
+      setSlashCmds(category === 'all' ? all : all.filter(cmd => commandCategory(cmd) === category))
+      setSlashIdx(0)
+    } else {
+      closeSlashMenu()
+    }
+  }
+
   // Обновляем слеш-меню и @mention-меню при вводе
   const handleChange = (raw: string) => {
     // ── /orchestrate — одноразовая оркестрация ───────────────────────────
@@ -488,15 +543,7 @@ function ChatInput({
     // Показываем меню только если строка начинается с / и нет пробелов после
     // команды. Длину ограничиваем: после вставки мегабайтного текста фильтр
     // команд по всей строке не нужен (и команда такой длины не бывает).
-    if (text.startsWith('/') && text.length <= SLASH_MAX_CHARS && !text.includes(' ')) {
-      // Пробелов в строке нет → firstWord совпадает с text целиком
-      // (раньше ради этого значения делался split(' ') по всей строке).
-      const cmds = filterCommands(text, customCommands)
-      setSlashCmds(cmds)
-      setSlashIdx(0)
-    } else {
-      setSlashCmds([])
-    }
+    filterSlash(text, slashCategory)
 
     // ── Контекст команды: подсказки аргументов (пикер + free-text hint) ──
     // Выводится ИЗ ТЕКСТА (resolveSlashContext), а не только из выбора команды
@@ -599,7 +646,7 @@ function ChatInput({
       historyIdxRef.current = null
       argDismissedRef.current = null
       applyLive(liveText.replace(/^\/\S*\s*/, ''))
-      setSlashCmds([])
+      closeSlashMenu()
       closeArgPicker()
       onOrchestrationActivate?.()
       setTimeout(() => editorApiRef.current?.focus(), 0)
@@ -610,7 +657,7 @@ function ChatInput({
     historyIdxRef.current = null
     argDismissedRef.current = null
     applyLive(next)
-    setSlashCmds([])
+    closeSlashMenu()
     // Подсказка первого аргумента: enum → пикер опций, свободный текст →
     // карточка-подсказка (см. getCommandArguments — синтез из placeholder).
     const firstArg = getCommandArguments(cmd)[0]
@@ -704,6 +751,10 @@ function ChatInput({
     const cleanText = stripAttachTokens(liveText).trim()
     if (!cleanText && attachments.length === 0) return
     if (disabled && !isGenerating) return
+    // Пока идёт запись/подготовка голоса, отправлять нечего: распознанный
+    // текст ещё не пришёл, а отправка вычистила бы поле прямо посреди
+    // диктовки (итог потом вставился бы в пустое поле).
+    if (voiceActive) return
     // Оркестрация без исполнителя: ни Enter, ни кнопка ничего не отправляют.
     if (orchestrationBlocked) return
     // One-turn оркестрация: НЕ чистим поле оптимистично. Черновик и вложения
@@ -720,7 +771,7 @@ function ChatInput({
     if (!oneShotOrchestration) {
       applyLive('')
     }
-    setSlashCmds([])
+    closeSlashMenu()
     setMentionItems([])
     mentionTokenRef.current = null
     closeArgPicker()
@@ -745,12 +796,13 @@ function ChatInput({
     const cleanText = stripAttachTokens(liveText).trim()
     if (!cleanText && !hasAttachments) return
     if (disabled && !isGenerating) return
+    if (voiceActive) return
     const payload = liveText.trim()
     historyIdxRef.current = null
     pluginAutoReqRef.current++
     setPluginAuto(null)
     applyLive('')
-    setSlashCmds([])
+    closeSlashMenu()
     setMentionItems([])
     mentionTokenRef.current = null
     closeArgPicker()
@@ -764,7 +816,7 @@ function ChatInput({
     if (!text.trim()) return
     onSend(text.trim())
     historyIdxRef.current = null
-    setSlashCmds([])
+    closeSlashMenu()
     setMentionItems([])
     mentionTokenRef.current = null
     if (uiSounds) playSendSound()
@@ -1061,7 +1113,7 @@ function ChatInput({
         return
       }
       if (e.key === 'Escape') {
-        setSlashCmds([])
+        closeSlashMenu()
         return
       }
     }
@@ -1118,6 +1170,16 @@ function ChatInput({
       // (AgentConfirmDialog ловит тот же keydown на window и вызывает
       // respond), а не отправляет набранный в инпуте текст.
       if (document.querySelector('.agent-confirm-overlay')) return
+      // §voice-enter — голосовой ввод: Enter завершает диктовку (аналог
+      // повторного клика по микрофону), а не отправляет/внедряет сообщение.
+      // Пока идёт распознавание или подключение к микрофону — Enter ничего
+      // не делает: итог уже в пути, а отмена выбросила бы распознанный текст.
+      // Автоповтор удержания гасим: второй keydown пришёл бы уже в состоянии
+      // transcribing и отменил бы распознавание.
+      if (voiceActive) {
+        if (!e.repeat && voice.state === 'recording') handleMicClick()
+        return
+      }
       // §steer — удержание Enter = внедрить реплику в контекст работающего
       // агента (клавиатурный аналог удержания кнопки отправки). Условия те же:
       // есть текст или вложения, идёт генерация — то есть обычный Enter ушёл
@@ -1181,6 +1243,12 @@ function ChatInput({
   const micBusy = voice.modelLoading && !voiceActive && !liveText.trim() && !isGenerating
   // language — 'ru' (default) | 'en'. Selects localized toggle labels.
   const lang = useSettingsStore(s => (s.settings['language'] as 'ru' | 'en') ?? 'ru')
+  // Активный бюджет считается в core (профиль + пороги + теневой расчёт),
+  // чтобы кольцо не расходилось с main. Пока окно модели не известно — null,
+  // и интерфейс не рисует выдуманные числа.
+  const contextSettingsRaw = useSettingsStore(s => s.settings.contextSettings)
+  const compactPrefs = readCompactPrefs(contextSettingsRaw)
+  const ringContextBudget = resolveActiveContextBudget(contextInfo?.limit ?? 0, compactPrefs)
 
   // Breadcrumb пути рабочей директории: показываем последние 2 сегмента
   // с разделителем, если путь длиннее — добавляем многоточие спереди.
@@ -1200,6 +1268,10 @@ function ChatInput({
     <div
       className={`chat-input-wrap ${isIncognito ? 'chat-input-wrap--incognito' : ''}`}>
 
+      {/* Слот над инпут-блоком: напоминание о сжатии контекста (ChatPage).
+          Внутри wrap — потому что .chat-input-wrap абсолютно позиционирован. */}
+      {aboveInput}
+
       {/* ОСНОВНОЙ БЛОК — бейджи + инпут. */}
       <div className="chat-input-main">
         {/* Слеш-меню / @mention-меню / пикер аргументов команды */}
@@ -1207,6 +1279,12 @@ function ChatInput({
           slashCmds={slashCmds}
           slashIdx={slashIdx}
           slashQuery={liveText.startsWith('/') && !liveText.includes(' ') ? liveText.slice(1) : ''}
+          slashCategory={slashCategory}
+          slashCounts={slashCounts}
+          onSlashCategoryChange={next => {
+            setSlashCategory(next)
+            filterSlash(liveTextRef.current, next)
+          }}
           mentionItems={mentionItems}
           mentionIdx={mentionIdx}
           // Активное @mention-меню скрывает пикер аргументов (два меню на одном
@@ -1219,7 +1297,7 @@ function ChatInput({
           argPrefix={argPrefix}
           boxRef={boxRef}
           onSelectCommand={selectCommand}
-          onCloseSlash={() => setSlashCmds([])}
+          onCloseSlash={() => closeSlashMenu()}
           onSelectMention={selectMention}
           onCloseMention={() => { setMentionItems([]); mentionTokenRef.current = null }}
           onSelectArgChoice={selectArgChoice}
@@ -1253,7 +1331,6 @@ function ChatInput({
         workdir={workdir}
         workdirBreadcrumb={workdirBreadcrumb}
         voice={voice}
-        isVoiceTyping={isVoiceTyping}
         micBusy={micBusy}
         chatId={chatId}
         isIncognito={isIncognito}
@@ -1406,7 +1483,20 @@ function ChatInput({
           )}
 
           {showContextRing && !isIncognito && (
-            <ContextRing info={contextInfo ?? null} compactSessionStats={compactSessionStats} chatId={chatId} goal={goal} onGoalChange={onGoalChange} />
+            <ContextRing
+              info={contextInfo ?? null}
+              contextBudget={ringContextBudget}
+              compactSessionStats={compactSessionStats}
+              cleanupPreview={cleanupPreview}
+              chatId={chatId}
+              goal={goal}
+              onGoalChange={onGoalChange}
+              onCompact={onCompact}
+              compactActive={compactActive}
+              compactPhase={compactPhase}
+              compactTrigger={compactTrigger}
+              onCompactCancel={onCompactCancel}
+            />
           )}
 
           <ChatInputActionButton
@@ -1432,7 +1522,11 @@ function ChatInput({
         </div>
       </div>
 
-      <p className="chat-input-hint">Enter — отправить · Shift+Enter — новая строка · / — команды · /orchestrate — один ход с ревьюером · @ — файлы и сущности · удержать Enter или кнопку отправки — внедрить в контекст работающего агента</p>
+      <p className="chat-input-hint">
+        {voiceActive
+          ? 'Enter — закончить голосовой ввод · Shift+Enter — новая строка · / — команды · @ — файлы и сущности'
+          : 'Enter — отправить · Shift+Enter — новая строка · / — команды · /orchestrate — один ход с ревьюером · @ — файлы и сущности · удержать Enter или кнопку отправки — внедрить в контекст работающего агента'}
+      </p>
       <ChatActivityStrip />
       </div>
 

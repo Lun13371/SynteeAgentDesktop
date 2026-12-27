@@ -17,7 +17,9 @@
  * Cost-control:
  *   - Skip в инкогнито
  *   - Skip если user-msg <20 симв или slash-command
- *   - Skip если диалог уже экстрагировался (metadata->last_extracted_turn)
+ *   - Guard по turn'у: один и тот же (chatId, user, assistant) не извлекается
+ *     дважды — раньше end-of-task (немедленно) и idle-таймер (10 мин) звали
+ *     LLM по одному и тому же ответу, плодя смысловые дубли
  *   - Бесплатная fast-модель (роль 'memory' → ling / opencode-free)
  */
 
@@ -166,10 +168,11 @@ export async function extractFactsFromTurn(
 }
 
 function buildExtractPrompt(userMessage: string, assistantMessage: string): string {
-  // Ограничиваем длину — fast-модель не нужно кормить всем диалогом,
-  // только последний turn (user + assistant). 2000 симв на каждое.
-  const user = userMessage.slice(0, 2000)
-  const assistant = assistantMessage.slice(0, 2000)
+  // Ограничиваем длину — fast-модель не нужно кормить всем диалогом.
+  // Берём начало И конец: самое ценное (итог работы, решения, что осталось)
+  // обычно в хвосте длинного ответа, а раньше он срезался целиком.
+  const user = clipForExtract(userMessage)
+  const assistant = clipForExtract(assistantMessage)
   return `Extract long-term significant facts from the latest dialogue turn.
 
 User:
@@ -194,6 +197,10 @@ export async function extractAndSaveFacts(
   params: ExtractParams,
 ): Promise<ExtractResult> {
   if (!getMemorySettings().enabled || !getMemorySettings().auto) return { extracted: 0, episodic: false }
+  // Дедуп по turn'у живёт в main (chatShared.runTurnMemoryExtraction, ключ —
+  // id assistant-сообщения): один и тот же ответ, пришедший из end-of-task и
+  // idle-таймера, уходит в LLM один раз. Здесь извлечение само по себе
+  // идемпотентно по ключам/семантике saveMemoryItem.
   const { facts, error } = await extractFactsFromTurn(store, params)
   if (error) {
     return { extracted: 0, episodic: false, error }
@@ -229,6 +236,14 @@ export async function extractAndSaveFacts(
   }
 
   return { extracted: saved, episodic: false }
+}
+
+// ─── Обрезка длинных сообщений для LLM-извлечения ───────────────────────────
+
+/** Начало + конец сообщения: хвост длинного ответа содержит итог работы. */
+function clipForExtract(text: string, head = 1200, tail = 800): string {
+  if (text.length <= head + tail) return text
+  return `${text.slice(0, head)}\n…\n${text.slice(-tail)}`
 }
 
 // ─── Episodic sync: summary → memory_items ───────────────────────────────────

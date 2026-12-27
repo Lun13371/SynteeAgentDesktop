@@ -18,6 +18,12 @@ export type SlashCommandSource = 'builtin' | 'user' | 'project'
 
 export type SlashCommandMode = 'ask' | 'plan' | 'code'
 
+/** Откуда взялась команда: код Syntee, .md/.toml-команда, скилл или плагин. */
+export type SlashCommandOrigin = 'system' | 'command' | 'skill' | 'plugin'
+
+/** Категория для группировки и фильтров слеш-меню. */
+export type SlashCommandCategory = 'system' | 'skills' | 'plugins' | 'commands'
+
 /**
  * Описание одного аргумента slash-команды для пикера опций (enum).
  * Если у команды задано `arguments` с непустым `choices`, после выбора
@@ -63,6 +69,22 @@ export interface SlashCommand {
   skill?: string
   /** Маркер что это команда из .md-файла (а не из захардкоженного SLASH_COMMANDS). */
   custom?: boolean
+  /** Происхождение команды для группировки и карточки в слеш-меню. */
+  origin?: SlashCommandOrigin
+  /** Точный id скилла для one-shot активации (команды из скиллов). */
+  skillId?: string
+  /** Отображаемое имя скилла (для /-команды скилла). */
+  skillName?: string
+  /** Пакет/папка, из которой пришёл скилл или команда (для группировки). */
+  packageName?: string
+  /** Версия пакета/скилла из frontmatter. */
+  version?: string
+  /** Режим вызова скилла: оба способа / только вручную / только агент. */
+  invocation?: 'both' | 'manual' | 'model'
+  /** Подпись формата для карточки («Agent Skill», «Gemini TOML», …). */
+  formatLabel?: string
+  /** Условия применения скилла (Cursor globs / Copilot applyTo) для карточки. */
+  applyHint?: string
   /** Команда плагина (registerCommand). ChatPage перехватывает её ДО агента
    *  и вызывает IPC plugins:executeCommand — systemPrompt не используется. */
   plugin?: { pluginId: string; name: string }
@@ -196,12 +218,13 @@ User focus (optional): ${args || '(none — cover everything)'}
    }
    \`\`\`
    For each MCP, use the standard launch command for the package (e.g. on Windows: "cmd /c npx -y <package>"; on Linux/Mac: "npx -y <package>"). If the file already exists — use edit_file to add the key without removing existing servers. If a server has required env vars or positional args — do NOT invent values, use placeholders like "<API_KEY>" and tell the user to fill them in.
-   **6.2 Skills** — install from GitHub repo:
+   **6.2 Skills** — install from GitHub repo into its own package folder:
    1. run_command: \`git clone --depth 1 <repo-url> .tmp-skill-install\`
-   2. Find .md files with YAML frontmatter (\`---\\nname: ...\\ndescription: ...\\n---\`) via find_files
-   3. Copy each via read_file + write_file to ".syntee/skills/" (create dir if missing). On name conflict — prefix with repo name.
-   4. run_command: remove .tmp-skill-install ("Remove-Item -Recurse -Force .tmp-skill-install" on Windows; "rm -rf .tmp-skill-install" on Linux/Mac)
-   **6.3 Skills activation**: skills dropped into .syntee/skills/ are auto-enabled for this project by the app — the user does NOT need to toggle them manually. They will be active on the next message.
+   2. Move the WHOLE cloned repository (except .git) into ".syntee/skills/<package-name>/" (package name = repo name in kebab-case), preserving the structure: SKILL.md, skills/, commands/, references/, scripts/, assets/. Do NOT copy bare .md files into the skills root — every package lives in its own folder. Example: ".syntee/skills/superpowers/skills/brainstorming/SKILL.md", ".syntee/skills/superpowers/commands/plan.md".
+   3. If the repo holds a single skill (one SKILL.md, no commands/scripts) — use the skill name as the package folder ("frontend-design/SKILL.md").
+   4. If the package folder already exists — do not overwrite silently; report it and ask before replacing.
+   5. run_command: remove .tmp-skill-install ("Remove-Item -Recurse -Force .tmp-skill-install" on Windows; "rm -rf .tmp-skill-install" on Linux/Mac)
+   **6.3 Skills activation**: skills inside .syntee/skills/ are auto-enabled for this project and appear as slash commands (/{name}; on name conflicts /{package}:{name}) — the user does NOT need to toggle them manually. They will be active on the next message.
 
 7. **Report.** After install, output:
    - What was installed (id → type) and where
@@ -281,14 +304,14 @@ User focus (optional): ${args || '(none — cover everything)'}
     label: '/compact',
     description: 'Сжать контекст чата',
     icon: 'layers',
-    argumentHint: '[full | last] [фокус]',
+    argumentHint: '[full | last | smart | light] [фокус]',
     placeholder: 'фокус сжатия — что обязательно сохранить (необязательно)...',
     source: 'builtin',
     arguments: [
       {
         name: 'mode',
-        description: 'full — сжать ВСЮ историю в резюме, живым не остаётся ничего (по умолчанию). last — сжать всё, кроме последнего сообщения агента',
-        choices: ['full', 'last'],
+        description: 'full — сжать ВСЮ историю в резюме (по умолчанию). last — всё, кроме последнего сообщения агента. smart — умное сжатие со свежим хвостом. light — очистить только инструменты (повторы, перечитывания, устаревшие результаты) без AI-резюме',
+        choices: ['full', 'last', 'smart', 'light'],
         default: 'full',
       },
       {
@@ -447,26 +470,98 @@ export function parseSlashCommandWithCustom(
   return null
 }
 
+/** Категория команды для вкладок и группировки слеш-меню. */
+export function commandCategory(cmd: SlashCommand): SlashCommandCategory {
+  if (cmd.plugin) return 'plugins'
+  if (cmd.origin === 'skill' || cmd.skillId) return 'skills'
+  if (cmd.origin === 'command' || (cmd.custom && cmd.source && cmd.source !== 'builtin')) return 'commands'
+  if (cmd.custom) return 'commands'
+  return 'system'
+}
+
+/** Короткая подпись источника для строки меню и карточки. */
+export function describeCommandSource(cmd: SlashCommand): string {
+  if (cmd.plugin) return cmd.plugin.name
+  if (cmd.packageName) return cmd.packageName
+  if (cmd.source === 'user') return 'Глобальный'
+  if (cmd.source === 'project') return 'Проект'
+  return 'Syntee'
+}
+
 /**
- * Фильтрует команды по префиксу для автокомплита. Принимает optional custom
- * список — если передан, фильтрует по объединённому списку (builtin + custom).
+ * Фильтр слеш-меню по введённому тексту (`/que`).
+ * Ищет по имени (сначала префикс, потом вхождение), пакету и описанию;
+ * системные команды с точным совпадением имени всегда выше.
  */
-export function filterCommands(query: string, customCommands: SlashCommand[] = []): SlashCommand[] {
+export function filterCommands(
+  query: string,
+  customCommands: SlashCommand[] = [],
+  options: { category?: SlashCommandCategory | 'all' } = {},
+): SlashCommand[] {
   if (!query.startsWith('/')) return []
   const q = query.slice(1).toLowerCase()
   if (q.includes(' ')) return []
+  const category = options.category && options.category !== 'all' ? options.category : undefined
   const all = [...SLASH_COMMANDS, ...customCommands]
-  // Dedup по name — builtin имеет приоритет (он первый в массиве).
   const seen = new Set<string>()
-  const result: SlashCommand[] = []
-  for (const cmd of all) {
-    if (seen.has(cmd.name)) continue
-    if (cmd.name.startsWith(q)) {
-      seen.add(cmd.name)
-      result.push(cmd)
-    }
+  const ranked: Array<{ cmd: SlashCommand; rank: number; index: number }> = []
+  all.forEach((cmd, index) => {
+    // Dedup по name — builtin имеет приоритет (он первый в массиве).
+    if (seen.has(cmd.name)) return
+    if (category && commandCategory(cmd) !== category) return
+    const name = cmd.name.toLowerCase()
+    let rank = -1
+    if (!q || name === q) rank = 0
+    else if (name.startsWith(q)) rank = 1
+    else if (name.includes(q)) rank = 2
+    else if ((cmd.packageName ?? '').toLowerCase().includes(q)) rank = 3
+    else if ((cmd.description ?? '').toLowerCase().includes(q)) rank = 4
+    if (rank < 0) return
+    seen.add(cmd.name)
+    ranked.push({ cmd, rank, index })
+  })
+  ranked.sort((a, b) => a.rank - b.rank || a.index - b.index)
+  return ranked.map(row => row.cmd)
+}
+
+// ─── Шаблоны аргументов команд ──────────────────────────────────────────────
+
+const ARG_PLACEHOLDER = /\$(ARGUMENTS|ARGS|\d)\b/g
+
+/** Есть ли в шаблоне плейсхолдеры аргументов ($ARGUMENTS / $ARGS / $1..$9). */
+export function hasArgPlaceholders(template: string): boolean {
+  ARG_PLACEHOLDER.lastIndex = 0
+  return ARG_PLACEHOLDER.test(template)
+}
+
+/**
+ * Подстановка аргументов в шаблон команды. Без плейсхолдеров аргумент
+ * дописывается в конец (историческое поведение Syntee).
+ */
+export function renderCommandTemplate(template: string, args: string): string {
+  const cleanArgs = args.trim()
+  if (!hasArgPlaceholders(template)) {
+    return cleanArgs ? `${template}\n\nArgument: ${cleanArgs}` : template
   }
-  return result
+  const tokens = cleanArgs ? cleanArgs.split(/\s+/) : []
+  return template.replace(ARG_PLACEHOLDER, (_all, token: string) => {
+    if (token === 'ARGUMENTS' || token === 'ARGS') return cleanArgs
+    const position = Number(token)
+    return tokens[position - 1] ?? ''
+  })
+}
+
+/**
+ * Текст запроса для агента после выбора команды.
+ * У команд-скиллов тело команды — это скилл (инъектится one-shot), а текст
+ * пользователя — аргументы; если их нет, просим применить скилл явно.
+ */
+export function resolveCommandPrompt(cmd: SlashCommand, args: string): string {
+  if (cmd.origin === 'skill') {
+    const text = args.trim()
+    return text || `Примени скилл «${cmd.skillName ?? cmd.name}» к этому запросу.`
+  }
+  return cmd.systemPrompt(args)
 }
 
 /**
@@ -478,14 +573,17 @@ export function filterCommands(query: string, customCommands: SlashCommand[] = [
 export function hydrateCommands(cmds: SlashCommand[]): SlashCommand[] {
   return cmds.map(c => {
     if (typeof c.systemPrompt === 'function') return c
+    if (c.plugin) return { ...c, systemPrompt: () => '' }
+    if (c.origin === 'skill') {
+      return {
+        ...c,
+        systemPrompt: (args: string) => resolveCommandPrompt({ ...c, systemPrompt: () => '' }, args),
+      }
+    }
     const template = c.promptTemplate ?? ''
-    const hasArgs = c.hasArgsPlaceholder ?? false
     return {
       ...c,
-      systemPrompt: (args: string) => {
-        if (hasArgs) return template.replace(/\$ARGS/g, args || '')
-        return args ? `${template}\n\nArgument: ${args}` : template
-      },
+      systemPrompt: (args: string) => renderCommandTemplate(template, args),
     }
   })
 }
@@ -562,7 +660,7 @@ export function resolveSlashContext(text: string, customCommands: SlashCommand[]
 
 // ─── /compact — разбор аргументов ───────────────────────────────────────────
 
-export type CompactMode = 'full' | 'last'
+export type CompactMode = 'full' | 'last' | 'smart' | 'light'
 
 export interface CompactArgs {
   mode: CompactMode
@@ -574,20 +672,27 @@ export interface CompactArgs {
 export const COMPACT_FOCUS_MAX_CHARS = 500
 
 /**
- * Разбирает аргументы `/compact [full|last] [фокус...]`.
+ * Разбирает аргументы `/compact [full|last|smart|light] [фокус...]`.
  *
- * Первый токен считается режимом ТОЛЬКО если это ровно `full` или `last`.
+ * Первый токен считается режимом ТОЛЬКО если это ровно одно из имён режимов.
  * Иначе весь текст — фокус (как `/compact <instructions>` в Claude Code),
  * а режим остаётся дефолтным `full`. Так опечатка не переключает режим молча:
  * `/compact lst` → full + фокус «lst» (видно в divider'е), а не «сжал по-другому».
+ *
+ * Режимы:
+ *   full  — вся live-история в резюме (tail пустой);
+ *   last  — всё, кроме последнего сообщения агента;
+ *   smart — свежий связный хвост + relevance-гейт (то же, что у автосжатия);
+ *   light — лёгкая очистка ИНСТРУМЕНТОВ без AI-резюме (повторы, перечитывания,
+ *           устаревшие тяжёлые результаты → архив с [recall:id]).
  */
 export function parseCompactArgs(args?: string): CompactArgs {
   const raw = (args ?? '').trim()
   if (!raw) return { mode: 'full', focus: '' }
-  const head = /^(full|last)(?:\s+|$)/i.exec(raw)
+  const head = /^(full|last|smart|light)(?:\s+|$)/i.exec(raw)
   if (!head) return { mode: 'full', focus: raw.slice(0, COMPACT_FOCUS_MAX_CHARS) }
   return {
-    mode: head[1].toLowerCase() === 'last' ? 'last' : 'full',
+    mode: head[1].toLowerCase() as CompactMode,
     focus: raw.slice(head[0].length).trim().slice(0, COMPACT_FOCUS_MAX_CHARS),
   }
 }

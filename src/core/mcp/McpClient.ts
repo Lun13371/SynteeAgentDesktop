@@ -60,6 +60,8 @@ export class McpClient {
   private _lastLogFlushAt = 0
   /** Pending-флаг: addLog накопил записи, но флэш отложен из-за троттла. */
   private _logFlushPending = false
+  /** Идущее подключение — общий промис для параллельных вызовов connect(). */
+  private _connectPromise: Promise<void> | null = null
   /** Callbacks оповещают McpManager об изменениях статуса/тулов/логов. */
   onStatusChange?: (status: McpConnectionStatus, error?: string) => void
   onToolsChange?: (tools: McpToolRuntime[]) => void
@@ -156,10 +158,23 @@ export class McpClient {
 
   /**
    * Подключается к серверу и получает список тулов.
-   * Повторный вызов при уже активном подключении — no-op.
+   * Повторный вызов во время активного подключения не запускает вторую
+   * попытку, но и не возвращает управление сразу — ждёт тот же промис.
+   *
+   * §extensions-access: раньше при статусе 'connecting' вызов был полным
+   * no-op, и вызывающий (request_access → connectForAccess) получал «нет
+   * соединения» у живого, нормально подключающегося сервера — тумблер в
+   * настройках успевал запустить подключение в фоне раньше нас.
    */
   async connect(): Promise<void> {
-    if (this._status === 'connected' || this._status === 'connecting') return
+    if (this._status === 'connected') return
+    if (this._connectPromise) return this._connectPromise
+    this._connectPromise = this.runConnect().finally(() => { this._connectPromise = null })
+    return this._connectPromise
+  }
+
+  /** Одна фактическая попытка подключения (обёрнута в общий промис connect()). */
+  private async runConnect(): Promise<void> {
     this._connectStartedAt = Date.now()
     this.setStatus('connecting')
     const transportDesc = this.config.transport === 'stdio'

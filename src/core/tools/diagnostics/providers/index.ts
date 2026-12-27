@@ -6,7 +6,10 @@ import type { DiagnosticProvider } from '../types'
 
 // TypeScript / JavaScript
 import { typescriptProvider } from './typescript'
+import { tsconfigProvider } from './tsconfig'
 import { eslintProvider } from './eslint'
+import { cssProvider } from './css'
+import { electronIpcProvider } from './electronIpc'
 
 // Python
 import { pythonProvider } from './python'
@@ -137,7 +140,10 @@ import { markdownProvider } from './markdown'
 export const DIAGNOSTIC_PROVIDERS: DiagnosticProvider[] = [
   // Основные языки
   typescriptProvider,
+  tsconfigProvider,
   eslintProvider,
+  cssProvider,
+  electronIpcProvider,
   pythonProvider,
   goProvider,
   rustProvider,

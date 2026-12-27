@@ -3,6 +3,7 @@
 // compatibility — all existing `import { X } from '../types'` keep working.
 
 export * from './chat'
+export * from './projectStatus'
 export * from './attachment'
 export * from './question'
 export * from './provider'
@@ -19,3 +20,4 @@ export * from './ipc'
 export * from './protectedVars'
 export * from './dot'
 export * from './taskSummary'
+export * from './projectSources'

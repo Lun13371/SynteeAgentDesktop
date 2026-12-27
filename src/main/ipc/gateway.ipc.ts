@@ -30,12 +30,18 @@ export interface GatewayModel {
   supports_streaming?: boolean
   supports_tools?: boolean
   supports_vision?: boolean
+  /** Модальности модели/группы из админки Gateway (null = не задано). */
+  input_modalities?: string[] | null
+  output_modalities?: string[] | null
   max_tokens?: number
   /** Режимы мышления из конфига группы (уровни reasoning_effort). */
   reasoning?: { supported: boolean; levels: string[] }
   pricing?: {
     input_price: number
     output_price: number
+    /** Опциональные тарифы кэша в тех же единицах, что input_price/output_price. */
+    cache_read_price?: number
+    cache_write_price?: number
     unit: string
   }
   api_type?: string
@@ -84,9 +90,14 @@ export interface ProviderStatusRow {
 }
 
 /** Преобразует GatewayModel в ModelMeta для UI/ModelPicker. */
-function toModelMeta(m: GatewayModel): ModelMeta {
+export function toModelMeta(m: GatewayModel): ModelMeta {
   const caps: ModelMeta['capabilities'] = []
-  if (m.supports_vision) caps.push('vision')
+  // input_modalities приходят из админки Gateway; null → «неизвестно» (не «ничего»).
+  const inputs = m.input_modalities ?? undefined
+  const outputs = m.output_modalities ?? undefined
+  if (m.supports_vision || inputs?.includes('image')) caps.push('vision')
+  if (inputs?.includes('video')) caps.push('video')
+  if (inputs?.includes('audio')) { caps.push('audio_input'); caps.push('stt') }
   if (m.supports_tools) caps.push('tools')
   if (m.supports_streaming) caps.push('code')
   // Группа с настроенным reasoning-конфигом → capability для фильтров UI
@@ -114,8 +125,10 @@ function toModelMeta(m: GatewayModel): ModelMeta {
       ? price * priceMultiplier : undefined
   const inputPrice = tokenPrice(m.pricing?.input_price)
   const outputPrice = tokenPrice(m.pricing?.output_price)
+  const cacheReadPrice = tokenPrice(m.pricing?.cache_read_price)
+  const cacheWritePrice = tokenPrice(m.pricing?.cache_write_price)
 
-  return {
+  const meta: ModelMeta = {
     id: m.id,
     providerId: GATEWAY_PROVIDER_ID,
     name: m.display_name || m.id,
@@ -124,9 +137,15 @@ function toModelMeta(m: GatewayModel): ModelMeta {
     outputPrice,
     speed,
     capabilities: caps,
+    inputModalities: inputs,
+    outputModalities: outputs,
     description: m.description ?? (m.routing_mode ? `Маршрут: ${m.routing_mode}` : undefined),
     reasoning: m.reasoning,
   }
+  // Preserve optional cache tariffs only when gateway returned valid numbers.
+  if (cacheReadPrice !== undefined) meta.cacheReadPrice = cacheReadPrice
+  if (cacheWritePrice !== undefined) meta.cacheWritePrice = cacheWritePrice
+  return meta
 }
 
 /**

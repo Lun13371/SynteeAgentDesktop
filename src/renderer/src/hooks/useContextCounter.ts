@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { IPC_EVENTS } from '@shared/constants'
 import {
   contextPct, contextPercent, contextStatus, estimateDraftTokens,
-  type ContextUsageBreakdown, type ContextUsagePayload, type ContextUsageScope, type ContextUsageSource,
+  type ContextUsageBreakdown, type ContextUsagePayload, type ContextUsageScope, type ContextUsageSource, type ContinuityStats,
 } from '@shared/contextUsage'
 
 /**
@@ -15,6 +15,7 @@ import {
  * показывали разное состояние для одного и того же значения.
  */
 export interface ContextInfo {
+  chatId?: string
   /** Токенов в ОДНОМ запросе (не сумма за ход) + текущий черновик. */
   estimated: number
   limit: number
@@ -45,6 +46,8 @@ export interface ContextInfo {
   pricing: { inputPerM: number; outputPerM: number } | null
   estimatedCostCents: number | null
   compressed?: boolean
+  /** Показатели восстановления после сжатия (приходят с context:usage). */
+  continuity?: ContinuityStats
 }
 
 interface UseContextCounterOptions {
@@ -98,7 +101,8 @@ export function useContextCounter({
       // сабагенты писали свои цифры в кольцо открытого чата («странно между
       // сообщениями»). Теперь все эмиттеры обязаны его передавать.
       if (!data.chatId || data.chatId !== chatId) return
-      const merged: ContextUsagePayload = { ...data, ...lastCostRef.current }
+      const merged: ContextUsagePayload = { ...data, ...lastCostRef.current,
+        continuity: data.continuity ?? lastPushRef.current?.continuity }
       lastPushRef.current = merged
       if (data.pricing !== undefined) pricingRef.current = data.pricing
       // Последнее измерение побеждает — и real, и estimate. Каждый раунд
@@ -142,7 +146,6 @@ export function useContextCounter({
   // только в chat:send.
   useEffect(() => {
     if (!enabled || !chatId) return
-    setInfo(null)
     lastPushRef.current = null
     pricingRef.current = null
     lastCostRef.current = null
@@ -198,7 +201,7 @@ export function useContextCounter({
     }
   }, [chatId, currentInput, enabled, modelId])
 
-  return info
+  return enabled && info?.chatId === chatId ? info : null
 }
 
 function buildContextInfo(
@@ -217,6 +220,7 @@ function buildContextInfo(
   const status = contextStatus(contextPct(total, push.limit))
 
   return {
+    chatId: push.chatId,
     estimated: total,
     limit: push.limit,
     percent,
@@ -246,5 +250,6 @@ function buildContextInfo(
     pricing: push.pricing ?? fallbackPricing ?? null,
     estimatedCostCents: push.estimatedCostCents ?? null,
     compressed: push.compressed,
+    continuity: push.continuity,
   }
 }

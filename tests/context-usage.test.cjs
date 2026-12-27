@@ -161,9 +161,11 @@ test('estimating and reconciling a same-request partition counts every input tok
   assert.equal(missingEstimate.breakdown.history, 0, 'provider total alone cannot identify history usage')
 })
 
+const governor = load('src/core/context/contextGovernor.ts')
 test('per-provider context limits do not mix same-model IDs across assignments or phases', () => {
   const { getModelContextWindow } = load('src/core/context/contextManager.ts', {
     '../tokens/usageTracker': usage,
+    './contextGovernor': governor,
     '../tokens/modelCatalog': { getCatalogModel: () => null },
     '../tokens/ModelContextLimits': { getContextLimit: () => 128_000 },
     '../../shared/data/builtinModels': { BUILTIN_MODELS: [] },
@@ -172,6 +174,7 @@ test('per-provider context limits do not mix same-model IDs across assignments o
       GATEWAY_PROVIDER_ID: 'syntee-gateway',
       getGatewayModelsCache: () => [{ id: 'routed', contextWindow: 1_048_576 }],
     },
+    './summaryQuality': load('src/core/context/summaryQuality.ts', { '../tokens/usageTracker': usage }),
   })
   const store = {
     modelAssignments: [{ role: 'main', modelId: 'routed', providerId: 'syntee-gateway' }],

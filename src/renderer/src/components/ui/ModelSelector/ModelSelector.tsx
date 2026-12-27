@@ -13,6 +13,11 @@ import { useRecentModelsStore, resolveRecentModels, resolvePinnedModels } from '
 import { useAuthStore } from '../../../store/auth.store'
 import MiniUptimeBar from '../MiniUptimeBar/MiniUptimeBar'
 import { whileHoverSm, whileTapSm, springHover, whileHoverTiny, whileTapTiny } from '../../../utils/motionPresets'
+import {
+  configFromSpecs,
+  configFromGatewayLevels,
+  reasoningOptionLabel,
+} from '../../../../../shared/reasoningModels'
 import './ModelSelector.css'
 
 interface ModelSelectorProps {
@@ -44,6 +49,8 @@ export default function ModelSelector({ modelId, providerId, onChange }: ModelSe
   const [loading, setLoading] = useState(true)
   const [dropPos, setDropPos] = useState<{ top?: number; bottom?: number; left: number; width: number; openUp: boolean; maxH: number } | null>(null)
   const [hovered, setHovered] = useState<ModelMeta | null>(null)
+  // Индекс подсвеченного снизу пункта (↑/↓ в поиске), null — ничего не выбрано.
+  const [kbIndex, setKbIndex] = useState<number | null>(null)
   const [tooltipPos, setTooltipPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 })
   const btnRef = useRef<HTMLButtonElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -183,6 +190,7 @@ export default function ModelSelector({ modelId, providerId, onChange }: ModelSe
       setQuery('')
       setHovered(null)
       setCtxMenu(null)
+      setKbIndex(null)
     }
   }, [open, authUser, gatewayModelsRaw.length, gatewayLastFetch, gatewayError, gatewayLoad])
 
@@ -251,7 +259,7 @@ export default function ModelSelector({ modelId, providerId, onChange }: ModelSe
     const dropLeft = dropPos?.left ?? 0
     const dropW = dropPos?.width ?? 320
     const tooltipW = 220
-    const tooltipH = 280 // примерная высота тултипа с caps + description
+    const tooltipH = 310 // примерная высота тултипа: строки статов + уровни мышления + caps + description
     const rightLeft = dropLeft + dropW + 8
     const left = rightLeft + tooltipW > window.innerWidth - 8
       ? dropLeft - tooltipW - 8
@@ -327,18 +335,30 @@ export default function ModelSelector({ modelId, providerId, onChange }: ModelSe
   // моделях это вызывало лаг при открытии дропдауна.
   type Row =
     | { type: 'header'; providerId: string; key: string }
-    | { type: 'item'; model: ModelMeta; key: string }
+    | { type: 'item'; model: ModelMeta; key: string; itemIndex: number }
 
   const rows = useMemo<Row[]>(() => {
     const out: Row[] = []
+    let itemIndex = 0
     for (const [pid, mods] of Object.entries(grouped)) {
       out.push({ type: 'header', providerId: pid, key: `h-${pid}` })
       for (const m of mods) {
-        out.push({ type: 'item', model: m, key: `i-${m.id}-${m.providerId}` })
+        out.push({ type: 'item', model: m, key: `i-${m.id}-${m.providerId}`, itemIndex: itemIndex++ })
       }
     }
     return out
   }, [grouped])
+
+  // Плоский список моделей (без заголовков групп) — для клавиатурной навигации.
+  const itemRows = useMemo(
+    () => rows.filter((r): r is Extract<Row, { type: 'item' }> => r.type === 'item'),
+    [rows],
+  )
+  const itemCount = itemRows.length
+  useEffect(() => { setKbIndex(null) }, [query, activeCaps, priceFilter])
+  useEffect(() => {
+    setKbIndex(i => (i !== null && i >= itemCount ? null : i))
+  }, [itemCount])
 
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -364,6 +384,67 @@ export default function ModelSelector({ modelId, providerId, onChange }: ModelSe
     setAssignment(next)
     setOpen(false)
   }
+
+  // ── Клавиатурная навигация по списку (фокус в поле поиска) ────────────────
+  // ↑/↓ — движение по моделям (заголовки групп пропускаются), Enter — выбор,
+  // Esc — закрыть. Подсвеченный пункт доскролливается виртуализатором.
+  const scrollKbIntoView = (index: number) => {
+    const target = itemRows[index]
+    if (!target) return
+    const rowIdx = rows.findIndex(r => r.key === target.key)
+    if (rowIdx >= 0) virtualizer.scrollToIndex(rowIdx, { align: 'auto' })
+  }
+
+  const moveKb = (dir: 1 | -1) => {
+    if (itemCount === 0) return
+    const next = kbIndex == null
+      ? (dir === 1 ? 0 : itemCount - 1)
+      : Math.min(itemCount - 1, Math.max(0, kbIndex + dir))
+    setKbIndex(next)
+    scrollKbIntoView(next)
+  }
+
+  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      setOpen(false)
+      return
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      moveKb(e.key === 'ArrowDown' ? 1 : -1)
+      return
+    }
+    if (e.key === 'Enter') {
+      const target = kbIndex != null ? itemRows[kbIndex] : itemRows[0]
+      if (target) {
+        e.preventDefault()
+        handleSelect(target.model)
+      }
+    }
+  }
+
+  // Поддерживаемые уровни мышления для тултипа: gateway metadata приоритетна,
+  // иначе спеки каталога (reasoning_options). Нет данных — строки нет.
+  const hoveredReasoning = useMemo(() => {
+    if (!hovered) return null
+    const gwReasoning = gatewayModelsRaw.find(g => g.id === hovered.id)?.reasoning ?? hovered.reasoning
+    if (gwReasoning) {
+      if (!gwReasoning.supported) return null
+      const cfg = configFromGatewayLevels(gwReasoning.levels)
+      return {
+        always: false,
+        levels: cfg.options.filter(o => o.value).map(o => reasoningOptionLabel(o.value)),
+      }
+    }
+    const cfg = configFromSpecs(hovered.reasoningOptions)
+    if (!cfg) return null
+    if (cfg.paramType === 'always_on') return { always: true, levels: [] as string[] }
+    return {
+      always: false,
+      levels: cfg.options.filter(o => o.value).map(o => reasoningOptionLabel(o.value)),
+    }
+  }, [hovered, gatewayModelsRaw])
 
   return (
     <div className="model-selector">
@@ -417,6 +498,7 @@ export default function ModelSelector({ modelId, providerId, onChange }: ModelSe
                     placeholder="Поиск моделей..."
                     value={query}
                     onChange={e => setQuery(e.target.value)}
+                    onKeyDown={handleSearchKeyDown}
                   />
                   {query && (
                     <motion.button
@@ -633,7 +715,7 @@ export default function ModelSelector({ modelId, providerId, onChange }: ModelSe
                         return (
                           <div
                             key={row.key}
-                            className={`model-selector-item ${isActive ? 'model-selector-item--active' : ''} ${isGatewayModel ? 'model-selector-item--gateway' : ''}`}
+                            className={`model-selector-item ${isActive ? 'model-selector-item--active' : ''} ${isGatewayModel ? 'model-selector-item--gateway' : ''}${kbIndex === row.itemIndex ? ' model-selector-item--kb' : ''}`}
                             style={{
                               position: 'absolute',
                               top: 0,
@@ -650,21 +732,23 @@ export default function ModelSelector({ modelId, providerId, onChange }: ModelSe
                             <div className="model-selector-item-row">
                               <BrandAvatar logo={mLogo} fallbackColor={getProviderColor(m.providerId)} size={16} className="model-selector-item-logo" />
                               <span className="model-selector-item-name">{m.name}</span>
-                              {/* Мини-иконки capabilities + бейдж FREE. Иконки,
-                                  совпадающие с активным фильтром, подсвечены. */}
-                              {(m.capabilities.length > 0 || isModelFree(m)) && (
-                                <span className="model-selector-item-meta">
-                                  {m.capabilities.slice(0, 4).map(c => (
-                                    <AppIcon
-                                      key={c}
-                                      name={CAP_ICONS[c]}
-                                      size="xs"
-                                      className={`model-selector-cap-icon ${activeCaps.includes(c) ? 'model-selector-cap-icon--active' : ''}`}
-                                    />
-                                  ))}
-                                  {isModelFree(m) && <span className="model-free-badge">FREE</span>}
-                                </span>
-                              )}
+                              {/* Компактная мета справа: размер контекста,
+                                  мини-иконки capabilities + бейдж FREE.
+                                  Иконки, совпадающие с активным фильтром, подсвечены. */}
+                              <span className="model-selector-item-meta">
+                                {m.contextWindow > 0 && (
+                                  <span className="model-selector-item-ctx">{formatCtx(m.contextWindow)}</span>
+                                )}
+                                {m.capabilities.slice(0, 4).map(c => (
+                                  <AppIcon
+                                    key={c}
+                                    name={CAP_ICONS[c]}
+                                    size="xs"
+                                    className={`model-selector-cap-icon ${activeCaps.includes(c) ? 'model-selector-cap-icon--active' : ''}`}
+                                  />
+                                ))}
+                                {isModelFree(m) && <span className="model-free-badge">FREE</span>}
+                              </span>
                               {isGatewayModel && status !== 'unknown' && (
                                 <span
                                   className={`model-status-badge model-status-badge--${status}`}
@@ -732,6 +816,14 @@ export default function ModelSelector({ modelId, providerId, onChange }: ModelSe
                     {SPEED_LABEL[hovered.speed]}
                   </span>
                 </div>
+                {hoveredReasoning && (
+                  <div className="mpt-row">
+                    <span className="mpt-label">Мышление</span>
+                    <span className="mpt-val mpt-val--wrap">
+                      {hoveredReasoning.always ? 'Всегда' : hoveredReasoning.levels.join(' · ')}
+                    </span>
+                  </div>
+                )}
                 {hovered.capabilities.length > 0 && (
                   <div className="mpt-caps">
                     {hovered.capabilities.map(c => (

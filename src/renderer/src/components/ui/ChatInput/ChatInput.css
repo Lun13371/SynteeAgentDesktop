@@ -566,6 +566,79 @@
   border-radius: 2px;
 }
 
+/* ── §voice-on-stop: выезжающий микрофон над кнопкой Stop ───────────────
+   Обёртка держит габариты кнопки, чтобы вёрстка строки не прыгала.
+   Сама кнопка микрофона живёт поверх (absolute) и выкатывается вверх. */
+.chat-input-action-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+}
+
+.chat-input-voice-overlay {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 4px);
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: var(--accent-bg);
+  color: #000000;
+  cursor: pointer;
+  z-index: 3;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+
+/* Курсор переходит на микрофон через 4px зазора — прячем кнопку с
+   задержкой (140мс в onMouseLeave), этого хватает. Мост не нужен. */
+
+.chat-input-voice-overlay:hover {
+  opacity: 0.88;
+}
+
+.chat-input-voice-overlay span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.chat-input-voice-overlay svg {
+  color: #000000 !important;
+  stroke: #000000 !important;
+  opacity: 1 !important;
+}
+
+/* Запись с верхней кнопки: красный фон + пульс, как у основной recording. */
+.chat-input-voice-overlay--recording {
+  background: #ef4444 !important;
+  color: #ffffff !important;
+  animation: voice-rec-pulse 1.4s ease-in-out infinite;
+}
+
+.chat-input-voice-overlay--recording svg {
+  color: #ffffff !important;
+  stroke: #ffffff !important;
+}
+
+.chat-input-voice-overlay--busy {
+  background: var(--bg-hover) !important;
+  color: var(--accent) !important;
+  opacity: 0.85;
+}
+
+.chat-input-voice-overlay--busy svg {
+  color: var(--accent) !important;
+  stroke: var(--accent) !important;
+}
+
 /* Иконки внутри кнопки — всегда чёрные, без прозрачности */
 .chat-input-action-btn svg {
   color: #000000 !important;
@@ -1104,6 +1177,10 @@
   align-items: center;
   gap: 6px;
   margin-bottom: 4px;
+  /* Контейнер для @container: правая пилюля сжимается вместе с зоной ввода
+     (в узком разделённом чате текст уровня мышления прячется). */
+  container-type: inline-size;
+  container-name: chat-status-row;
 }
 
 /* ── Скролл бейджей статус-строки ──────────────────────────────────────────
@@ -1178,20 +1255,61 @@
   background: color-mix(in srgb, #f59e0b 20%, transparent);
 }
 
-/* Правая группа status-row: селектор мышления + селектор модели.
+/* Правая группа status-row: единая пилюля «мышление │ модель».
    Прижата к правому краю; мышление всегда слева от модели. Когда
    у модели нет мышления — ReasoningSelector не рендерится и модель
-   остаётся прижатой справа (margin-left:auto живёт на группе). */
+   остаётся в пилюле одна. */
 .chat-input-status-right {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 0;
   margin-left: auto;
   flex-shrink: 0;
+  border: 1px solid color-mix(in srgb, var(--text-secondary) 25%, transparent);
+  border-radius: 20px;
+  background: color-mix(in srgb, var(--text-secondary) 14%, transparent);
+  overflow: hidden;
+  transition: border-color 0.15s, background 0.15s;
 }
-/* Внутри правой группы авто-отступ модели не нужен — группа уже прижата */
+/* Внутренние кнопки теряют собственные рамку и фон — они части одной пилюли;
+   подсветка остаётся только на наведённой/открытой половине. */
+.chat-input-status-right .rs-btn,
+.chat-input-status-right .rs-badge,
+.chat-input-status-right .model-selector-badge {
+  border: 0;
+  background: transparent;
+  border-radius: 0;
+  height: 22px;
+  padding-top: 0;
+  padding-bottom: 0;
+  transition: background 0.15s, color 0.15s;
+}
+.chat-input-status-right .rs-btn:hover,
+.chat-input-status-right .model-selector-badge:hover {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: transparent;
+  color: var(--accent);
+}
+.chat-input-status-right .rs-btn--active {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: transparent;
+}
+/* Внутри правой группы авто-отступ модели не нужен — группа уже прижата.
+   Левый бортик — тонкий разделитель между половинами пилюли. */
 .chat-input-status-right .model-selector {
   margin-left: 0;
+  border-left: 1px solid color-mix(in srgb, var(--text-secondary) 20%, transparent);
+}
+/* Модель без мышления — единственная половина пилюли, разделитель не нужен */
+.chat-input-status-right .model-selector:first-child {
+  border-left: 0;
+}
+
+/* Узкая колонка (разделённый чат): у мышления остаётся только индикатор
+   глубины, текст уровня скрывается. */
+@container chat-status-row (max-width: 560px) {
+  .chat-input-status-right .rs-btn-val { display: none; }
+  .chat-input-status-right .rs-btn { padding-left: 7px; padding-right: 7px; }
 }
 
 /* Workdir-бейдж — индикатор рабочей директории чата (как cwd-indicator
@@ -1587,6 +1705,17 @@
   box-shadow: 0 2px 8px rgba(239, 68, 68, 0.35) !important;
   max-width: 320px;
 }
+/* Превью распознаваемой фразы в бейдже записи (живой режим): одна строка
+   с многоточием, чтобы бейдж не разъезжался на длинной диктовке. */
+.chat-input-voice-badge-preview {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.85;
+  font-weight: 400;
+}
+
 /* Пульсирующая красная точка для индикации активной записи. */
 .chat-input-voice-badge-dot {
   display: inline-block;

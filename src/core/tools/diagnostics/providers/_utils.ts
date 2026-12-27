@@ -1,6 +1,7 @@
 // Shared provider helpers.
 import { resolve, normalize } from 'path'
 import { existsSync, readdirSync } from 'fs'
+import { noteFilteredEntries } from '../runner'
 import type { DiagnosticEntry, DiagRunResult } from '../types'
 
 function normalizedPath(value: string): string {
@@ -10,10 +11,14 @@ function normalizedPath(value: string): string {
 
 export function filterEntriesByFiles(entries: DiagnosticEntry[], dir: string, files: string[]): DiagnosticEntry[] {
   const resolvedFiles = new Set(files.map((file) => normalizedPath(resolve(dir, file))))
-  return entries.filter((entry) => {
+  const kept = entries.filter((entry) => {
     if (!entry.file) return true
     return resolvedFiles.has(normalizedPath(resolve(dir, entry.file)))
   })
+  // Сообщаем трассе, сколько находок отброшено: иначе прогон с exit!=0 и
+  // пустым результатом выглядел как неразобранный вывод.
+  noteFilteredEntries(entries.length - kept.length)
+  return kept
 }
 
 export function hasFileWithExt(dir: string, ext: string): boolean {
@@ -47,9 +52,19 @@ export function parseColonFormat(output: string, source: string, severityMap?: (
   for (const line of output.replace(/\r\n/g, '\n').split('\n')) {
     const m = line.match(/^(.+?):(\d+)(?::(\d+))?:\s*(.+)$/)
     if (!m) continue
-    const rest = m[4], lower = rest.toLowerCase()
-    const severity = lower.startsWith('warning') || lower.startsWith('note') ? 'warning' : severityMap?.(rest) ?? 'error'
-    entries.push({ file: m[1].trim(), line: Number(m[2]), col: m[3] ? Number(m[3]) : undefined, severity, message: rest.replace(/^(error|warning|note)[:\s]+/i, '').trim(), source })
+    const raw = m[4]
+    // yamllint/jshint-подобный вывод: "[error] bad indent (indentation)".
+    const level = raw.match(/^\[(error|warning|info|note)\]\s*/i)
+    const rest = level ? raw.slice(level[0].length) : raw
+    const lower = rest.toLowerCase()
+    const severity = level
+      ? (level[1].toLowerCase() === 'error' ? 'error' : 'warning')
+      : lower.startsWith('warning') || lower.startsWith('note') ? 'warning' : severityMap?.(rest) ?? 'error'
+    const code = rest.match(/\(([\w./-]+)\)\s*$/)?.[1]
+    entries.push({
+      file: m[1].trim(), line: Number(m[2]), col: m[3] ? Number(m[3]) : undefined,
+      severity, message: rest.replace(/^(error|warning|note)[:\s]+/i, '').trim(), source, code,
+    })
   }
   return entries
 }

@@ -4,6 +4,10 @@
  * Краткая заметка: какие плагины включены, их promptDescription (короткое
  * описание из манифеста), виджеты и теги. Имена тулов уже есть в schemas.
  * Если плагинов нет — пустая строка (секция не добавляется).
+ *
+ * §prompt-plugins: раньше формат интерактивной карточки и правило тегов
+ * повторялись у КАЖДОГО плагина. Теперь общее правило объясняется один раз,
+ * а у плагина остаются только его виджеты и теги.
  */
 
 import type { PluginPromptInfo } from '../../../shared/types'
@@ -21,21 +25,29 @@ export function buildPluginsBlock(
       const widgets = p.widgets
         .map(w => w.description ? `${w.name} (${w.description})` : w.name)
         .join(', ')
-      line += `\n  Widgets: ${widgets}. To show an interactive card in chat, the plugin tool can return JSON: {"__plugin_ui__":true,"pluginId":"${p.id}","entry":"<widget html file>","data":<any json>,"height":<px>}`
+      line += `\n  Widgets: ${widgets}`
     }
     if (p.messageTags?.length) {
       const tags = p.messageTags
         .map(t => t.description ? `<${t.tag}> (${t.description})` : `<${t.tag}>`)
         .join(', ')
-      line += `\n  Message tags: ${tags}. You may embed a paired tag like <tag attr="value">…</tag> (or self-closing <tag attr="value"/>) directly in your reply text — the app renders it as an interactive card for the user. Use only the listed tags.`
+      line += `\n  Message tags: ${tags}`
     }
     return line
   }) ?? []
+  const withWidgets = (plugins ?? []).filter(p => p.widgets?.length)
+  const withTags = (plugins ?? []).filter(p => p.messageTags?.length)
   let block = ''
   if (plugins?.length) {
     block += `## Active plugins (${plugins.length})
 
 ${lines.join('\n')}`
+    if (withWidgets.length) {
+      block += `\n\nTo show an interactive card in chat, the plugin tool returns JSON: {"__plugin_ui__":true,"pluginId":"<id>","entry":"<widget html file>","data":<any json>,"height":<px>}`
+    }
+    if (withTags.length) {
+      block += `\n\nYou may embed a listed message tag as <tag attr="value">…</tag> (or self-closing) directly in your reply text — the app renders it as an interactive card. Use only the listed tags.`
+    }
   }
   // Статические секции промпта (registerPromptSection) — инструкции
   // плагинов, действующие всё время их работы.

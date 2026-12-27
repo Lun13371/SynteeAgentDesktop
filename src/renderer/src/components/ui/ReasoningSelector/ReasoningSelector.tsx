@@ -1,9 +1,10 @@
-import { useState, useRef, useEffect, useMemo, type ReactNode } from 'react'
+import { useState, useRef, useEffect, useMemo, useId } from 'react'
 import { createPortal } from 'react-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   configFromSpecs,
   configFromGatewayLevels,
+  reasoningOptionLabel,
   type ModelReasoningConfig,
 } from '../../../../../shared/reasoningModels'
 import type { ModelMeta } from '../../../../../shared/types'
@@ -18,67 +19,113 @@ interface ReasoningSelectorProps {
   onChange: (value: string) => void
 }
 
-const PANEL_WIDTH = 264
+const PANEL_WIDTH = 268
 
-// ── Иконки режимов — единый набор для бейджа и панели ───────────────────────
-// Каждому режиму — своя уникальная иконка (stroke, currentColor),
-// размером управляет size — в бейдже и в списке они одинаковые.
+// ── Индикатор глубины мышления ──────────────────────────────────────────────
+// Единый для бейджа и панели: 5 полосок, заполнено ровно столько, сколько
+// «глубины» у выбранного режима (off → 0 … high → 4, xhigh → 5, max → 5).
+// Цвет растёт по шкале: off → серый, low → голубой, medium → сиреневый,
+// high → розовый, xhigh → тёплый градиент (оранжевый → розовый),
+// max/ultra → переливающийся градиент (бирюза → сиреневый → розовый).
+// Так верхние ступени визуально отличаются, а не выглядят одинаково.
 
-const MODE_ICON_PATHS: Record<string, ReactNode> = {
-  // off — перечёркнутый круг
-  off: (<>
-    <circle cx="12" cy="12" r="8.2" stroke="currentColor" strokeWidth="1.9" />
-    <path d="M6.2 6.2l11.6 11.6" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
-  </>),
-  // minimal — маленькая искра (точка с лучами)
-  minimal: (<>
-    <path d="M12 4.5l1.1 4.4 4.4 1.1-4.4 1.1L12 15.5l-1.1-4.4-4.4-1.1 4.4-1.1L12 4.5z" fill="currentColor" />
-    <circle cx="18" cy="18" r="1.6" fill="currentColor" opacity="0.7" />
-  </>),
-  // low — молния
-  low: (<path d="M13 2L4.5 13.5H11L9.5 22 19 10h-6.5L13 2z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" strokeLinecap="round" />),
-  // medium — звезда
-  medium: (<path d="M12 2.5l2.6 5.6 6.1.7-4.6 4.1 1.3 6-5.4-3.1-5.4 3.1 1.3-6-4.6-4.1 6.1-.7L12 2.5z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" strokeLinecap="round" />),
-  // high — двойная искра
-  high: (<>
-    <path d="M10 2.5l1.3 3.9 3.9 1.3-3.9 1.3L10 12.9l-1.3-3.9-3.9-1.3 3.9-1.3L10 2.5z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" strokeLinecap="round" />
-    <path d="M17.5 11l.9 2.4 2.4.9-2.4.9-.9 2.4-.9-2.4-2.4-.9 2.4-.9.9-2.4z" fill="currentColor" />
-  </>),
-  // xhigh / max — кристалл
-  max: (<>
-    <path d="M7 3h10l4 6-9 12L3 9l4-6z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
-    <path d="M7 3l5 6 5-6M3 9h18M12 9v12" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
-  </>),
-  // toggle on — питание
-  on: (<>
-    <path d="M12 3v8" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-    <path d="M7 6.5a7.5 7.5 0 1 0 10 0" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
-  </>),
-  // budget — шкала со стрелкой
-  budget: (<>
-    <path d="M4 16a8.5 8.5 0 0 1 16 0" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
-    <path d="M12 16l4-5" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
-    <circle cx="12" cy="16" r="1.7" fill="currentColor" />
-  </>),
-  // always-on — бесконечность
-  always: (<path d="M8 9c-2.2 0-3.5 1.4-3.5 3s1.3 3 3.5 3c3.4 0 4.6-6 8-6 2.2 0 3.5 1.4 3.5 3s-1.3 3-3.5 3c-3.4 0-4.6-6-8-6z" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />),
+const BAR_HEIGHTS = [4, 6.5, 9, 11.5, 13.5]
+
+type EffortLevel = 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+/** Сколько полосок заполнено: 0 — мышление выключено, 5 — максимум. */
+function effortSteps(config: ModelReasoningConfig, value: string): number {
+  if (!value || value === 'off' || value === 'none') return 0
+  switch (config.paramType) {
+    case 'always_on': return 5
+    case 'toggle': return 4
+    case 'thinking_budget': {
+      const n = parseInt(value)
+      if (Number.isNaN(n)) return 2
+      if (n <= 1024) return 1
+      if (n <= 4096) return 2
+      if (n <= 10000) return 3
+      if (n <= 24000) return 4
+      return 5
+    }
+    default:
+      if (value === 'minimal') return 1
+      if (value === 'low') return 2
+      if (value === 'medium') return 3
+      if (value === 'high') return 4
+      return 5
+  }
 }
 
-/** Уникальная иконка режима мышления. Одинаковая в бейдже и в панели. */
-function ModeIcon({ value, size }: { value: string; size: number }) {
-  const key =
-    !value || value === 'off' ? 'off'
-    : value === 'minimal' ? 'minimal'
-    : value === 'low' ? 'low'
-    : value === 'medium' ? 'medium'
-    : value === 'high' ? 'high'
-    : value === 'xhigh' || value === 'max' || value === 'ultra' ? 'max'
-    : value === 'on' ? 'on'
-    : /^\d+$/.test(value) ? 'budget'
-    : 'high'
+/** Цветовая ступень индикатора и подписей. */
+function effortLevel(config: ModelReasoningConfig, value: string): EffortLevel {
+  const steps = effortSteps(config, value)
+  if (steps <= 0) return 'off'
+  if (steps <= 2) return 'low'
+  if (steps === 3) return 'medium'
+  if (steps === 4) return 'high'
+  // Верхняя ступень: max/ultra и большой бюджет — «переливающийся» уровень,
+  // xhigh и средний бюджет — тёплый градиент.
+  if (value === 'max' || value === 'ultra') return 'max'
+  if (/^\d+$/.test(value)) return parseInt(value) >= 32000 ? 'max' : 'xhigh'
+  return 'xhigh'
+}
+
+function ReasonBars({
+  steps,
+  level,
+  size = 14,
+}: {
+  steps: number
+  level: EffortLevel
+  size?: number
+}) {
+  // Свой id градиента на каждый индикатор: у бейджа и строк панели разные svg.
+  const gradId = `rsb${useId().replace(/[^a-zA-Z0-9]/g, '')}`
+  const gradient = level === 'xhigh' || level === 'max'
+  const onFill = gradient ? `url(#${gradId})` : undefined
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
-      {MODE_ICON_PATHS[key]}
+    <svg
+      className={`rs-bars rs-bars--${level}`}
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+    >
+      {gradient && (
+        <defs>
+          <linearGradient id={gradId} x1="0" y1="0" x2="1" y2="0">
+            {level === 'xhigh' ? (
+              <>
+                <stop offset="0" stopColor="#fb923c" />
+                <stop offset="1" stopColor="#f472b6" />
+              </>
+            ) : (
+              <>
+                <stop offset="0" className="rs-grad-stop rs-grad-stop--1" stopColor="#22d3ee" />
+                <stop offset="0.5" className="rs-grad-stop rs-grad-stop--2" stopColor="#a78bfa" />
+                <stop offset="1" className="rs-grad-stop rs-grad-stop--3" stopColor="#f472b6" />
+              </>
+            )}
+          </linearGradient>
+        </defs>
+      )}
+      {BAR_HEIGHTS.map((h, i) => {
+        const on = i < steps
+        return (
+          <rect
+            key={i}
+            x={0.5 + i * 3.2}
+            y={14 - h}
+            width={2.2}
+            height={h}
+            rx={1.1}
+            className={`rs-bar${on ? ' rs-bar--on' : ''}`}
+            style={on && onFill ? { fill: onFill } : undefined}
+          />
+        )
+      })}
     </svg>
   )
 }
@@ -101,25 +148,31 @@ function optionDesc(config: ModelReasoningConfig, value: string): string {
   }
 }
 
-/** Интенсивность мышления для цветовой градации: off → нейтральный,
- *  low → голубой, medium → янтарный, high → фиолетово-розовый.
- *  Бюджетные параметры мапятся по величине токенов. */
-function effortLevel(config: ModelReasoningConfig, value: string): 'off' | 'low' | 'medium' | 'high' {
-  if (!value || value === 'off') return 'off'
-  switch (config.paramType) {
-    case 'thinking_budget': {
-      const n = parseInt(value)
-      if (Number.isNaN(n)) return 'medium'
-      if (n <= 5000) return 'low'
-      if (n <= 16000) return 'medium'
-      return 'high'
-    }
-    case 'toggle':
-      return 'medium'
-    default:
-      if (value === 'minimal' || value === 'low') return 'low'
-      if (value === 'medium') return 'medium'
-      return 'high'
+// ── Память уровня мышления по модели ────────────────────────────────────────
+// У каждой модели своя шкала (low/medium/high, 1k..64k, toggle): запоминаем
+// выбор per-model, чтобы при возврате к модели восстановить именно её уровень.
+// Хранится локально в renderer — это UI-предпочтение, не состояние чата.
+
+const MEMORY_KEY = 'syntee.reasoningByModel'
+
+function readReasoningMemory(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(MEMORY_KEY)
+    const parsed = raw ? JSON.parse(raw) : null
+    return parsed && typeof parsed === 'object' ? parsed as Record<string, string> : {}
+  } catch {
+    return {}
+  }
+}
+
+function rememberReasoning(modelId: string, value: string) {
+  if (!modelId) return
+  try {
+    const memory = readReasoningMemory()
+    memory[modelId] = value
+    localStorage.setItem(MEMORY_KEY, JSON.stringify(memory))
+  } catch {
+    // localStorage недоступен — память просто не сохраняется
   }
 }
 
@@ -181,6 +234,24 @@ export default function ReasoningSelector({ modelId, value, onChange }: Reasonin
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config])
 
+  // Восстановление уровня при смене модели: запоминаем выбор уходящей модели и
+  // применяем запомненный у новой (если он поддерживается её шкалой). На первом
+  // маунте не трогаем value — источник истины там состояние чата.
+  const prevModelRef = useRef(modelId)
+  useEffect(() => {
+    const prev = prevModelRef.current
+    if (prev === modelId) return
+    prevModelRef.current = modelId
+    if (prev) rememberReasoning(prev, value)
+    if (!config || config.paramType === 'always_on') return
+    const remembered = readReasoningMemory()[modelId]
+    if (!remembered) return
+    if (!config.options.some(o => o.value === remembered)) return
+    if (remembered === (value || config.default)) return
+    onChange(remembered)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modelId, config])
+
   useEffect(() => {
     if (!open) return
     const handler = (e: MouseEvent) => {
@@ -188,8 +259,18 @@ export default function ReasoningSelector({ modelId, value, onChange }: Reasonin
       const panel = document.getElementById('rs-panel')
       if (!panel?.contains(e.target as Node)) setOpen(false)
     }
+    const keyHandler = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        setOpen(false)
+      }
+    }
     document.addEventListener('mousedown', handler)
-    return () => document.removeEventListener('mousedown', handler)
+    document.addEventListener('keydown', keyHandler)
+    return () => {
+      document.removeEventListener('mousedown', handler)
+      document.removeEventListener('keydown', keyHandler)
+    }
   }, [open])
 
   if (!config) return null
@@ -197,18 +278,32 @@ export default function ReasoningSelector({ modelId, value, onChange }: Reasonin
   if (config.paramType === 'always_on') {
     return (
       <span className="rs-badge" title={config.hint}>
-        <span className="rs-badge-ico">
-          <ModeIcon value="always" size={11} />
+        <span className="rs-badge-bars">
+          <ReasonBars steps={5} level="high" size={13} />
         </span>
-        thinking
+        Thinking
       </span>
     )
   }
 
   const effectiveValue = value || config.default
   const current = config.options.find(o => o.value === effectiveValue) ?? config.options[0]
-  // Цветовая градация иконки по интенсивности мышления
+  // Цветовая градация и заполнение индикатора по интенсивности мышления
   const level = effortLevel(config, current.value)
+  const steps = effortSteps(config, current.value)
+
+  // Двухпозиционный toggle (мышление вкл/выкл): меню из двух строк не нужно —
+  // один клик по бейджу переключает режим.
+  const isTwoState = config.paramType === 'toggle' && config.options.length === 2
+  const toggleValue = isTwoState
+    ? (current.value ? '' : (config.options.find(o => o.value)?.value ?? 'on'))
+    : ''
+
+  const commit = (next: string) => {
+    rememberReasoning(modelId, next)
+    onChange(next)
+    setOpen(false)
+  }
 
   const openPanel = () => {
     if (!btnRef.current) return
@@ -231,23 +326,26 @@ export default function ReasoningSelector({ modelId, value, onChange }: Reasonin
       <motion.button
         ref={btnRef}
         className={`rs-btn${open ? ' rs-btn--active' : ''}`}
-        onClick={openPanel}
-        title=""
+        onClick={isTwoState ? () => commit(toggleValue) : openPanel}
+        title={isTwoState ? (current.value ? 'Мышление включено — клик выключит' : 'Мышление выключено — клик включит') : config.hint}
+        aria-label={`Уровень мышления: ${reasoningOptionLabel(current.value)}`}
         whileTap={whileTapSm}
         transition={springHover}
       >
-        <span className={`rs-btn-ico rs-btn-ico--${level}`}>
-          <ModeIcon value={current.value} size={12} />
+        <span className={`rs-btn-bars rs-btn-bars--${level}`}>
+          <ReasonBars steps={steps} level={level} size={14} />
         </span>
-        <span className="rs-btn-val">{current.label}</span>
-        <svg className="rs-btn-chevron" viewBox="0 0 10 6" fill="none">
-          <path d="M1 1l4 4 4-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
-        </svg>
+        <span className="rs-btn-val">{reasoningOptionLabel(current.value)}</span>
+        {!isTwoState && (
+          <svg className="rs-btn-chevron" viewBox="0 0 10 6" fill="none">
+            <path d="M1 1l4 4 4-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
+          </svg>
+        )}
       </motion.button>
 
       {/* Дропдаун — AnimatePresence даёт анимацию и открытия, и закрытия
           (раньше был обычный conditional render без exit-transition). */}
-      {createPortal(
+      {!isTwoState && createPortal(
         <AnimatePresence>
           {open && (
             <motion.div
@@ -260,29 +358,28 @@ export default function ReasoningSelector({ modelId, value, onChange }: Reasonin
               transition={{ type: 'spring', stiffness: 420, damping: 32 }}
             >
               <div className="rs-panel-head">
-                <span className="rs-panel-title">
-                  <svg width="9" height="9" viewBox="0 0 24 24" fill="none">
-                    <path d="M12 2l1.5 4.5L18 8l-4.5 1.5L12 14l-1.5-4.5L6 8l4.5-1.5L12 2z"
-                      stroke="currentColor" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round"/>
-                  </svg>
-                  Мышление
-                </span>
+                <span className="rs-panel-title">Глубина мышления</span>
               </div>
-              {/* Вертикальный список режимов — как списки в ModelSelector. */}
+              {/* Вертикальный список режимов: индикатор + название + пояснение. */}
               <div className="rs-list">
                 {config.options.map(opt => {
                   const active = opt.value === current.value
+                  const optLevel = effortLevel(config, opt.value)
                   return (
                     <motion.button
                       key={opt.value || 'off'}
-                      className={`rs-row rs-row--${effortLevel(config, opt.value)}${active ? ' rs-row--active' : ''}`}
-                      onClick={() => { onChange(opt.value); setOpen(false) }}
+                      className={`rs-row rs-row--${optLevel}${active ? ' rs-row--active' : ''}`}
+                      onClick={() => commit(opt.value)}
                       whileTap={whileTapListItem}
                       transition={springHover}
                     >
-                      <span className="rs-row-ico"><ModeIcon value={opt.value} size={14} /></span>
-                      <span className="rs-row-label">{opt.label}</span>
-                      <span className="rs-row-desc">{optionDesc(config, opt.value)}</span>
+                      <span className="rs-row-bars">
+                        <ReasonBars steps={effortSteps(config, opt.value)} level={optLevel} size={15} />
+                      </span>
+                      <span className="rs-row-text">
+                        <span className="rs-row-label">{reasoningOptionLabel(opt.value)}</span>
+                        <span className="rs-row-desc">{optionDesc(config, opt.value)}</span>
+                      </span>
                       {active && (
                         <svg className="rs-row-check" width="12" height="12" viewBox="0 0 12 12" fill="none">
                           <path d="M2 6l3 3 5-5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/>

@@ -26,13 +26,13 @@ export {
   type OrchestrationProgressEntry,
 } from '../../../shared/orchestrationProgress'
 
-/** Подписи фаз — те же термины, что в shared-контракте (UI на английском,
- *  как и лента сабагентов AgentCard). */
+/** Подписи фаз для UI. Карточка говорит по-русски — как лента хода работы
+ *  и карточка саб-агента (AgentCard). */
 export const ORCH_PHASE_LABEL: Record<OrchestrationPhase, string> = {
-  planning: 'Planning',
-  executing: 'Executing',
-  reviewing: 'Reviewing',
-  replanning: 'Replanning',
+  planning: 'Планирование',
+  executing: 'Выполнение',
+  reviewing: 'Проверка',
+  replanning: 'Перепланирование',
 }
 
 /** Короткое имя модели для чипа: последний сегмент modelId. */
@@ -49,10 +49,11 @@ export function orchestrationModelTitle(model?: OrchestrationModel | null): stri
   return model.reasoningValue ? `${base} · thinking: ${model.reasoningValue}` : base
 }
 
-/** Длительность в человекочитаемом виде: 12s / 1m 05s / 1h 02m. */
+/** Длительность в человекочитаемом виде: 12с / 1м 05с / 1ч 02м —
+ *  те же единицы, что у ленты («Работал 48с»). */
 export function formatOrchestrationElapsed(ms: number): string {
   const total = Math.max(0, Math.floor(ms / 1000))
-  if (total < 60) return `${total}s`
-  if (total < 3600) return `${Math.floor(total / 60)}m ${String(total % 60).padStart(2, '0')}s`
-  return `${Math.floor(total / 3600)}h ${String(Math.floor((total % 3600) / 60)).padStart(2, '0')}m`
+  if (total < 60) return `${total}с`
+  if (total < 3600) return `${Math.floor(total / 60)}м ${String(total % 60).padStart(2, '0')}с`
+  return `${Math.floor(total / 3600)}ч ${String(Math.floor((total % 3600) / 60)).padStart(2, '0')}м`
 }

@@ -258,8 +258,11 @@ pub fn dispatch(request: Request) -> Result<CommandOutcome> {
         }
         "semanticIndex" => {
             let params: SemanticIndexParams = parse_params(request.params)?;
-            let embedder = crate::semantic::embedder(&params.model_path, &params.tokenizer_path)?;
-            let report = crate::semantic::run_cycle(&params.db_path, &embedder, &params.options)?;
+            // Ленивая загрузка: E5 поднимается только если в базе реально есть
+            // новая/изменённая строка. Пустой проход модель не трогает.
+            let mut embedder =
+                crate::semantic::LazyEmbedder::new(&params.model_path, &params.tokenizer_path);
+            let report = crate::semantic::run_cycle(&params.db_path, &mut embedder, &params.options)?;
             Ok(CommandOutcome { result: serde_json::to_value(report)?, shutdown: false })
         }
         "semanticSearch" => {

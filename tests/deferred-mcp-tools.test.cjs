@@ -103,6 +103,22 @@ test('initial UI estimates restore the same registered selections as a new worke
   assert.equal(catalogue.forRequest(full.filter(schema => schema !== full[5])).includes(full[5]), false)
 })
 
+test('optional builtins can be deferred through the same discovery without touching required or forbidden tools', () => {
+  const optional = [
+    { type: 'function', function: { name: 'browser_click', description: 'Click a browser element' } },
+    { type: 'function', function: { name: 'generate_image', description: 'Create an image' } },
+  ]
+  const full = [builtin, ...optional]
+  const catalogue = new DeferredMcpTools(full, true, ['browser_click', 'not_registered', 'read_file'])
+  assert.deepEqual(catalogue.forRequest(full).map(s => s.function.name), ['read_file', 'generate_image', DISCOVER_MCP_TOOLS])
+  const blocked = catalogue.discover({ tool_names: ['not_registered'] }, full)
+  assert.equal(blocked.success, false)
+  const selected = catalogue.discover({ tool_names: ['browser_click'] }, full)
+  assert.equal(selected.success, true)
+  assert.deepEqual(catalogue.forRequest(full).map(s => s.function.name), ['read_file', 'generate_image', DISCOVER_MCP_TOOLS, 'browser_click'])
+  assert.deepEqual(initialMcpSchemas(full, [], true, ['generate_image']).map(s => s.function.name), ['read_file', 'browser_click', DISCOVER_MCP_TOOLS])
+})
+
 test('120 MCP tools: actual local tokenizer measures native-schema reduction, including discovery overhead', t => {
   const full = schemas(120)
   const catalogue = new DeferredMcpTools(full)

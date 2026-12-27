@@ -86,7 +86,7 @@ function harness(responses, options = {}) {
     '../ai/AIClient': { AIClient },
     '../ai/visionSupport': { agentModelSupportsVision: () => false },
     '../ai/toolImageHistory': { hydrateHistoryContents: () => [] },
-    '../ai/shared': { MAX_TOOL_TIMEOUT_MS: 1000, MAX_RUN_COMMAND_TIMEOUT_MS: 1000 },
+    '../ai/shared': { MAX_TOOL_TIMEOUT_MS: 1000, MAX_RUN_COMMAND_TIMEOUT_MS: 1000, MAX_MEDIA_TOOL_TIMEOUT_MS: 1000 },
     '../../shared/imageFormat': { ImageRequestBudget: class { accept() {} } },
     '../../shared/steer': { STEER_MARKER: '[[steer]]' },
     '../../shared/finalAnswer': {
@@ -174,6 +174,17 @@ function harness(responses, options = {}) {
         addExplicit() { return [] }
       },
     },
+    '../context/projectExperience': { projectToolProfile: () => [] },
+    '../context/activeContext': { ActiveContext: class {
+      budget() { return { prepare: 40000, light: 60000, auto: 75000, pressure: 1000000, target: 500000, tail: 12800, hard: 1000000 } }
+      bind() { return {} }
+      prepare() {}
+      observe() {}
+      compact() { return false }
+      allow() { return true }
+      project() { return false }
+      stalled() { return false }
+    } },
     '../context/hintBudget': { consumeHintBudget: () => ({ selected: [], remaining: [] }), MAX_PENDING_HINTS: 10 },
     '../context/planProgress': loadTsModule('src/core/context/planProgress.ts'),
     '../skills/skillManager': { getSkillManager: () => ({}) },

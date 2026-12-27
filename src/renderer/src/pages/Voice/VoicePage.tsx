@@ -1,97 +1,78 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import Logo from '../../components/ui/Logo/Logo'
+import { useVoiceInput } from '../../hooks/useVoiceInput'
 import './VoicePage.css'
 
-type VoiceState = 'idle' | 'listening' | 'processing' | 'speaking' | 'error'
+type PageState = 'idle' | 'listening' | 'processing' | 'speaking' | 'error'
 
-// Web Speech API types
-declare global {
-  interface Window {
-    SpeechRecognition: new () => SpeechRecognition
-    webkitSpeechRecognition: new () => SpeechRecognition
-  }
-  interface SpeechRecognition extends EventTarget {
-    lang: string
-    continuous: boolean
-    interimResults: boolean
-    maxAlternatives: number
-    start(): void
-    stop(): void
-    abort(): void
-    onstart: ((this: SpeechRecognition, ev: Event) => void) | null
-    onend: ((this: SpeechRecognition, ev: Event) => void) | null
-    onerror: ((this: SpeechRecognition, ev: SpeechRecognitionErrorEvent) => void) | null
-    onresult: ((this: SpeechRecognition, ev: SpeechRecognitionEvent) => void) | null
-  }
-  interface SpeechRecognitionErrorEvent extends Event { error: string }
-  interface SpeechRecognitionEvent extends Event {
-    results: SpeechRecognitionResultList
-  }
-  interface SpeechRecognitionResultList {
-    length: number
-    item(index: number): SpeechRecognitionResult
-    [index: number]: SpeechRecognitionResult
-  }
-  interface SpeechRecognitionResult {
-    isFinal: boolean
-    [index: number]: SpeechRecognitionAlternative
-  }
-  interface SpeechRecognitionAlternative {
-    transcript: string
-    confidence: number
-  }
-}
-
+/**
+ * Голосовое окно Syntee.
+ *
+ * Распознавание идёт через единый движок (useVoiceInput → VoiceEngine в main),
+ * а не через браузерный Web Speech API: раньше это окно слышало хуже, чем
+ * микрофон в чате, потому что использовало совершенно другой движок.
+ * Осталось только то, что специфично для окна: ответ ассистента и его озвучка.
+ */
 export default function VoicePage() {
-  const [state, setState] = useState<VoiceState>('idle')
-  const [transcript, setTranscript] = useState('')
-  const [interimText, setInterimText] = useState('')
   const [responseText, setResponseText] = useState('')
   const [streamText, setStreamText] = useState('')
-  const [errorMsg, setErrorMsg] = useState('')
-  const recognitionRef = useRef<SpeechRecognition | null>(null)
+  const [queryText, setQueryText] = useState('')
+  const [pageState, setPageState] = useState<'processing' | 'speaking' | null>(null)
   const audioRef = useRef<HTMLAudioElement | null>(null)
 
   const sendQuery = useCallback(async (text: string) => {
-    setState('processing')
-    await (window.syntee as any).voice?.sendQuery(text)
+    setQueryText(text)
+    setResponseText('')
+    setStreamText('')
+    setPageState('processing')
+    await window.syntee.voice.sendQuery(text)
   }, [])
 
   const speakResponse = useCallback(async (text: string) => {
-    setState('speaking')
+    setPageState('speaking')
     try {
-      const base64 = await (window.syntee as any).voice?.tts(text)
+      const base64 = await window.syntee.voice.tts(text)
       if (base64) {
         const audio = new Audio(`data:audio/mp3;base64,${base64}`)
         audioRef.current = audio
-        audio.onended = () => setState('idle')
-        audio.play()
+        audio.onended = () => setPageState(null)
+        void audio.play()
       } else {
-        setState('idle')
+        setPageState(null)
       }
     } catch {
-      setState('idle')
+      setPageState(null)
     }
   }, [])
 
+  // Итог записи уходит в чат — это единственная точка вставки текста.
+  const voice = useVoiceInput({
+    onComplete: (text) => {
+      if (!text.trim()) return
+      void sendQuery(text)
+    },
+  })
+
   const handleClose = useCallback(() => {
-    recognitionRef.current?.abort()
+    voice.cancel()
     audioRef.current?.pause()
     window.syntee.window.hide()
-  }, [])
+  }, [voice])
 
   // Слушаем стриминг ответа из main
   useEffect(() => {
-    const offToken = window.syntee.on('chat:stream:token', (data: { token: string; source: string }) => {
+    const offToken = window.syntee.on('chat:stream:token', (raw) => {
+      const data = raw as { token: string; source: string }
       if (data.source !== 'voice') return
       setStreamText(prev => prev + data.token)
     })
-    const offDone = window.syntee.on('chat:stream:done', (data: { text: string; source: string }) => {
+    const offDone = window.syntee.on('chat:stream:done', (raw) => {
+      const data = raw as { text: string; source: string }
       if (data.source !== 'voice') return
       setResponseText(data.text)
       setStreamText('')
-      speakResponse(data.text)
+      void speakResponse(data.text)
     })
     return () => { offToken(); offDone() }
   }, [speakResponse])
@@ -105,70 +86,36 @@ export default function VoicePage() {
     return () => window.removeEventListener('keydown', onKey)
   }, [handleClose])
 
-  const startListening = useCallback(() => {
-    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition
-    if (!SpeechRec) {
-      setErrorMsg('Распознавание речи не поддерживается')
-      setState('error')
-      return
-    }
-
-    const recognition = new SpeechRec()
-    recognition.lang = 'ru-RU'
-    recognition.continuous = false
-    recognition.interimResults = true
-    recognition.maxAlternatives = 1
-
-    recognition.onstart = () => setState('listening')
-    recognition.onend = () => {
-      if (state === 'listening') setState('processing')
-    }
-    recognition.onerror = (e) => {
-      setErrorMsg('Ошибка: ' + e.error)
-      setState('error')
-    }
-    recognition.onresult = (e) => {
-      let interim = ''
-      let final = ''
-      for (let i = e.results.length - 1; i >= 0; i--) {
-        if (e.results[i].isFinal) {
-          final = e.results[i][0].transcript
-        } else {
-          interim = e.results[i][0].transcript
-        }
-      }
-      setInterimText(interim)
-      if (final) {
-        setTranscript(final)
-        setInterimText('')
-        recognition.stop()
-        sendQuery(final)
-      }
-    }
-
-    recognitionRef.current = recognition
-    recognition.start()
-    setState('listening')
-    setTranscript('')
-    setInterimText('')
-    setResponseText('')
-    setStreamText('')
-  }, [state, sendQuery])
-
-  const handleMicClick = () => {
-    if (state === 'listening') {
-      recognitionRef.current?.stop()
-      setState('idle')
-    } else if (state === 'idle' || state === 'error') {
-      startListening()
-    } else if (state === 'speaking') {
+  const handleMicClick = useCallback(() => {
+    if (voice.state === 'recording') {
+      void voice.stop()
+    } else if (voice.state === 'idle' || voice.state === 'error') {
+      setQueryText('')
+      setResponseText('')
+      setStreamText('')
+      setPageState(null)
+      void voice.start()
+    } else if (pageState === 'speaking') {
       audioRef.current?.pause()
-      setState('idle')
+      setPageState(null)
+    } else {
+      // requesting/transcribing — прерываем, чтобы окно не залипало в «Думаю…».
+      voice.cancel()
     }
-  }
+  }, [voice, pageState])
 
-  const displayText = interimText || transcript || (streamText || responseText)
+  const state: PageState =
+    voice.state === 'recording'
+      ? 'listening'
+      : voice.state === 'error'
+        ? 'error'
+        : voice.state === 'requesting' || voice.state === 'transcribing'
+          ? 'processing'
+          : (pageState ?? 'idle')
+
   const isAnimating = state === 'listening' || state === 'speaking'
+  const displayText = voice.transcript || queryText || streamText || responseText
+  const errorMsg = voice.error || ''
 
   return (
     <div className="voice-root" onClick={e => e.target === e.currentTarget && handleClose()}>
@@ -220,6 +167,7 @@ export default function VoicePage() {
                 whileTap={{ scale: 0.93 }}
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
+                title="Голосовой ввод"
               >
                 <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
                   <rect x="9" y="2" width="10" height="16" rx="5" stroke="currentColor" strokeWidth="1.8"/>
@@ -242,7 +190,7 @@ export default function VoicePage() {
           {state === 'listening' && <span className="voice-status--active">Слушаю...</span>}
           {state === 'processing' && <span>Думаю...</span>}
           {state === 'speaking' && <span className="voice-status--active">Отвечаю</span>}
-          {state === 'error' && <span className="voice-status--error">{errorMsg}</span>}
+          {state === 'error' && <span className="voice-status--error">{errorMsg || 'Ошибка распознавания'}</span>}
         </div>
 
         {/* Текст */}
@@ -254,10 +202,10 @@ export default function VoicePage() {
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0 }}
             >
-              {interimText ? (
-                <p className="voice-text--interim">{interimText}</p>
-              ) : transcript && !responseText && !streamText ? (
-                <p className="voice-text--query">&ldquo;{transcript}&rdquo;</p>
+              {voice.transcript ? (
+                <p className="voice-text--interim">{voice.transcript}</p>
+              ) : queryText && !responseText && !streamText ? (
+                <p className="voice-text--query">&ldquo;{queryText}&rdquo;</p>
               ) : (
                 <p className="voice-text--response">
                   {streamText || responseText}

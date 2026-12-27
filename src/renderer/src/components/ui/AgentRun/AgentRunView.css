@@ -1,0 +1,23 @@
+/* AgentRunView — ход работы суб-агента в правой панели. Вёрстку ленты,
+   карточек тулов и рассуждений целиком даёт ToolChain/ThinkingBlock
+   (те же компоненты, что у сообщения основного чата), здесь только
+   отступы контейнера и оформление финального ответа. */
+
+.agent-run {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* Итог прогона — markdown как в чате, без «карточки». */
+.agent-run__answer {
+  min-width: 0;
+  font-size: var(--text-sm, 13px);
+  line-height: 1.62;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.agent-run__answer > :first-child { margin-top: 0; }
+.agent-run__answer > :last-child { margin-bottom: 0; }

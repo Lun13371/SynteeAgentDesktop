@@ -30,6 +30,7 @@ function parseZig(output: string): DiagnosticEntry[] {
 
 export const zigProvider: DiagnosticProvider = {
   name: 'zig',
+  executesProjectCode: true,
 
   detect(dir) {
     return existsSync(join(dir, 'build.zig'))

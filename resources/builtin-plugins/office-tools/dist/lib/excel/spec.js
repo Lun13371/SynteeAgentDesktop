@@ -2,6 +2,7 @@
 const ExcelJS = require('exceljs')
 const { mapCellStyle } = require('./styles')
 const { parseRef, specValueToCell } = require('./cells')
+const XO = require('./ooxml')
 
 const SHEET_NAME_RE = /[\[\]:*?/\\]/
 
@@ -130,6 +131,7 @@ async function buildWorkbook(spec) {
   }
   const wb = new ExcelJS.Workbook()
   const stats = { sheets: 0, rows: 0, cells: 0, formulas: 0, merged: 0 }
+  const rawPasswords = {} // лист → password="XXXX" (старый хэш из read full)
   let firstSheetName = null
   let firstSheetRows = null // массив значений для превью
 
@@ -247,14 +249,28 @@ async function buildWorkbook(spec) {
       }
     }
 
-    // Защита листа — ПОСЛЕ заполнения
+    // Защита листа — ПОСЛЕ заполнения.
+    // password из read full — старый хэш (атрибут password="XXXX"): пишем его
+    // как есть, не перехэшируя. Современный хэш (algorithmName/hashValue…)
+    // переносим как есть. Обычный пароль из спеки — exceljs хэширует сам.
     if (sheetSpec.protection && typeof sheetSpec.protection === 'object') {
       const pr = sheetSpec.protection
       const opts = {}
       for (const k of ['selectLockedCells', 'selectUnlockedCells', 'formatCells', 'formatColumns', 'formatRows', 'insertRows', 'insertColumns', 'insertHyperlinks', 'deleteRows', 'deleteColumns', 'sort', 'autoFilter', 'pivotTables', 'objects', 'scenarios']) {
         if (pr[k] != null) opts[k] = !!pr[k]
       }
-      ws.protect(pr.password || undefined, Object.keys(opts).length ? opts : undefined)
+      const legacyHash = pr.password && pr.passwordIsHash
+      const modernHash = !pr.password && !!(pr.algorithmName && pr.hashValue)
+      await ws.protect(legacyHash || modernHash ? undefined : (pr.password || undefined), Object.keys(opts).length ? opts : undefined)
+      if (modernHash) {
+        Object.assign(ws.sheetProtection, {
+          algorithmName: pr.algorithmName,
+          hashValue: pr.hashValue,
+          saltValue: pr.saltValue,
+          spinCount: pr.spinCount,
+        })
+      }
+      if (legacyHash) rawPasswords[name] = String(pr.password)
     }
 
     stats.sheets++
@@ -277,15 +293,32 @@ async function buildWorkbook(spec) {
     }
   }
 
-  // Named ranges
-  if (Array.isArray(spec.definedNames)) {
-    for (const dn of spec.definedNames) {
-      if (!dn || !dn.name || !dn.range) continue
-      wb.definedNames.add(String(dn.range), String(dn.name))
-    }
-  }
+  // Цветовая схема (xl/theme/theme1.xml) — exceljs по умолчанию ставит свою
+  if (spec.theme) wb._themes = { theme1: String(spec.theme) }
 
-  const buffer = await wb.xlsx.writeBuffer()
+  // definedNames пишем напрямую в xl/workbook.xml: exceljs теряет
+  // формулы-имена и localSheetId (области печати)
+  const rawBuffer = Buffer.from(await wb.xlsx.writeBuffer())
+  let out = rawBuffer
+  if (Array.isArray(spec.definedNames) && spec.definedNames.length) {
+    // формат строгий: {name, range} — иначе запись молча пропадала, и модель
+    // считала, что именованный диапазон создан
+    spec.definedNames.forEach((dn, i) => {
+      if (!dn || !dn.name) throw new Error('spec.definedNames[' + i + ']: нужен name')
+      const text = dn.range != null ? dn.range : (Array.isArray(dn.ranges) ? dn.ranges.join(',') : (dn.value != null ? dn.value : null))
+      if (text == null || String(text).trim() === '') {
+        throw new Error('spec.definedNames[' + i + '] ("' + dn.name + '"): нужен range, например {name:"Итог2025", range:"Продажи!$C$4"}')
+      }
+    })
+    out = XO.injectDefinedNames(out, spec.definedNames.map(dn => ({
+      ...dn,
+      range: dn.range != null ? dn.range : (Array.isArray(dn.ranges) ? dn.ranges.join(',') : dn.value),
+    })))
+  }
+  if (Object.keys(rawPasswords).length) {
+    out = XO.restoreLegacyPasswords(out, rawPasswords)
+  }
+  const buffer = out
 
   // totalRows/totalCols первого листа
   let totalRows = 0

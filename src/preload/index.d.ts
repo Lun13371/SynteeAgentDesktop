@@ -294,6 +294,8 @@ declare const synteeAPI: {
         }) => void;
         setInteractive: (v: boolean) => void;
         captureScreen: () => Promise<string | null>;
+        getState: () => Promise<import("../shared/types").NotificationModeState>;
+        test: () => Promise<import("../shared/types").NotificationModeState>;
         onPush: (cb: (payload: import("../shared/types").NotificationPayload) => void) => () => Electron.IpcRenderer;
         onDismissAll: (cb: () => void) => () => Electron.IpcRenderer;
     };
@@ -597,6 +599,10 @@ declare const synteeAPI: {
         setColor: (chatId: string, color: string | null) => Promise<any>;
         duplicate: (chatId: string) => Promise<any>;
         export: (chatId: string, format: "txt" | "md") => Promise<any>;
+        exportPortable: (chatId: string, includeAttachments: boolean) => Promise<boolean>;
+        pickPortableImport: () => Promise<import("../shared/chatTransfer").ChatImportPreview | null>;
+        importPortable: (token: string, target: import("../shared/chatTransfer").ChatImportTarget) => Promise<import("../shared/chatTransfer").ChatImportResult | null>;
+        discardPortableImport: (token: string) => Promise<void>;
         getQueue: (chatId: string) => Promise<any>;
         queueRemove: (chatId: string, queueId: string) => Promise<any>;
         queueReorder: (chatId: string, queueIds: string[]) => Promise<any>;
@@ -635,7 +641,19 @@ declare const synteeAPI: {
             createdAt: number;
         } | null>;
         compact: (chatId: string, args?: string) => Promise<any>;
+        compactSuggested: (chatId: string) => Promise<any>;
+        compactPreview: (chatId: string) => Promise<any>;
         compactCancel: (chatId: string) => Promise<any>;
+        compactCanRestore: (chatId: string, dividerMessageId: string) => Promise<boolean>;
+        compactRestore: (chatId: string, dividerMessageId?: string) => Promise<any>;
+        /**
+         * Единое состояние операции сжатия (manual и auto — одинаково):
+         * приходит на входе, на каждой смене фазы и на выходе (active:false).
+         * Renderer не держит собственных догадок «идёт ли сжатие» — только
+         * отражает это событие, поэтому повторный клик больше не может стереть
+         * состояние чужой операции.
+         */
+        onCompactState: (cb: (data: import("../shared/compactState").CompactStatePayload) => void) => () => Electron.IpcRenderer;
         fork: (chatId: string, title?: string) => Promise<any>;
         snapshotCreate: (chatId: string, name: string) => Promise<any>;
         snapshotList: (chatId: string) => Promise<any>;
@@ -703,6 +721,19 @@ declare const synteeAPI: {
         setVerificationCommand: (id: string, command: string | null) => Promise<any>;
         setContextFiles: (id: string, files: string[], autoDiscover: boolean, disabledDiscoveryFiles?: string[]) => Promise<any>;
         setAppearance: (id: string, color: string, icon: string) => Promise<any>;
+        getStatuses: () => Promise<import("../shared/types").ProjectStatus[]>;
+        getStatus: (id: string) => Promise<import("../shared/types").ProjectStatus | null>;
+        setWorkdir: (id: string, workdir: string) => Promise<import("../shared/types").ProjectRelinkResult>;
+        getSources: (projectId: string) => Promise<import("../shared/types/projectSources").ProjectSourcesSnapshot | null>;
+        setSourcesTrust: (params: {
+            projectId: string;
+            trust: import("../shared/types/projectSources").ProjectSourcesTrust;
+        }) => Promise<{
+            ok: boolean;
+            trust?: import("../shared/types/projectSources").ProjectSourcesTrust;
+            error?: string;
+        }>;
+        resetSourcesKnown: (projectId: string) => Promise<any>;
     };
     extensions: {
         setActiveProject: (projectId: string | null) => Promise<any>;
@@ -725,6 +756,24 @@ declare const synteeAPI: {
         getCategories: (projectId?: string) => Promise<any>;
         createCategory: (input: unknown) => Promise<any>;
         deleteCategory: (id: string) => Promise<any>;
+        setStatus: (id: string, status: string) => Promise<any>;
+        diagnose: (params: {
+            query: string;
+            projectId?: string;
+        }) => Promise<any>;
+        cleanup: (options?: {
+            dryRun?: boolean;
+            projectId?: string;
+        }) => Promise<any>;
+        health: () => Promise<any>;
+    };
+    tasks: {
+        list: (projectId: string, opts?: {
+            includeDone?: boolean;
+        }) => Promise<any>;
+        setStatus: (id: string, status: string) => Promise<any>;
+        update: (id: string, patch: unknown) => Promise<any>;
+        delete: (id: string) => Promise<any>;
     };
     graph: {
         get: (projectId: string, opts?: unknown) => Promise<any>;
@@ -807,7 +856,10 @@ declare const synteeAPI: {
         estimateInput: (params: {
             text: string;
         }) => Promise<any>;
-        calculate: (chatId: string) => Promise<any>;
+        calculate: (chatId: string) => Promise<{
+            done: boolean;
+        }>;
+        getLast: (chatId: string) => Promise<import("../shared/contextUsage").ContextUsagePayload | null>;
     };
     models: {
         getAll: () => Promise<any>;
@@ -1039,6 +1091,24 @@ declare const synteeAPI: {
             scope: "global" | {
                 workdir: string;
             };
+            overwrite?: boolean;
+        }) => Promise<any>;
+        inspectInstall: (params: {
+            url: string;
+        }) => Promise<any>;
+        inspectInstallFromDisk: (params: {
+            mode: "folder" | "archive";
+        }) => Promise<any>;
+        installStaged: (params: {
+            stagingId: string;
+            packageName?: string;
+            scope: "global" | {
+                workdir: string;
+            };
+            overwrite?: boolean;
+        }) => Promise<any>;
+        cancelStaged: (params: {
+            stagingId: string;
         }) => Promise<any>;
     };
     commands: {
@@ -1047,6 +1117,17 @@ declare const synteeAPI: {
             chatId?: string;
         }) => Promise<any>;
         reload: () => Promise<any>;
+        setEnabled: (params: {
+            projectId?: string;
+            projectWorkdir?: string;
+            name: string;
+            enabled: boolean;
+        }) => Promise<{
+            ok: boolean;
+            name?: string;
+            enabled?: boolean;
+            error?: string;
+        }>;
     };
     mcp: {
         getAll: (params?: {
@@ -1122,6 +1203,7 @@ declare const synteeAPI: {
             enabled?: boolean;
             scope?: unknown;
             consented?: boolean;
+            projectId?: string;
         }) => Promise<any>;
         reload: (pluginId: string) => Promise<any>;
         uninstall: (params: {
@@ -1310,32 +1392,36 @@ declare const synteeAPI: {
         show: () => Promise<any>;
         hide: () => Promise<any>;
         transcribe: (audio: Float32Array, opts?: {
-            modelSize?: "tiny" | "base";
-        }) => Promise<string>;
-        transcribeGroq: (audioData: ArrayBuffer) => Promise<string>;
-        status: (modelSize?: string) => Promise<{
-            status: string;
-            cached: boolean;
-            modelSize: string;
-            modelId: string;
-            displaySize: string;
-        }>;
-        download: (modelSize?: string) => Promise<{
-            ok: boolean;
-            error?: string;
-        }>;
-        onProgress: (cb: (info: {
-            stage: string;
-            progress?: number;
-            message?: string;
-        }) => void) => () => Electron.IpcRenderer;
-        onStatus: (cb: (info: {
-            status: string;
-            cached: boolean;
-            modelSize: string;
-            modelId: string;
-            displaySize: string;
-        }) => void) => () => Electron.IpcRenderer;
+            silent?: boolean;
+        }) => Promise<import("../shared/voice").TranscribeResult>;
+        models: {
+            list: () => Promise<import("../shared/voice").VoiceModelInfo[]>;
+            download: (modelId: import("../shared/voice").VoiceModelId) => Promise<{
+                ok: boolean;
+                error?: string;
+            }>;
+            remove: (modelId: import("../shared/voice").VoiceModelId) => Promise<{
+                ok: boolean;
+                error?: string;
+            }>;
+        };
+        stream: {
+            start: () => Promise<{
+                sessionId: string;
+            }>;
+            chunk: (sessionId: string, pcm: Float32Array) => void;
+            stop: (sessionId: string) => Promise<{
+                text: string;
+                error?: string;
+            }>;
+            cancel: (sessionId: string) => Promise<{
+                ok: boolean;
+            }>;
+            onEvent: (cb: (e: {
+                sessionId: string;
+            } & import("../shared/voice").VoiceStreamEvent) => void) => () => void;
+        };
+        onProgress: (cb: (info: import("../shared/voice").VoiceProgressEvent) => void) => () => void;
         tts: (text: string) => Promise<string>;
         sendQuery: (text: string) => Promise<void>;
     };

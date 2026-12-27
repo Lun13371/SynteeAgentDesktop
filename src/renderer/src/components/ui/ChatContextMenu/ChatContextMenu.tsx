@@ -23,6 +23,8 @@ interface Props {
   onDuplicate: (chat: Chat) => void
   onShare?: (chat: Chat) => void
   onExport: (chat: Chat, fmt: 'txt' | 'md') => void
+  /** Экспорт переносимого файла .syntee-chat (переписка + опционально вложения). */
+  onExportPortable?: (chat: Chat) => void
   onDelete: (chat: Chat) => void
   onColor: (chat: Chat, color: string | null) => void
 }
@@ -36,7 +38,7 @@ const COLORS = [
   { value: '#a78bfa', label: 'Фиолетовый' },
 ]
 
-export default function ChatContextMenu({ chat, pos, onClose, onOpenInTab, onRename, onPin, onArchive, onDuplicate, onShare, onExport, onDelete, onColor }: Props) {
+export default function ChatContextMenu({ chat, pos, onClose, onOpenInTab, onRename, onPin, onArchive, onDuplicate, onShare, onExport, onDelete, onColor, onExportPortable }: Props) {
   const ref = useRef<HTMLDivElement>(null)
   // Для пунктов сплита: активный чат нельзя открыть в сплите (он и так на
   // экране), текущий сплит-чат предлагаем закрыть.
@@ -129,6 +131,14 @@ export default function ChatContextMenu({ chat, pos, onClose, onOpenInTab, onRen
           <div className="ctx-submenu-label">Экспорт</div>
           <CtxItem icon="fileText" label="Markdown (.md)" onClick={() => { onExport(chat, 'md'); onClose() }} indent />
           <CtxItem icon="fileText" label="Текст (.txt)" onClick={() => { onExport(chat, 'txt'); onClose() }} indent />
+          {onExportPortable && (
+            <CtxItem
+              icon="download"
+              label="Syntee (.syntee-chat)…"
+              onClick={() => { onClose(); onExportPortable(chat) }}
+              indent
+            />
+          )}
 
           <div className="ctx-divider" />
           <CtxItem icon="trash" label="Удалить" danger onClick={() => { onDelete(chat); onClose() }} />

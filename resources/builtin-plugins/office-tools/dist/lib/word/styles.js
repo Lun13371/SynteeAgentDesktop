@@ -3,6 +3,7 @@
 // lineHeight = множитель (1.15 → 276 twips = 240 * 1.15).
 
 const docx = require('docx')
+const { parseTextColor, parseHighlight, shadingOption } = require('./textcol')
 
 /** см → twips (1 см = 567 twips). */
 function cmToTwips(cm) {
@@ -63,8 +64,14 @@ function runProps(style) {
   if (style.superscript) p.superScript = true
   if (style.font) p.font = String(style.font)
   if (style.size !== undefined) p.size = Math.round(Number(style.size))
-  if (style.color && style.color !== 'auto') p.color = String(style.color).replace('#', '')
-  if (style.highlight) p.highlight = String(style.highlight).replace('#', '')
+  if (style.color && style.color !== 'auto') p.color = parseTextColor(style.color)
+  if (style.highlight) {
+    // Именованная подсветка — w:highlight; HEX — заливка w:shd. Писать HEX в
+    // w:highlight нельзя: Word не открывает такой документ.
+    const h = parseHighlight(style.highlight)
+    if (h.kind === 'highlight') p.highlight = h.value
+    else if (h.kind === 'shading') p.shading = shadingOption(h)
+  }
   if (style.allCaps) p.allCaps = true
   if (style.caps) p.smallCaps = true
   return p
@@ -109,7 +116,19 @@ function buildStyles(specStyles) {
         paragraph: {},
       },
     },
-    paragraphStyles: [],
+    paragraphStyles: [
+      // Заголовок оглавления: внешне как заголовок, но БЕЗ уровня структуры —
+      // «Содержание» не должно попадать в собственное оглавление.
+      {
+        id: 'TOCHeading',
+        name: 'TOC Heading',
+        basedOn: 'Normal',
+        next: 'Normal',
+        quickFormat: true,
+        run: { bold: true, size: 28 },
+        paragraph: { spacing: { before: 240, after: 120 } },
+      },
+    ],
     characterStyles: [
       {
         id: 'Hyperlink',

@@ -1231,14 +1231,28 @@ if (typeof onmessage !== 'undefined') {
   // 2) ДВА режима планирования кадров:
   //    - мышь активна (последние 400мс) → rAF с капом 60fps — идеальная
   //      интерактивность, поток просыпается на vsync;
-  //    - мышь неактивна → setTimeout-планирование ~30fps — поток СПИТ между
-  //      кадрами, а не просыпается на каждый vsync монитора (144 пробуждения
-  //      в сек → 30). Для медленных фоновых эффектов 30fps неотличимо.
-  // 3) dt-компенсация: время шейдера и шаг частиц масштабируются реальным
+  //    - мышь неактивна → setTimeout-планирование — поток СПИТ между кадрами.
+  // 3) Деградация в простое (раньше фон молотил 30 fps часами, даже когда в
+  //    окне ничего не происходит):
+  //    - активность за последние 30 с      → ~30 fps;
+  //    - 30 с … 2 мин без активности       → 5 fps (SLOW_FRAME_MS);
+  //    - > 2 мин без активности            → последний кадр и СТОП цикла
+  //      (картинка статична, GPU/CPU не тратятся); просыпаемся по `wake`
+  //      (ввод, фокус, смена настроек) или `setMouse`.
+  //    Активность = мышь/ввод (setMouse/wake), enable, смена стиля/прозрачности.
+  // 4) dt-компенсация: время шейдера и шаг частиц масштабируются реальным
   //    dt кадра → скорость анимации НЕ зависит от fps (раньше 0.016/кадр
   //    предполагало ровно 60fps; на 144Hz всё летело в 2.4× быстрее).
   let lastFrameTs = 0
   let lastMouseTs = -1e9
+  /** Время последней активности пользователя/настроек (мс performance.now). */
+  let lastActivityTs = 0
+  /** Длительный простой: цикл остановлен, на экране статичный кадр. */
+  let pausedIdle = false
+  /** Разрешён ли рендер главным потоком (enable/disable). */
+  let enabled = false
+  /** Прозрачность 0% — картинка невидима, кадры не нужны. */
+  let opacityZero = false
   const IDLE_MOUSE_MS = 400
   const IDLE_FRAME_MS = 33 // ~30 fps cap в простое
   // ~40 fps при движении мыши (было 16 = 60fps). Каждый кадр фона заставляет
@@ -1246,6 +1260,25 @@ if (typeof onmessage !== 'undefined') {
   // вместо 60 снижает эту работу в 1.5 раза, визуально на медленных фонах
   // неотличимо. Плавность интеракции сохраняет dt-компенсация.
   const ACTIVE_FRAME_MS = 25
+  const SLOW_AFTER_MS = 30_000 // после 30 с без активности — 5 fps
+  const SLOW_FRAME_MS = 200
+  const STATIC_AFTER_MS = 120_000 // после 2 мин — статичный кадр, цикл стоит
+
+  /**
+   * Можно ли сейчас рисовать кадр. Единая точка правды: выключенный фон,
+   * прозрачность 0%, скрытое окно (disable от main-thread) и статичный простой
+   * одинаково останавливают цикл — раньше `setStyle`/`setOpacity` будили цикл
+   * даже при выключенном фоне.
+   */
+  function canRender(): boolean {
+    return !!gl && running && enabled && !opacityZero && !pausedIdle
+  }
+
+  /** Отметить активность: сбросить статичный простой и разбудить цикл. */
+  function markActivity(): void {
+    lastActivityTs = performance.now()
+    pausedIdle = false
+  }
 
   /** Мышь-реактивные стили: только им нужен отклик на курсор. Из 17 стилей
    *  u_mouse используют caustics (7-я капля) и interference (4-й источник),
@@ -1293,8 +1326,19 @@ if (typeof onmessage !== 'undefined') {
   }
 
   function loop(): void {
-    if (!gl || !running) { rafId = null; return }
+    if (!canRender()) { rafId = null; return }
     const now = performance.now()
+    const idleFor = now - lastActivityTs
+    // Длительный простой: последний кадр и полная остановка цикла. Фон
+    // становится статичной картинкой (0 кадров/с), пока пользователь не
+    // вернётся (wake/setMouse) или не изменит настройки.
+    if (idleFor >= STATIC_AFTER_MS) {
+      renderFrame(now)
+      rafId = null
+      idleTimer = null
+      pausedIdle = true
+      return
+    }
     // Активный режим — ТОЛЬКО для мышь-реактивных стилей (caustics/
     // interference/network). Для остальных мышь не влияет на картинку,
     // движение курсора не должно поднимать fps.
@@ -1309,12 +1353,13 @@ if (typeof onmessage !== 'undefined') {
       // поток спит между кадрами, а не просыпается на каждый vsync.
       rafId = null
       renderFrame(now)
-      idleTimer = setTimeout(loop, IDLE_FRAME_MS)
+      idleTimer = setTimeout(loop, idleFor >= SLOW_AFTER_MS ? SLOW_FRAME_MS : IDLE_FRAME_MS)
     }
   }
 
-  /** Перезапуск цикла, если он остановлен (enable/init/setStyle/setMouse). */
+  /** Перезапуск цикла, если он остановлен (enable/init/setStyle/setMouse/wake). */
   function ensureLoop(): void {
+    if (!canRender()) return
     if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null }
     if (rafId === null) {
       lastFrameTs = 0
@@ -1352,7 +1397,11 @@ if (typeof onmessage !== 'undefined') {
     const m = e.data
     switch (m.type) {
       case 'init': {
-        gl = m.canvas.getContext('webgl2', { alpha: true, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance' }) as WebGL2RenderingContext | null
+        // 'low-power': фон декоративный (мягкий шум/градиенты на 0.5× разрешении),
+        // ему не нужна дискретная видеокарта. 'high-performance' на ноутбуках с
+        // гибридной графикой (ASUS TUF и т.п.) поднимал dGPU и держал его
+        // активным, съедая батарею/нагревая корпус ради фоновой анимации.
+        gl = m.canvas.getContext('webgl2', { alpha: true, antialias: false, depth: false, stencil: false, powerPreference: 'low-power' }) as WebGL2RenderingContext | null
         // WebGL2 недоступен — рендерить нечего, но boot-gate ждать не должен.
         if (!gl) { notifyReady(); return }
         gl.clearColor(0, 0, 0, 0)
@@ -1367,6 +1416,7 @@ if (typeof onmessage !== 'undefined') {
         current.params = m.params
         current.seed = m.seed
         current.time = 0
+        opacityZero = m.opacity <= 0
         running = setup(m.style)
         current.origW = m.w
         current.origH = m.h
@@ -1374,6 +1424,7 @@ if (typeof onmessage !== 'undefined') {
         resizeCanvas()
         // Стиль 'none' / не собрался шейдер — цикл не запустится, кадра не будет.
         if (!running) notifyReady()
+        lastActivityTs = performance.now()
         ensureLoop()
         break
       }
@@ -1385,11 +1436,30 @@ if (typeof onmessage !== 'undefined') {
         current.renderScale = styleScale(m.style)
         resizeCanvas()
         running = setup(m.style)
+        // Раньше ensureLoop() будил цикл даже при выключенном фоне (enable не
+        // приходил) — кадры рисовались в скрытый canvas. Теперь только когда
+        // рендер реально разрешён.
+        markActivity()
         ensureLoop()
         break
       }
       case 'setColor': current.color = m.color; break
-      case 'setOpacity': current.opacity = m.opacity; break
+      case 'setOpacity': {
+        current.opacity = m.opacity
+        // Прозрачность 0%: шейдер всё равно считается, но результат невидим
+        // (u_opacity = 0). Останавливаем цикл и гасим canvas — ноль работы GPU.
+        const zero = m.opacity <= 0
+        if (zero && !opacityZero) {
+          opacityZero = true
+          stopLoop()
+          if (gl) gl.clear(gl.COLOR_BUFFER_BIT)
+        } else if (!zero && opacityZero) {
+          opacityZero = false
+          markActivity()
+          ensureLoop()
+        }
+        break
+      }
       case 'setSpeed': current.speed = m.speed; break
       case 'setParams': {
         current.params = { ...current.params, ...m.params }
@@ -1410,13 +1480,23 @@ if (typeof onmessage !== 'undefined') {
       case 'setMouse': {
         current.mouse = [m.x, m.y]
         lastMouseTs = performance.now()
+        // Любое движение мыши — активность: выходим из статичного простоя.
+        markActivity()
         // Мышь проснулась → мгновенно выходим из idle-режима (setTimeout → rAF).
-        // Только для мышь-реактивных стилей — остальным пробуждение не нужно.
-        if (running && rafId === null && usesMouse(current.style)) ensureLoop()
+        // Для мышь-реактивных стилей — активный rAF-режим; остальным (и всем
+        // после статичного простоя) — просто возобновляем цикл.
+        ensureLoop()
+        break
+      }
+      case 'wake': {
+        // Ввод/фокус на главном потоке: выйти из статичного простоя.
+        markActivity()
+        ensureLoop()
         break
       }
       case 'enable': {
         if (!gl) break
+        enabled = true
         // Сброс времени при пробуждении: пока окно было скрыто, цикл мог
         // тикать (visibilitychange в Electron прилетает не всегда) и time
         // накопил часы → шейдер рисовал мусор. Плюс свежий старт анимации
@@ -1424,16 +1504,19 @@ if (typeof onmessage !== 'undefined') {
         current.time = 0
         if (current.style !== 'none') running = setup(current.style)
         if (!running) notifyReady()
+        markActivity()
         ensureLoop()
         break
       }
       case 'disable': {
+        enabled = false
         running = false
         stopLoop()
         if (gl) gl.clear(gl.COLOR_BUFFER_BIT)
         break
       }
       case 'destroy': {
+        enabled = false
         running = false
         stopLoop()
         break

@@ -1,6 +1,6 @@
 import type { AssistantsSettings } from '../../shared/assistants'
 import type { ChatMessage } from './contextManager'
-import { Janitor, type JanitorArchiveEntry } from './janitor'
+import { Janitor, collectRecallRefs, type JanitorArchiveEntry } from './janitor'
 
 /**
  * Reconstruct the optimized view of the surviving history for an estimate.
@@ -17,7 +17,8 @@ export function projectRequestHistory(
   const janitor = new Janitor(settings)
   const history = archive?.length ? [...messages] : messages
   if (archive?.length) {
-    janitor.hydrateArchive(archive)
+    // Записи с живыми ссылками — в приоритете бюджета архива.
+    janitor.hydrateArchive(archive, { keepIds: collectRecallRefs(history) })
     janitor.restoreSummaries(history)
   }
   const report = janitor.scan(history, 0, 'light', undefined, calibrationKey)

@@ -91,7 +91,31 @@ function parseLog(raw: string): GitLogEntry[] {
  * в «Обзоре». Потолки — чтобы один сгенерированный артефакт на 200k строк
  * не подвесил статус. Пустые значения у файла (skip/бинарник/потолок) —
  * ключа в карте нет.
+ *
+ * Подсчёт кешируется по (путь, size, mtime): «Обзор» обновляет сводку по
+ * таймеру, и без кеша один и тот же неизменённый новый файл перечитывался
+ * (до 512 КиБ) на каждой проверке. Файл с теми же size+mtime не изменился.
  */
+const UNTRACKED_LINE_CACHE_CAP = 4000
+const untrackedLineCache = new Map<string, number>()
+
+function readCachedUntrackedLines(key: string): number | undefined {
+  const cached = untrackedLineCache.get(key)
+  if (cached === undefined) return undefined
+  // LRU: свежий хит переносим в конец (Map хранит insertion-order).
+  untrackedLineCache.delete(key)
+  untrackedLineCache.set(key, cached)
+  return cached
+}
+
+function rememberUntrackedLines(key: string, lines: number): void {
+  if (untrackedLineCache.size >= UNTRACKED_LINE_CACHE_CAP) {
+    const oldest = untrackedLineCache.keys().next().value
+    if (oldest !== undefined) untrackedLineCache.delete(oldest)
+  }
+  untrackedLineCache.set(key, lines)
+}
+
 async function untrackedLineCounts(workdir: string, files: string[]): Promise<Map<string, number>> {
   const MAX_FILES = 200
   const MAX_FILE_BYTES = 512 * 1024
@@ -107,13 +131,21 @@ async function untrackedLineCounts(workdir: string, files: string[]): Promise<Ma
       const full = join(workdir, rel)
       const info = await stat(full)
       if (!info.isFile() || info.size > MAX_FILE_BYTES) continue
-      const buf = await readFile(full)
-      // Бинарники не считаем — у них «строк» не существует.
-      if (buf.includes(0)) continue
-      let lines = 0
-      for (let i = 0; i < buf.length; i++) if (buf[i] === 10) lines++
-      if (buf.length > 0 && buf[buf.length - 1] !== 10) lines++
-      counts.set(rel, lines)
+      const cacheKey = `${full}\u0000${info.size}\u0000${info.mtimeMs}`
+      let lines = readCachedUntrackedLines(cacheKey)
+      if (lines === undefined) {
+        const buf = await readFile(full)
+        // Бинарники не считаем — у них «строк» не существует (кодируем -1).
+        if (buf.includes(0)) {
+          lines = -1
+        } else {
+          lines = 0
+          for (let i = 0; i < buf.length; i++) if (buf[i] === 10) lines++
+          if (buf.length > 0 && buf[buf.length - 1] !== 10) lines++
+        }
+        rememberUntrackedLines(cacheKey, lines)
+      }
+      if (lines >= 0) counts.set(rel, lines)
     } catch {
       /* файл исчез между вызовами — не повод падать */
     }

@@ -40,6 +40,7 @@ function parseOcaml(output: string, source: string): DiagnosticEntry[] {
 
 export const ocamlProvider: DiagnosticProvider = {
   name: 'ocaml',
+  executesProjectCode: true,
 
   detect(dir) {
     return existsSync(join(dir, 'dune-project')) ||

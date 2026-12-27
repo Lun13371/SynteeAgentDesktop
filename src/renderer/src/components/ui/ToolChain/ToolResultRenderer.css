@@ -359,6 +359,9 @@
   word-break: break-word;
   max-height: 320px;
   overflow-y: auto;
+  /* Вывод команды — самостоятельная область прокрутки: колесо на его краю
+     не уносит ход работы и чат. */
+  overscroll-behavior: contain;
 }
 
 /* ── Файловая операция (write_file / edit_file) ───────────────────────── */
@@ -770,4 +773,24 @@
 
 .trr-fetch-page .trr-pre {
   border-radius: 0 0 8px 8px;
+}
+
+/* ── Медиа-результаты инструментов (generate_image / analyze_*) ────────── */
+.trr-media-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+  min-width: 0;
+}
+
+.trr-media-grid--multi {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+
+.trr-media-grid--multi > .cmc {
+  flex: 0 1 calc(50% - 4px);
+  min-width: 160px;
 }

@@ -85,6 +85,44 @@ export function runIncrementalMigrations(db: Database.Database): void {
     }
   }
 
+  // ── Memory 2.0: статусы записей + активные задачи проекта ──────────────────
+  // status: active | candidate | superseded | archived | rejected.
+  // Поиск и curated-сводка показывают active/candidate; superseded/archived
+  // остаются в истории, но не выдаются как актуальные знания.
+  // project_tasks — незавершённая работа проекта (переживает чаты):
+  // прогресс (completed/remaining), решения, изменённые файлы, проверки,
+  // следующий шаг. Обновляется детерминированно из update_todo, file_changed
+  // и завершения рана; читается в новом чате при продолжении работы.
+  {
+    const miCols2 = db.prepare(`PRAGMA table_info(memory_items)`).all() as { name: string }[]
+    if (!miCols2.find(c => c.name === 'status')) {
+      db.prepare(`ALTER TABLE memory_items ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`).run()
+    }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_mi_status ON memory_items(status);
+      CREATE TABLE IF NOT EXISTS project_tasks (
+        id              TEXT PRIMARY KEY,
+        project_id      TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        chat_id         TEXT,
+        title           TEXT NOT NULL,
+        goal            TEXT,
+        status          TEXT NOT NULL DEFAULT 'active',
+        completed       TEXT NOT NULL DEFAULT '[]',
+        remaining       TEXT NOT NULL DEFAULT '[]',
+        decisions       TEXT NOT NULL DEFAULT '[]',
+        modified_files  TEXT NOT NULL DEFAULT '[]',
+        verification    TEXT NOT NULL DEFAULT '{}',
+        next_action     TEXT,
+        branch          TEXT,
+        source_chats    TEXT NOT NULL DEFAULT '[]',
+        created_at      INTEGER NOT NULL,
+        updated_at      INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pt_project ON project_tasks(project_id, status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_pt_chat ON project_tasks(chat_id);
+    `)
+  }
+
   // Автомиграция: name колонка в chat_checkpoints — для именованных снапшотов
   // (/snapshot <name>). NULL у обычных чекпоинтов (auto-checkpoint на каждый turn).
   // Именованные снапшоты — поименованные точки отката, которые пользователь
@@ -103,6 +141,18 @@ export function runIncrementalMigrations(db: Database.Database): void {
     const subCols = db.prepare(`PRAGMA table_info(subagents)`).all() as { name: string }[]
     if (!subCols.find(c => c.name === 'role')) {
       db.prepare(`ALTER TABLE subagents ADD COLUMN role TEXT`).run()
+    }
+    // Итерации «рассуждение → тулы» (правая панель рисует их теми же
+    // ToolChain/ThinkingBlock, что и сообщение основного чата) + reasoning
+    // прогона. NULL у старых записей → панель показывает плоский steps.
+    if (!subCols.find(c => c.name === 'iterations')) {
+      db.prepare(`ALTER TABLE subagents ADD COLUMN iterations TEXT`).run()
+    }
+    if (!subCols.find(c => c.name === 'thinking')) {
+      db.prepare(`ALTER TABLE subagents ADD COLUMN thinking TEXT`).run()
+    }
+    if (!subCols.find(c => c.name === 'thinking_ms')) {
+      db.prepare(`ALTER TABLE subagents ADD COLUMN thinking_ms INTEGER`).run()
     }
   }
 
@@ -147,6 +197,17 @@ export function runIncrementalMigrations(db: Database.Database): void {
     // чтобы карточка прогресса восстанавливалась после перезахода в чат.
     if (!cols.find(c => c.name === 'orchestration')) {
       db.prepare(`ALTER TABLE messages ADD COLUMN orchestration TEXT`).run()
+    }
+    // compact_boundary_at — граница AI-контекста для разделителя сжатия.
+    //
+    // Раньше границей служил created_at самого разделителя, поэтому плашка
+    // «Контекст сжат» физически стояла на границе middle|tail — то есть НАД
+    // последними сообщениями, и пользователь её не видел там, где смотрит.
+    // Теперь created_at — это позиция в ленте (конец переписки), а отсечка
+    // истории живёт здесь. NULL у старых разделителей → границей, как и
+    // раньше, служит их created_at (поведение сохранено).
+    if (!cols.find(c => c.name === 'compact_boundary_at')) {
+      db.prepare(`ALTER TABLE messages ADD COLUMN compact_boundary_at INTEGER`).run()
     }
   }
 
@@ -266,6 +327,43 @@ export function runIncrementalMigrations(db: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_dot_runs_dot ON dot_runs(dot_id, started_at DESC);
   `)
+
+  // ── chat_compact_history: откат сжатия контекста ──────────────────────────
+  // Снимок состояния ДО сжатия (прежнее резюме + строки messages, у которых
+  // персистентный трим переписал tool_steps). Сообщения при сжатии не
+  // удаляются, поэтому откат = вернуть резюме + удалить divider + вернуть
+  // tool_steps. Храним только последние сжатия: откат возможен на одно назад
+  // (после restored_at запись больше не предлагается).
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS chat_compact_history (
+      id                  TEXT PRIMARY KEY,
+      chat_id             TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+      divider_message_id  TEXT NOT NULL,
+      created_at          INTEGER NOT NULL,
+      "trigger"           TEXT NOT NULL,
+      prev_summary        TEXT NOT NULL DEFAULT '',
+      new_summary         TEXT NOT NULL DEFAULT '',
+      tokens_before       INTEGER NOT NULL DEFAULT 0,
+      tokens_after        INTEGER NOT NULL DEFAULT 0,
+      trimmed_tool_steps  TEXT,
+      archive_ids         TEXT,
+      restored_at         INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_cch_chat ON chat_compact_history(chat_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_cch_divider ON chat_compact_history(divider_message_id);
+  `)
+
+  // archive_ids — какие записи recall-архива (assistants-state/<chatId>.json)
+  // ДОБАВИЛО это сжатие. Откат «Вернуть контекст» обязан их убрать: иначе
+  // restoreSummaries находит запись по tool_call_id + точному исходному
+  // контенту и снова сворачивает только что восстановленные результаты —
+  // откат визуально есть, а контекст остаётся сжатым.
+  {
+    const cchCols = db.prepare(`PRAGMA table_info(chat_compact_history)`).all() as Array<{ name: string }>
+    if (!cchCols.find(c => c.name === 'archive_ids')) {
+      db.prepare(`ALTER TABLE chat_compact_history ADD COLUMN archive_ids TEXT`).run()
+    }
+  }
 
   // ── Одноразовая чистка гигантских tool-результатов в истории ──────────────
   // Инцидент: PowerShell-fallback search_code вернул 5.59MB (совпадение в

@@ -1,7 +1,42 @@
 import type { Message, ReplyTarget } from '../../shared/types'
 import type { ChatMessage } from '../../core/context/contextManager'
+import { truncateToolResultForAi } from '../../core/context/toolResultPolicy'
 import { stripAttachTokens } from '../../shared/attachmentMarkdown'
 import { STEER_MARKER } from '../../shared/steer'
+import { applyToolProjection, type StoredToolProjection } from '../../shared/toolProjection'
+import { resolveToolProjections } from './toolProjectionRegistry'
+
+/**
+ * Как пересобирать историю для AI-запроса.
+ *
+ * `toolTruncEnabled` / `toolMaxChars` — та же политика усечения, что в ране
+ * агента (`truncateToolResultForAi`): модель на каждом ходе видит один и тот
+ * же по размеру результат, а не «6000 симв в ране, 180k из БД на следующем».
+ */
+export interface BuildContextHistoryOptions {
+  toolTruncEnabled?: boolean
+  toolMaxChars?: number
+  /**
+   * Явные AI-проекции tool-результатов (по Message.id). Обычно не задаются:
+   * конвертер сам берёт сохранённые проекции через зарегистрированный
+   * загрузчик. Оригинальные tool_steps/iterations при этом не меняются.
+   */
+  toolProjections?: ReadonlyMap<string, StoredToolProjection | null>
+}
+
+function resolveMessageToolSteps(message: Message, options: BuildContextHistoryOptions) {
+  const original = message.toolSteps ?? []
+  if (!original.length) return original
+  if (options.toolProjections) {
+    const projection = options.toolProjections.get(message.id)
+    if (!projection) return original
+    return applyToolProjection(message, projection) ?? original
+  }
+  const resolved = resolveToolProjections([message])
+  const projection = resolved?.get(message.id) ?? null
+  if (!projection) return original
+  return applyToolProjection(message, projection) ?? original
+}
 
 /**
  * Сколько tool-call'ов было в чате — для метаданных кольца контекста.
@@ -57,8 +92,11 @@ export function formatReplyQuote(replyTo: ReplyTarget[]): string {
  *   - planData с toolSteps → полный разворот tool_calls + tool_results
  * UI PlanCard читает planData из БД напрямую, эта функция его не затрагивает.
  */
-export function messageToContextMessages(message: Message, includeTodo = true): ChatMessage[] {
-  const steps = message.toolSteps ?? []
+export function messageToContextMessages(message: Message, includeTodo = true, options: BuildContextHistoryOptions = {}): ChatMessage[] {
+  // AI-проекция — отдельная оптимизированная копия tool-результатов. Оригинал
+  // Message (UI/откат/recall) не мутируется; при устаревшей или повреждённой
+  // проекции applyToolProjection возвращает null → используется оригинал.
+  const steps = resolveMessageToolSteps(message, options)
   const todo = includeTodo ? message.todo : undefined
 
   // Нет toolSteps — обычное текстовое сообщение
@@ -110,7 +148,7 @@ export function messageToContextMessages(message: Message, includeTodo = true): 
   type Iteration = {
     textBefore?: string
     calls: Array<{ callId: string; toolName: string; toolArgs: Record<string, unknown> }>
-    results: Map<string, { content: string; success?: boolean; toolName?: string; imagePaths?: string[]; janitorProtected?: boolean }>
+    results: Map<string, { content: string; success?: boolean; toolName?: string; imagePaths?: string[]; janitorProtected?: boolean; synthesized?: boolean }>
   }
 
   const iterations: Iteration[] = []
@@ -159,11 +197,17 @@ export function messageToContextMessages(message: Message, includeTodo = true): 
         iterations.push(currentIter)
       }
       const callId = step.callId || pendingCall?.callId || `call_${iterations.length}_${currentIter.results.size}`
+      // Суффикс [History: …] — это ТЕКСТ ДЛЯ МОДЕЛИ, а не содержимое
+      // tool-результата. Помечаем synthesizedContent, чтобы персистентный трим
+      // tail'а не записал его в tool_steps: иначе он дублировался там при
+      // каждом повторном сжатии и оригинал в БД дрейфовал.
+      const historySuffix = step.toolName === 'analyze_image' && !step.imagePaths?.length && step.content?.includes('приложено к этому результату')
       currentIter.results.set(callId, {
-        content: step.toolName === 'analyze_image' && !step.imagePaths?.length && step.content?.includes('приложено к этому результату')
+        content: historySuffix
           ? `${step.content}\n[History: this old tool record contains only text; the image is NOT attached. Call analyze_image again if pixels are needed.]`
           : step.content || '',
         success: step.success,
+        synthesized: historySuffix,
         janitorProtected: !!message.isPinned || step.success === false
           || !!(step.diff || step.imageUrl || step.imagePaths?.length || step.visualAnalysis),
         imagePaths: step.imagePaths,
@@ -250,8 +294,10 @@ export function messageToContextMessages(message: Message, includeTodo = true): 
         result.push({
           role: 'tool',
           content: `[No result was captured for this tool call — it was likely interrupted or failed before a result was saved. Do not retry blindly: check the current state of the file/project first.]`,
-          tool_call_id: call.callId,
+          // Синтетический текст: в БД такого tool_result'а нет и быть не должно.
+          synthesizedContent: true,
           janitorProtected: true,
+          tool_call_id: call.callId,
           name: call.toolName,
         })
       }
@@ -303,9 +349,15 @@ export function messageToContextMessages(message: Message, includeTodo = true): 
     for (const call of validCalls) {
       const toolResult = iter.results.get(call.callId)
       if (!toolResult) continue  // скип — result отсутствует
+      const raw = toolResult.content ?? ''
+      const view = toolResult.synthesized
+        ? { text: raw, truncated: false }
+        : truncateToolResultForAi(raw, call.toolName, options)
       result.push({
         role: 'tool',
-        content: toolResult.content ?? '',
+        content: view.text,
+        ...(toolResult.synthesized ? { synthesizedContent: true } : {}),
+        ...(view.truncated ? { viewTruncated: true } : {}),
         ...(toolResult.janitorProtected ? { janitorProtected: true } : {}),
         ...(toolResult.imagePaths?.length ? { imagePaths: toolResult.imagePaths } : {}),
         tool_call_id: call.callId,
@@ -327,16 +379,25 @@ export function messageToContextMessages(message: Message, includeTodo = true): 
 }
 
 /** A todo is a complete snapshot. Replay the latest visible snapshot only. */
-export function buildContextHistory(messages: Message[]): ChatMessage[] {
+export function buildContextHistory(messages: Message[], options: BuildContextHistoryOptions = {}): ChatMessage[] {
   let latestTodo = messages.length - 1
   while (latestTodo >= 0) {
     const message = messages[latestTodo]
     if (message.role === 'assistant' && Array.isArray(message.todo)) break
     latestTodo--
   }
+  // Один батч-запрос проекций на всю историю, а не по запросу на Message.
+  const resolvedProjections = options.toolProjections ?? resolveToolProjections(messages)
+  const effectiveOptions = resolvedProjections
+    ? { ...options, toolProjections: resolvedProjections }
+    : options
   return messages.flatMap((message, index) =>
-    messageToContextMessages(message, index === latestTodo)
-      .map(entry => ({ ...entry, messageId: message.id })),
+    messageToContextMessages(message, index === latestTodo, effectiveOptions)
+      // sourceRole — роль РЕАЛЬНОГО Message из БД. Один Message может
+      // развернуться в несколько ChatMessage (tool-раунды, §steer-реплики
+      // с ролью 'user', todo-маркеры), поэтому по `role` нельзя понять,
+      // где начинается новый обмен. См. ChatMessage.sourceRole.
+      .map(entry => ({ ...entry, messageId: message.id, sourceRole: message.role })),
   )
 }
 

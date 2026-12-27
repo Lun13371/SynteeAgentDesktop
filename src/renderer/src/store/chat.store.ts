@@ -250,6 +250,74 @@ interface ChatStore {
 // (раньше капа 4 — пятый чат в цикле всегда грузился с IPC-раундом).
 const MSG_CACHE_CAP = 12
 
+// Бюджет кеша окон сообщений по ОБЪЁМУ. Кап 12 чатов сам по себе память не
+// ограничивает: чат из 50 коротких сообщений и чат из 200 сообщений с
+// крупными выводами инструментов считаются одной записью. Оценка — по длине
+// строк в окне сообщений (renderer держит slim-сообщения, но и они бывают
+// большими). Когда суммарный объём превышает бюджет, вытесняются самые давние
+// чаты (активный и split-чат не трогаем — они на экране).
+const MSG_CACHE_CHAR_BUDGET = 24_000_000 // ~48 МБ строк (UTF-16) суммарно
+
+/** Грубая оценка объёма значения в символах строк (для бюджета кеша). */
+function estimateValueChars(value: unknown, depth = 0): number {
+  if (typeof value === 'string') return value.length
+  if (value == null || typeof value !== 'object' || depth > 4) return 0
+  if (Array.isArray(value)) {
+    let sum = 0
+    for (const item of value) sum += estimateValueChars(item, depth + 1)
+    return sum
+  }
+  let sum = 0
+  for (const item of Object.values(value as Record<string, unknown>)) sum += estimateValueChars(item, depth + 1)
+  return sum
+}
+
+function estimateMessagesChars(messages: Message[]): number {
+  let total = 0
+  for (const m of messages) total += estimateValueChars(m)
+  return total
+}
+
+/**
+ * Обрезка LRU-кеша окон сообщений: сначала по числу чатов (MSG_CACHE_CAP),
+ * затем по суммарному объёму (MSG_CACHE_CHAR_BUDGET). Мутирует byChat/order.
+ */
+function trimMessagesCache(
+  byChat: Record<string, { messages: Message[]; hasOlder: boolean }>,
+  order: string[],
+  protectedIds: Array<string | null | undefined>,
+): void {
+  const isProtected = (id: string): boolean => protectedIds.includes(id)
+  const dropOldest = (): boolean => {
+    for (let i = order.length - 1; i >= 0; i--) {
+      if (isProtected(order[i])) continue
+      const victim = order[i]
+      delete byChat[victim]
+      order.splice(i, 1)
+      return true
+    }
+    return false
+  }
+  while (order.length > MSG_CACHE_CAP) {
+    if (!dropOldest()) break
+  }
+  let total = 0
+  for (const id of order) total += estimateMessagesChars(byChat[id]?.messages ?? [])
+  while (total > MSG_CACHE_CHAR_BUDGET && order.length > 1) {
+    let removed = false
+    for (let i = order.length - 1; i >= 0; i--) {
+      if (isProtected(order[i])) continue
+      const victim = order[i]
+      total -= estimateMessagesChars(byChat[victim]?.messages ?? [])
+      delete byChat[victim]
+      order.splice(i, 1)
+      removed = true
+      break
+    }
+    if (!removed) break
+  }
+}
+
 // Порог «большого чата»: чаты с messageCount > порога НЕ догружаются тихим
 // фоном целиком (рисково по памяти/перформансу на 10k+). Для них остаётся
 // старый reverse-infinite scroll по требованию (со спиннером сверху). Чаты
@@ -343,11 +411,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       const cid = s.currentChatId
       if (!cid) return { messages, hasOlderMessages: false, isLoadingOlder: false }
       const byChat = { ...s.messagesByChat, [cid]: { messages, hasOlder: false } }
-      let order = [cid, ...s.cacheOrder.filter(c => c !== cid)]
-      if (order.length > MSG_CACHE_CAP) {
-        for (const c of order.slice(MSG_CACHE_CAP)) delete byChat[c]
-        order = order.slice(0, MSG_CACHE_CAP)
-      }
+      const order = [cid, ...s.cacheOrder.filter(c => c !== cid)]
+      trimMessagesCache(byChat, order, [cid, s.splitChatId])
       return { messages, hasOlderMessages: false, isLoadingOlder: false, messagesByChat: byChat, cacheOrder: order }
     }),
   // setMessagesWindow — пагинированная установка (selectChat, boot, compacted).
@@ -356,11 +421,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   setMessagesWindow: (chatId, messages, hasOlder) =>
     set((s) => {
       const byChat = { ...s.messagesByChat, [chatId]: { messages, hasOlder } }
-      let order = [chatId, ...s.cacheOrder.filter(c => c !== chatId)]
-      if (order.length > MSG_CACHE_CAP) {
-        for (const c of order.slice(MSG_CACHE_CAP)) delete byChat[c]
-        order = order.slice(0, MSG_CACHE_CAP)
-      }
+      const order = [chatId, ...s.cacheOrder.filter(c => c !== chatId)]
+      trimMessagesCache(byChat, order, [s.currentChatId, s.splitChatId])
       const base = { messagesByChat: byChat, cacheOrder: order, isLoadingOlder: false }
       if (s.currentChatId === chatId) return { ...base, messages, hasOlderMessages: hasOlder }
       return base
@@ -378,11 +440,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         : (s.messagesByChat[chatId]?.messages ?? [])
       const merged = [...olderMessages, ...existing]
       const byChat = { ...s.messagesByChat, [chatId]: { messages: merged, hasOlder } }
-      let order = [chatId, ...s.cacheOrder.filter(c => c !== chatId)]
-      if (order.length > MSG_CACHE_CAP) {
-        for (const c of order.slice(MSG_CACHE_CAP)) delete byChat[c]
-        order = order.slice(0, MSG_CACHE_CAP)
-      }
+      const order = [chatId, ...s.cacheOrder.filter(c => c !== chatId)]
+      trimMessagesCache(byChat, order, [s.currentChatId, s.splitChatId])
       const base = { messagesByChat: byChat, cacheOrder: order, isLoadingOlder: false }
       if (s.currentChatId === chatId) return { ...base, messages: merged, hasOlderMessages: hasOlder }
       return base

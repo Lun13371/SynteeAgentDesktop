@@ -327,6 +327,11 @@ const synteeAPI = {
     setInteractive: (v: boolean) =>
       ipcRenderer.send('overlay:setInteractive', v),
     captureScreen: () => ipcRenderer.invoke('notification:captureScreen') as Promise<string | null>,
+    // Способ показа уведомлений: 'native' — системные тосты ОС (дефолт),
+    // 'overlay' — хаб Syntee (только Windows). test — показать тестовое
+    // уведомление выбранным способом (кнопка в настройках).
+    getState: () => ipcRenderer.invoke('notification:state') as Promise<import('../shared/types').NotificationModeState>,
+    test: () => ipcRenderer.invoke('notification:test') as Promise<import('../shared/types').NotificationModeState>,
     onPush: (cb: (payload: import('../shared/types').NotificationPayload) => void) => {
       const handler = (_: unknown, payload: unknown) =>
         cb(payload as import('../shared/types').NotificationPayload)
@@ -607,6 +612,21 @@ const synteeAPI = {
     setColor: (chatId: string, color: string | null) => ipcRenderer.invoke('chat:setColor', chatId, color),
     duplicate: (chatId: string) => ipcRenderer.invoke('chat:duplicate', chatId),
     export: (chatId: string, format: 'txt' | 'md') => ipcRenderer.invoke('chat:export', chatId, format),
+    // ── Портативный перенос чата (.syntee-chat) ──
+    // exportPortable: native save dialog в main → true; false = пользователь отменил.
+    // Инкогнито-чаты не экспортируются (промис реджектится с причиной).
+    exportPortable: (chatId: string, includeAttachments: boolean) =>
+      ipcRenderer.invoke('chat:exportPortable', chatId, includeAttachments) as Promise<boolean>,
+    // pickPortableImport: native open dialog → превью staged-импорта (без мутаций БД);
+    // null = диалог отменён. Ошибки валидации архива приходят реджектом.
+    pickPortableImport: () =>
+      ipcRenderer.invoke('chat:import:pick') as Promise<import('../shared/chatTransfer').ChatImportPreview | null>,
+    // importPortable: вливает staged-импорт в проект/папку; null = отменён выбор папки.
+    importPortable: (token: string, target: import('../shared/chatTransfer').ChatImportTarget) =>
+      ipcRenderer.invoke('chat:import:run', token, target) as Promise<import('../shared/chatTransfer').ChatImportResult | null>,
+    // discardPortableImport: выбросить staged-импорт (закрытие диалога в UI).
+    discardPortableImport: (token: string) =>
+      ipcRenderer.invoke('chat:import:discard', token) as Promise<void>,
     // ── Очередь запросов чата ──
     // getQueue возвращает meta ожидающих запросов (без активного).
     // queueRemove убирает запрос из очереди по queueId.
@@ -667,10 +687,39 @@ const synteeAPI = {
     // dividerMessageId, mode, focus } для toast'а. При активном чате / пустом
     // чате — { error: string }.
     compact: (chatId: string, args?: string) => ipcRenderer.invoke('chat:compact', chatId, args),
-    // Отмена ручной /compact по Stop-кнопке. Прерывает LLM-стрим резюме
-    // БЕЗ применения частичного результата к чату (summary/divider не
-    // пишутся). Возвращает { cancelled: boolean }.
+    // «Умная» кнопка «Сжать сейчас»: main сам выбирает ступень по замеру
+    // контекста (чистка инструментов → при необходимости smart-компакция с
+    // резюме). Возвращает тот же результат, что и chat:compact.
+    compactSuggested: (chatId: string) => ipcRenderer.invoke('chat:compactSuggested', chatId),
+    // Предпросмотр лёгкой очистки: есть ли что чистить, сколько это даст
+    // токенов, разбивка по видам и итог последней очистки. Кнопка кольца
+    // показывает по нему подпись и статус «Инструменты очищены».
+    compactPreview: (chatId: string) => ipcRenderer.invoke('chat:compactPreview', chatId),
+    // Отмена идущего сжатия (Stop, карточка-напоминание, индикатор). Прерывает
+    // LLM-стрим резюме БЕЗ применения частичного результата (summary/divider не
+    // пишутся). Возвращает { cancelled, runId?, reason? }: reason='saving' —
+    // отмена опоздала (идёт коммит), прерывать транзакцию нельзя.
     compactCancel: (chatId: string) => ipcRenderer.invoke('chat:compact:cancel', chatId),
+    // Можно ли откатить конкретное сжатие (кнопка в разделителе).
+    compactCanRestore: (chatId: string, dividerMessageId: string) =>
+      ipcRenderer.invoke('chat:compact:canRestore', chatId, dividerMessageId) as Promise<boolean>,
+    // Вернуть контекст до сжатия: прежнее резюме, прежняя граница live-истории
+    // и ужатые tool-результаты. Возвращает обновлённую ленту сообщений.
+    compactRestore: (chatId: string, dividerMessageId?: string) =>
+      ipcRenderer.invoke('chat:compact:restore', chatId, dividerMessageId),
+    /**
+     * Единое состояние операции сжатия (manual и auto — одинаково):
+     * приходит на входе, на каждой смене фазы и на выходе (active:false).
+     * Renderer не держит собственных догадок «идёт ли сжатие» — только
+     * отражает это событие, поэтому повторный клик больше не может стереть
+     * состояние чужой операции.
+     */
+    onCompactState: (cb: (data: import('../shared/compactState').CompactStatePayload) => void) => {
+      const handler = (_: unknown, data: unknown) =>
+        cb(data as import('../shared/compactState').CompactStatePayload)
+      ipcRenderer.on('chat:compact-state', handler)
+      return () => ipcRenderer.removeListener('chat:compact-state', handler)
+    },
     // ── /fork — дублировать чат с этого места ──
     // Создаёт новый чат, копируя сообщения+working memory+summary+project.
     // Возвращает { chatId, messages, title } нового чата или { error }.
@@ -763,6 +812,17 @@ const synteeAPI = {
     setVerificationCommand: (id: string, command: string | null) => ipcRenderer.invoke('projects:setVerificationCommand', id, command),
     setContextFiles: (id: string, files: string[], autoDiscover: boolean, disabledDiscoveryFiles?: string[]) => ipcRenderer.invoke('projects:setContextFiles', id, files, autoDiscover, disabledDiscoveryFiles),
     setAppearance: (id: string, color: string, icon: string) => ipcRenderer.invoke('projects:setAppearance', id, color, icon),
+    // Батч-статусы для сайдбара: доступность папки + память + карта кода.
+    getStatuses: () => ipcRenderer.invoke('projects:getStatuses') as Promise<import('../shared/types').ProjectStatus[]>,
+    getStatus: (id: string) => ipcRenderer.invoke('projects:getStatus', id) as Promise<import('../shared/types').ProjectStatus | null>,
+    // Перепривязка проекта к другой папке (переезд/переименование каталога).
+    setWorkdir: (id: string, workdir: string) => ipcRenderer.invoke('projects:setWorkdir', id, workdir) as Promise<import('../shared/types').ProjectRelinkResult>,
+    // Источники проекта (инструкции, MCP, скиллы, команды, плагины) — снимок
+    // для вкладки «Источники» в настройках проекта.
+    getSources: (projectId: string) => ipcRenderer.invoke('projects:getSources', projectId) as Promise<import('../shared/types/projectSources').ProjectSourcesSnapshot | null>,
+    setSourcesTrust: (params: { projectId: string; trust: import('../shared/types/projectSources').ProjectSourcesTrust }) =>
+      ipcRenderer.invoke('projects:setSourcesTrust', params) as Promise<{ ok: boolean; trust?: import('../shared/types/projectSources').ProjectSourcesTrust; error?: string }>,
+    resetSourcesKnown: (projectId: string) => ipcRenderer.invoke('projects:resetSourcesKnown', projectId),
   },
 
   // Extensions — активация проекта для авто-детекта MCP/skills
@@ -786,6 +846,18 @@ const synteeAPI = {
     getCategories: (projectId?: string) => ipcRenderer.invoke('memory:getCategories', projectId),
     createCategory: (input: unknown) => ipcRenderer.invoke('memory:createCategory', input),
     deleteCategory: (id: string) => ipcRenderer.invoke('memory:deleteCategory', id),
+    setStatus: (id: string, status: string) => ipcRenderer.invoke('memory:setStatus', id, status),
+    diagnose: (params: { query: string; projectId?: string }) => ipcRenderer.invoke('memory:diagnose', params),
+    cleanup: (options?: { dryRun?: boolean; projectId?: string }) => ipcRenderer.invoke('memory:cleanup', options),
+    health: () => ipcRenderer.invoke('memory:health'),
+  },
+
+  // Project Tasks — незавершённая работа проекта (переживает чаты)
+  tasks: {
+    list: (projectId: string, opts?: { includeDone?: boolean }) => ipcRenderer.invoke('tasks:list', projectId, opts),
+    setStatus: (id: string, status: string) => ipcRenderer.invoke('tasks:setStatus', id, status),
+    update: (id: string, patch: unknown) => ipcRenderer.invoke('tasks:update', id, patch),
+    delete: (id: string) => ipcRenderer.invoke('tasks:delete', id),
   },
 
   // Knowledge Graph (per-project: узлы + рёбра, force-directed визуализация)
@@ -1100,8 +1172,21 @@ const synteeAPI = {
       ipcRenderer.invoke('skills:setState', params),
     setFolderState: (params: SkillFolderUpdate) => ipcRenderer.invoke('skills:setFolderState', params),
     reload: () => ipcRenderer.invoke('skills:reload'),
-    installFromUrl: (params: { url: string; scope: 'global' | { workdir: string } }) =>
+    // Прямая установка пакета (git-репозиторий / .zip|.skill / сырой .md) —
+    // без агента. Пакет раскладывается в <skills>/<имя-пакета>/.
+    installFromUrl: (params: { url: string; scope: 'global' | { workdir: string }; overwrite?: boolean }) =>
       ipcRenderer.invoke('skills:installFromUrl', params),
+    // Предпросмотр перед установкой: сводка скиллов/команд и предложенное имя.
+    inspectInstall: (params: { url: string }) => ipcRenderer.invoke('skills:inspectInstall', params),
+    inspectInstallFromDisk: (params: { mode: 'folder' | 'archive' }) =>
+      ipcRenderer.invoke('skills:inspectInstallFromDisk', params),
+    installStaged: (params: {
+      stagingId: string
+      packageName?: string
+      scope: 'global' | { workdir: string }
+      overwrite?: boolean
+    }) => ipcRenderer.invoke('skills:installStaged', params),
+    cancelStaged: (params: { stagingId: string }) => ipcRenderer.invoke('skills:cancelStaged', params),
   },
 
   // Кастомные slash-команды — .md-файлы с расширенным frontmatter.
@@ -1111,6 +1196,9 @@ const synteeAPI = {
   commands: {
     list: (params?: { projectWorkdir?: string; chatId?: string }) => ipcRenderer.invoke('commands:list', params),
     reload: () => ipcRenderer.invoke('commands:reload'),
+    // Включить/выключить отдельную проектную команду (состояние по workdir).
+    setEnabled: (params: { projectId?: string; projectWorkdir?: string; name: string; enabled: boolean }) =>
+      ipcRenderer.invoke('commands:setEnabled', params) as Promise<{ ok: boolean; name?: string; enabled?: boolean; error?: string }>,
   },
 
   // MCP (Model Context Protocol) — внешние серверы с инструментами.
@@ -1167,7 +1255,7 @@ const synteeAPI = {
       ipcRenderer.invoke('plugins:installDeps', params) as Promise<
         { ok: boolean; error?: string; output?: string }
       >,
-    setState: (params: { pluginId: string; enabled?: boolean; scope?: unknown; consented?: boolean }) =>
+    setState: (params: { pluginId: string; enabled?: boolean; scope?: unknown; consented?: boolean; projectId?: string }) =>
       ipcRenderer.invoke('plugins:setState', params),
     reload: (pluginId: string) => ipcRenderer.invoke('plugins:reload', pluginId),
     uninstall: (params: { pluginId: string; source: 'global' | 'project'; dir?: string }) =>
@@ -1324,36 +1412,44 @@ const synteeAPI = {
       ipcRenderer.invoke('draft:clearAttachments', chatId),
   },
 
-  // ── Голосовой ввод (STT) в инпут-баре ──────────────────────────────────
-  //   - transcribe(audio, opts): локальный Whisper в worker_thread. Принимает
-  //     16kHz mono Float32Array PCM, возвращает распознанный текст.
-  //   - transcribeGroq(audioData): Groq Whisper API fallback. Принимает webm
-  //     ArrayBuffer (как есть из MediaRecorder), нужен groqApiKey в настройках.
-  //   - onProgress(cb): live-прогресс загрузки модели и инференса (main → renderer).
-  //   - tts(text): text-to-speech через OpenAI TTS endpoint (используется VoicePage).
-  //   - sendQuery(text): форвард голосового запроса в main window (VoicePage).
+  // ── Голосовой ввод (STT) ────────────────────────────────────────────────
+  // Единый движок в main (src/core/voice/VoiceEngine). Renderer ничего не
+  // знает о моделях и провайдерах — только шлёт PCM 16 кГц mono.
+  //   - transcribe(pcm, opts): разовое распознавание.
+  //   - models.*: список/установка/удаление моделей (GigaAM, Whisper, VAD).
+  //   - stream.*: живая сессия — чанки PCM и события partial/final/speech/level.
+  //   - onProgress(cb): прогресс скачивания/загрузки моделей.
+  //   - tts(text)/sendQuery(text): голосовое окно.
   voice: {
     show: () => ipcRenderer.invoke('voice:show'),
     hide: () => ipcRenderer.invoke('voice:hide'),
-    transcribe: (audio: Float32Array, opts?: { modelSize?: 'tiny' | 'base' }) =>
-      ipcRenderer.invoke('voice:transcribe', audio, opts) as Promise<string>,
-    transcribeGroq: (audioData: ArrayBuffer) =>
-      ipcRenderer.invoke('voice:transcribeGroq', audioData) as Promise<string>,
-    // Статус модели: { status, cached, modelSize, modelId, displaySize }.
-    status: (modelSize?: string) =>
-      ipcRenderer.invoke('voice:status', modelSize) as Promise<{ status: string; cached: boolean; modelSize: string; modelId: string; displaySize: string }>,
-    // Явное скачивание модели. Прогресс приходит через onProgress/onStatus.
-    download: (modelSize?: string) =>
-      ipcRenderer.invoke('voice:download', modelSize) as Promise<{ ok: boolean; error?: string }>,
-    onProgress: (cb: (info: { stage: string; progress?: number; message?: string }) => void) => {
-      const handler = (_e: unknown, info: { stage: string; progress?: number; message?: string }) => cb(info)
-      ipcRenderer.on('voice:progress', handler)
-      return () => ipcRenderer.removeListener('voice:progress', handler)
+    transcribe: (audio: Float32Array, opts?: { silent?: boolean }) =>
+      ipcRenderer.invoke('voice:transcribe', audio, opts) as Promise<import('../shared/voice').TranscribeResult>,
+    models: {
+      list: () =>
+        ipcRenderer.invoke('voice:models:list') as Promise<import('../shared/voice').VoiceModelInfo[]>,
+      download: (modelId: import('../shared/voice').VoiceModelId) =>
+        ipcRenderer.invoke('voice:models:download', modelId) as Promise<{ ok: boolean; error?: string }>,
+      remove: (modelId: import('../shared/voice').VoiceModelId) =>
+        ipcRenderer.invoke('voice:models:remove', modelId) as Promise<{ ok: boolean; error?: string }>,
     },
-    onStatus: (cb: (info: { status: string; cached: boolean; modelSize: string; modelId: string; displaySize: string }) => void) => {
-      const handler = (_e: unknown, info: { status: string; cached: boolean; modelSize: string; modelId: string; displaySize: string }) => cb(info)
-      ipcRenderer.on('voice:status', handler)
-      return () => ipcRenderer.removeListener('voice:status', handler)
+    stream: {
+      start: () => ipcRenderer.invoke('voice:stream:start') as Promise<{ sessionId: string }>,
+      chunk: (sessionId: string, pcm: Float32Array) => ipcRenderer.send('voice:stream:chunk', sessionId, pcm),
+      stop: (sessionId: string) =>
+        ipcRenderer.invoke('voice:stream:stop', sessionId) as Promise<{ text: string; error?: string }>,
+      cancel: (sessionId: string) =>
+        ipcRenderer.invoke('voice:stream:cancel', sessionId) as Promise<{ ok: boolean }>,
+      onEvent: (cb: (e: { sessionId: string } & import('../shared/voice').VoiceStreamEvent) => void) => {
+        const handler = (_e: unknown, ev: { sessionId: string } & import('../shared/voice').VoiceStreamEvent) => cb(ev)
+        ipcRenderer.on('voice:stream:event', handler)
+        return () => { ipcRenderer.removeListener('voice:stream:event', handler) }
+      },
+    },
+    onProgress: (cb: (info: import('../shared/voice').VoiceProgressEvent) => void) => {
+      const handler = (_e: unknown, info: import('../shared/voice').VoiceProgressEvent) => cb(info)
+      ipcRenderer.on('voice:progress', handler)
+      return () => { ipcRenderer.removeListener('voice:progress', handler) }
     },
     tts: (text: string) => ipcRenderer.invoke('voice:tts', text) as Promise<string>,
     sendQuery: (text: string) => ipcRenderer.invoke('voice:sendQuery', text) as Promise<void>,

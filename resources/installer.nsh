@@ -65,12 +65,19 @@
 # при повторной установке он видит KeepShortcuts = true и одинаковые old/new
 # пути — и не трогает ярлык вообще. Переписываем сами, чтобы ярлык никогда не
 # остался указывать на удалённый current\.
+#
+# CreateShortCut не проставляет AppUserModelID, а он нужен: к нему Windows
+# привязывает тосты уведомлений (Action Center) и группировку на панели задач.
+# Штатный electron-builder делает это через WinShell::SetLnkAUMI — повторяем
+# здесь тем же значением appId, что и electron-builder.windows.yml.
 !macro syntee_repointShortcuts
   IfFileExists "$newDesktopLink" 0 syntee_no_desktop_link
     CreateShortCut "$newDesktopLink" "$INSTDIR\${APP_EXECUTABLE_FILENAME}" "" "$INSTDIR\${APP_EXECUTABLE_FILENAME}" 0 "" "" "${APP_DESCRIPTION}"
+    WinShell::SetLnkAUMI "$newDesktopLink" "${APP_ID}"
   syntee_no_desktop_link:
   IfFileExists "$newStartMenuLink" 0 syntee_no_menu_link
     CreateShortCut "$newStartMenuLink" "$INSTDIR\${APP_EXECUTABLE_FILENAME}" "" "$INSTDIR\${APP_EXECUTABLE_FILENAME}" 0 "" "" "${APP_DESCRIPTION}"
+    WinShell::SetLnkAUMI "$newStartMenuLink" "${APP_ID}"
   syntee_no_menu_link:
 !macroend
 

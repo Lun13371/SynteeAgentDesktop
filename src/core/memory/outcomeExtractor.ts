@@ -24,6 +24,7 @@ import { saveMemoryItem } from './MemoryStore'
 import { getRecentAgentLogs, type AgentLogEntry } from '../db/memory'
 import { extractJsonFromLlmResponse } from '../ai/llmJson'
 import { getGlobalMemoryEnabled, getMemorySettings } from './globalMemorySettings'
+import { containsSecretLike, learnProjectExperienceFromLogs } from '../context/projectExperience'
 
 // ─── Типы ────────────────────────────────────────────────────────────────────
 
@@ -64,6 +65,19 @@ Rules:
 - If there are no lessons — return {"outcomes":[]}
 - Do not invent, rely only on the provided logs`
 
+// ─── Throttle: не чаще раза в час на чат и не по тем же логам ────────────────
+
+const OUTCOME_THROTTLE_MS = 60 * 60 * 1000
+const _outcomeLastRun = new Map<string, { ts: number; topLogId: string }>()
+
+function outcomeThrottleSkip(chatKey: string, topLogId: string): boolean {
+  const last = _outcomeLastRun.get(chatKey)
+  if (!last) return false
+  // Те же самые свежие логи → повторный LLM-вызов не даст нового.
+  if (last.topLogId === topLogId) return true
+  return Date.now() - last.ts < OUTCOME_THROTTLE_MS
+}
+
 // ─── Главная функция ─────────────────────────────────────────────────────────
 
 /**
@@ -82,6 +96,14 @@ export async function extractOutcomesFromLogs(
   if (logs.length < 5) {
     return { outcomes: [] }
   }
+  // Throttle: раньше каждый idle/compaction заново читал те же 30 логов и
+  // заново звал LLM — один и тот же урок пересказывался разными словами.
+  const chatKey = chatId ?? '__all__'
+  const topLogId = logs[0]?.id ?? ''
+  if (outcomeThrottleSkip(chatKey, topLogId)) {
+    return { outcomes: [] }
+  }
+  _outcomeLastRun.set(chatKey, { ts: Date.now(), topLogId })
 
   // Формируем промпт из логов
   const logsText = formatLogsForPrompt(logs)
@@ -109,12 +131,13 @@ export async function extractOutcomesFromLogs(
 
   // Парсим JSON
   const parsed = extractJsonFromLlmResponse(raw)
-  if (!parsed || !Array.isArray(parsed.outcomes)) {
+  const parsedOutcomes = (parsed as { outcomes?: unknown[] } | null)?.outcomes
+  if (!parsed || !Array.isArray(parsedOutcomes)) {
     return { outcomes: [], error: 'invalid JSON response' }
   }
 
   const outcomes: ExtractedOutcome[] = []
-  for (const o of parsed.outcomes) {
+  for (const o of parsedOutcomes) {
     if (typeof o !== 'object' || o === null) continue
     const obj = o as Record<string, unknown>
     const content = typeof obj.content === 'string' ? obj.content.trim() : ''
@@ -126,6 +149,8 @@ export async function extractOutcomesFromLogs(
     const title = typeof obj.title === 'string' && obj.title.trim()
       ? obj.title.trim().slice(0, 120)
       : content.slice(0, 80)
+    // Не сохраняем в память уроки, похожие на секреты/токены.
+    if (containsSecretLike(content) || containsSecretLike(title)) continue
     outcomes.push({
       title,
       content,
@@ -167,6 +192,22 @@ export async function extractAndSaveOutcomes(
   const settings = getMemorySettings()
   if (!settings.enabled || !settings.auto) return { extracted: 0 }
   if ((!params.projectId && !getGlobalMemoryEnabled()) || (params.projectId && !settings.project)) return { extracted: 0 }
+
+  // Детерминированное обучение практикам проекта из уже накопленных agent_logs.
+  // Не вызывает LLM и не зависит от throttle ниже: повторный вызов безопасен
+  // (log_id учитывается один раз), привязка проекта проверяется по чату.
+  try {
+    const learned = learnProjectExperienceFromLogs({
+      projectId: params.projectId,
+      chatId: params.chatId,
+    })
+    if (learned.error) {
+      console.warn('[outcomeExtractor] project experience skipped:', learned.error)
+    }
+  } catch (e) {
+    console.warn('[outcomeExtractor] project experience failed:', (e as Error).message)
+  }
+
   const { outcomes, error } = await extractOutcomesFromLogs(store, params.chatId)
   if (error) return { extracted: 0, error }
   if (outcomes.length === 0) return { extracted: 0 }

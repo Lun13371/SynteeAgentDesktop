@@ -1,187 +1,128 @@
 // ── TOML провайдер: taplo → tomlcheck → python tomllib ──
 
 import { resolve } from 'path'
+import { readdirSync } from 'fs'
 import { runDiagnosticCommand, isCommandAvailable } from '../runner'
-import { hasAnyMarker, hasFileMatching } from './_utils'
+import { hasAnyMarker, hasFileMatching, commandFailure } from './_utils'
 import type { DiagnosticProvider, DiagnosticEntry } from '../types'
 
 const CONFIG_MARKERS = ['.taplo.toml', 'taplo.toml']
 
-// taplo check text output: "file.toml:line:col: message" или "Error: message (at line N)"
-const TAPLO_RE = /^(.+?):(\d+):(\d+):\s*(.+)$/
-const TAPLO_ERR_RE = /(?:Error|error):\s*(.+?)(?:\s+\(at\s+line\s+(\d+)\))?$/
-function parseTaploOutput(output: string, fallbackFile: string): DiagnosticEntry[] {
+// taplo/tomlcheck: "file.toml:line:col: message"
+const LOCATED_RE = /^(.+?):(\d+):(\d+):\s*(.+)$/
+// Служебная ошибка CLI без привязки к файлу: "Error: message (at line N)".
+const CLI_ERROR_RE = /(?:^|\s)(?:Error|error):\s*(.+?)(?:\s*\(?at\s+line\s+(\d+)\)?)?$/
+const TOMLLIB_RE = /TOMLDecodeError:\s*(.+?)(?:\s*\(at\s+line\s+(\d+)(?:,\s+column\s+(\d+))?\))?\s*$/i
+
+function parseLocated(output: string, source: string, severity: 'error' | 'warning' = 'error'): DiagnosticEntry[] {
   const entries: DiagnosticEntry[] = []
   for (const line of output.split('\n')) {
-    const m = line.match(TAPLO_RE)
-    if (m) {
-      const [, file, lineNum, col, message] = m
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const located = trimmed.match(LOCATED_RE)
+    if (located) {
       entries.push({
-        file: file.trim(),
-        line: Number(lineNum),
-        col: Number(col),
-        severity: 'error',
-        message: message.trim(),
-        source: 'taplo',
+        file: located[1].trim(), line: Number(located[2]), col: Number(located[3]),
+        severity, message: located[4].trim(), source,
       })
       continue
     }
-    const e = line.match(TAPLO_ERR_RE)
-    if (e) {
+    // Раньше такая строка приписывалась КАЖДОМУ целевому файлу (N файлов → N
+    // ложных ошибок). Теперь это глобальная запись без файла.
+    const cli = trimmed.match(CLI_ERROR_RE)
+    if (cli) {
       entries.push({
-        file: fallbackFile,
-        line: e[2] ? Number(e[2]) : 0,
-        severity: 'error',
-        message: e[1].trim(),
-        source: 'taplo',
+        file: '', line: cli[2] ? Number(cli[2]) : 0, severity: 'error',
+        message: cli[1].trim(), source, code: 'TOML_CLI',
       })
     }
   }
   return entries
 }
 
-// tomlcheck stderr: "file.toml:line:col: message" или "Error: message at line N"
-function parseTomlcheckOutput(stderr: string, fallbackFile: string): DiagnosticEntry[] {
+function parseTomllib(stderr: string, file: string, source: string): DiagnosticEntry[] {
   const entries: DiagnosticEntry[] = []
   for (const line of stderr.split('\n')) {
-    const m = line.match(TAPLO_RE)
-    if (m) {
-      const [, file, lineNum, col, message] = m
-      entries.push({
-        file: file.trim(),
-        line: Number(lineNum),
-        col: Number(col),
-        severity: 'error',
-        message: message.trim(),
-        source: 'tomlcheck',
-      })
-      continue
-    }
-    const e = line.match(/(?:Error|error):\s*(.+?)(?:\s+at\s+line\s+(\d+))?$/i)
-    if (e) {
-      entries.push({
-        file: fallbackFile,
-        line: e[2] ? Number(e[2]) : 0,
-        severity: 'error',
-        message: e[1].trim(),
-        source: 'tomlcheck',
-      })
-    }
-  }
-  return entries
-}
-
-// python tomllib: "tomllib.TOMLDecodeError: message (at line N, column C)"
-function parseTomllibOutput(stderr: string, file: string): DiagnosticEntry[] {
-  const entries: DiagnosticEntry[] = []
-  for (const line of stderr.split('\n')) {
-    const m = line.match(/TOMLDecodeError:\s*(.+?)(?:\s*\(at\s+line\s+(\d+)(?:,\s+column\s+(\d+))?\))?\s*$/i)
-    if (m) {
-      entries.push({
-        file,
-        line: m[2] ? Number(m[2]) : 0,
-        col: m[3] ? Number(m[3]) : undefined,
-        severity: 'error',
-        message: m[1].trim(),
-        source: 'python-tomllib',
-      })
-    }
+    const m = line.match(TOMLLIB_RE)
+    if (!m) continue
+    entries.push({
+      file, line: m[2] ? Number(m[2]) : 0, col: m[3] ? Number(m[3]) : undefined,
+      severity: 'error', message: m[1].trim(), source, code: 'TOML_PARSE',
+    })
   }
   return entries
 }
 
 export const tomlProvider: DiagnosticProvider = {
   name: 'toml',
-
+  extensions: ['.toml'],
+  advisory: true,
   detect(dir) {
     // Cargo.toml/pyproject.toml детектятся Rust/Python, но TOML-провайдер
     // тоже срабатывает на любые .toml в корне (порядок регистрации решит).
-    return hasFileMatching(dir, ['.toml']) ||
-      hasAnyMarker(dir, CONFIG_MARKERS)
+    return hasFileMatching(dir, ['.toml']) || hasAnyMarker(dir, CONFIG_MARKERS)
   },
 
   async run(dir, files?) {
-    // Собираем target-файлы
-    let targets = files && files.length > 0
-      ? files.map((f) => resolve(dir, f))
-      : []
-
+    let targets = files && files.length > 0 ? files.map((f) => resolve(dir, f)) : []
     if (targets.length === 0) {
-      try {
-        const { readdirSync } = await import('fs')
-        targets = readdirSync(dir)
-          .filter((f: string) => f.endsWith('.toml'))
-          .map((f: string) => resolve(dir, f))
-      } catch { /* ignore */ }
+      try { targets = readdirSync(dir).filter((f: string) => f.endsWith('.toml')).map((f: string) => resolve(dir, f)) }
+      catch { /* ignore */ }
     }
-
-    if (targets.length === 0) {
-      return { entries: [], note: 'no .toml files found in project root' }
-    }
-
-    const entries: DiagnosticEntry[] = []
+    if (targets.length === 0) return { entries: [], unavailable: true, note: 'no .toml files found in project root' }
 
     // 1. taplo check (file-level)
-    if (await isCommandAvailable('taplo --version')) {
+    if (await isCommandAvailable('taplo --version', dir)) {
       const fileList = targets.map((f) => `"${f}"`).join(' ')
       const res = await runDiagnosticCommand(`taplo check ${fileList}`, dir, 60_000)
-      if (!res.failed) {
-        for (const f of targets) {
-          entries.push(...parseTaploOutput(res.stdout + '\n' + res.stderr, f))
-        }
-      }
-      if (entries.length > 0) return { entries }
-      if (!res.failed) return { entries }
+      if (res.failed) return { entries: [], failed: res.failureReason, checkedFiles: [] }
+      // Один разбор общего вывода: раньше он парсился N раз (по разу на файл)
+      // и давал N× дублей.
+      const entries = parseLocated(res.stdout + '\n' + res.stderr, 'taplo')
+      const failure = commandFailure(res, 'taplo', entries.length)
+      return { entries, checkedFiles: targets, failed: failure }
     }
 
     // 2. tomlcheck (file-level)
-    if (await isCommandAvailable('tomlcheck --version')) {
+    if (await isCommandAvailable('tomlcheck --version', dir)) {
       const fileList = targets.map((f) => `"${f}"`).join(' ')
       const res = await runDiagnosticCommand(`tomlcheck ${fileList}`, dir, 60_000)
-      if (!res.failed) {
-        for (const f of targets) {
-          entries.push(...parseTomlcheckOutput(res.stderr, f))
-        }
-      }
-      if (entries.length > 0) {
-        return { entries, note: 'taplo not found — used tomlcheck' }
-      }
-      if (!res.failed) return { entries }
+      if (res.failed) return { entries: [], failed: res.failureReason, checkedFiles: [] }
+      const entries = parseLocated(res.stdout + '\n' + res.stderr, 'tomlcheck')
+      const failure = commandFailure(res, 'tomlcheck', entries.length)
+      return { entries, checkedFiles: targets, failed: failure, note: 'taplo not found — used tomlcheck' }
     }
 
-    // 3. Fallback: python tomllib (per-file, syntax only, python 3.11+)
-    if (await isCommandAvailable('python --version')) {
-      let pythonOk = true
+    // 3. Fallback: python tomllib (per-file, syntax only, python 3.11+).
+    // Путь передаётся аргументом, а не вклеивается в строку: на Windows
+    // 'C:\...' внутри одинарных кавычек Python трактовал \t как табуляцию.
+    if (await isCommandAvailable('python --version', dir)) {
+      const entries: DiagnosticEntry[] = []
+      const failures: string[] = []
       for (const f of targets) {
-        // Экранируем одинарные кавычки в пути
-        const safePath = String(f).replace(/'/g, "\\'")
-        const cmd = `python -c "import tomllib,sys; tomllib.load(open('${safePath}','rb'))"`
+        const quoted = `"${String(f).replace(/"/g, '\\"')}"`
+        const cmd = `python -c "import sys, tomllib; tomllib.load(open(sys.argv[1], 'rb'))" ${quoted}`
         const res = await runDiagnosticCommand(cmd, dir, 30_000)
-        if (!res.failed && res.stderr) {
-          entries.push(...parseTomllibOutput(res.stderr, f))
+        if (/No module named ['"]?tomllib['"]?/i.test(res.stderr)) {
+          return { entries: [], unavailable: true, note: 'python tomllib is unavailable (needs Python 3.11+); install taplo or tomlcheck' }
         }
-        // Если python ругается на отсутствие tomllib — выходим
-        if (res.stderr && /No module named ['"]?tomllib['"]?/i.test(res.stderr)) {
-          pythonOk = false
-          break
-        }
+        const parsed = parseTomllib(res.stderr, f, 'python-tomllib')
+        entries.push(...parsed)
+        const failure = commandFailure(res, `python tomllib (${f})`, parsed.length)
+        if (failure) failures.push(failure)
       }
-      if (entries.length > 0) {
-        return { entries, note: 'taplo/tomlcheck not found — used python tomllib (syntax check only)' }
-      }
-      if (pythonOk && entries.length === 0) {
-        // tomllib отработал без ошибок — всё валидно
-        return { entries }
-      }
-    }
-
-    if (entries.length === 0) {
       return {
-        entries: [],
-        note: 'taplo/tomlcheck not installed — TOML diagnostics skipped. Install: cargo install taplo-cli or pip install tomlcheck',
+        entries,
+        checkedFiles: targets,
+        failed: failures.length ? failures.join('; ') : undefined,
+        note: 'taplo/tomlcheck not found — used python tomllib (syntax check only)',
       }
     }
 
-    return { entries }
+    return {
+      entries: [],
+      unavailable: true,
+      note: 'taplo/tomlcheck not installed — TOML diagnostics skipped. Install: cargo install taplo-cli or pip install tomlcheck',
+    }
   },
 }

@@ -11,6 +11,7 @@
 import type { JSX } from 'react'
 import type { Attachment, AttachmentKind } from '../../../../../shared/types'
 import { ATTACH_TOKEN_RE } from '../../../../../shared/attachmentMarkdown'
+import { toFileUrl } from '../../../utils/openFilePath'
 
 function KindIcon({ kind }: { kind: AttachmentKind }): JSX.Element {
   if (kind === 'image') {
@@ -66,9 +67,9 @@ function KindIcon({ kind }: { kind: AttachmentKind }): JSX.Element {
 }
 
 function ImageThumb({ attachment }: { attachment: Attachment }): JSX.Element | null {
-  const src = attachment.dataUrl || (attachment.path ? `file://${attachment.path}` : null)
+  const src = attachment.dataUrl || (attachment.path ? toFileUrl(attachment.path) : null)
   if (!src) return null
-  return <img src={src} alt={attachment.name} className="inline-attach-thumb" />
+  return <img src={src} alt={attachment.name} className="inline-attach-thumb" loading="lazy" decoding="async" />
 }
 
 export interface InlineAttachmentRendererProps {

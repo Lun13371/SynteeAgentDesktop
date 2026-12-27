@@ -6,7 +6,7 @@ import type Store from 'electron-store'
 // "A dynamic import callback was not specified". require — безопасен.
 import { isMainThread, workerData } from 'worker_threads'
 import { buildReasoningParams, responsesReasoningParam } from '../../shared/reasoningModels'
-import { getGatewayModelsCache } from '../tokens/gatewayModelsCache'
+import { getGatewayModelsCache, GATEWAY_PROVIDER_ID } from '../tokens/gatewayModelsCache'
 import { getCatalogModel } from '../tokens/modelCatalog'
 import { getNextApiKey } from '../../shared/roundRobin'
 import { getIdentityHeaders, getOpencodeZenHeaders, isOpencodeProvider } from '../../shared/constants'
@@ -18,7 +18,7 @@ import { routeToolImagesToUser, summarizeImagePayload } from './toolImageMessage
 import { repairToolCallHistory } from './toolCallHistory'
 import { calibrationKey, computeContextSnapshot, getModelPriceInfo } from '../tokens/usageTracker'
 import type { ContextCountedInfo } from '../agent/types'
-import { resolveMediaTransport, requestMediaAnalysis, type AuxiliaryMediaInput, type MediaKind } from './mediaSupport'
+import { resolveMediaTransport, requestMediaAnalysis, type AuxiliaryMediaInput, type MediaKind, type MediaTransport } from './mediaSupport'
 import { observeAIRequest, cacheReadTokensOf, cacheWriteTokensOf, type AIUsageContext } from './requestUsage'
 import type { RealUsage } from '../tokens/usageTracker'
 import { randomUUID } from 'node:crypto'
@@ -144,6 +144,70 @@ function codexHeaders(accountId: string | null): Record<string, string> {
   return headers
 }
 
+/**
+ * §reasoning-passback — нужно ли возвращать `reasoning_content` в chat-истории.
+ *
+ * Строгие thinking-mode провайдеры (GLM/DeepSeek/Qwen через LiteLLM-агрегаторы —
+ * `paramType: 'toggle'` / `'always_on'`) требуют, чтобы assistant-сообщение,
+ * в котором модель выдала reasoning_content, при следующем запросе
+ * возвращалось с этим полем — иначе 400 "reasoning_content in thinking mode
+ * must be passed back".
+ *
+ * OpenAI-совместимые reasoning-модели (gpt-*, o-серия) и Responses-backed
+ * маршруты Chat reasoning в истории НЕ проигрывают: маршрут отвечает
+ * 400 "cannot preserve Chat reasoning or refusal history on this route".
+ * Поэтому им поле не отправляем (для Syntee-Gateway решает сам гейтвей —
+ * маршрут пула reasoning выбрасывает, остальным он не нужен).
+ */
+export function modelNeedsReasoningPassback(
+  model: string,
+  providerId: string | undefined,
+  meta: { reasoning?: { supported: boolean; levels: string[] }; reasoningOptions?: ReasoningOptionSpec[] } | null,
+): boolean {
+  if (providerId === GATEWAY_PROVIDER_ID) {
+    // Gateway сам решает passback по кандидату (reasoning_format=thinking).
+    // GPT/Responses-моделям поле в chat-истории ломает запрос, а GLM/DeepSeek/Qwen
+    // его требуют — для них оставляем как было.
+    return !/^(?:gpt-|o\d|chatgpt-)/i.test(model)
+  }
+  const specs = meta?.reasoningOptions
+  if (!Array.isArray(specs)) return true      // каталог молчит — сохраняем прежнее поведение
+  if (specs.length === 0) return true         // always_on (deepseek-r1 и т.п.)
+  // Приоритет контролов как в configFromSpecs: effort > toggle > budget_tokens.
+  if (specs.some(spec => spec.type === 'effort' && spec.values && spec.values.length > 0)) return false
+  return specs.some(spec => spec.type === 'toggle')
+}
+
+/**
+ * Снимает с assistant-сообщений chat-истории поля, которые маршрут не умеет
+ * проигрывать: `reasoning_content`/`reasoning` (если passback не нужен) и
+ * `refusal` (поле и части content). Исходный массив не мутируется; если
+ * менять нечего — возвращается тот же массив.
+ */
+export function stripNonPortableAssistantFields<T extends { role?: string; content?: unknown }>(
+  messages: T[],
+  keepReasoning: boolean,
+): T[] {
+  const dropped = keepReasoning ? ['refusal'] : ['reasoning_content', 'reasoning', 'refusal']
+  let changed = false
+  const result = messages.map(message => {
+    if (message.role !== 'assistant') return message
+    const raw = message as Record<string, unknown>
+    const parts = Array.isArray(raw.content) ? raw.content as Array<{ type?: string }> : undefined
+    const hasField = dropped.some(key => key in raw)
+    const hasRefusalPart = !!parts?.some(part => part && part.type === 'refusal')
+    if (!hasField && !hasRefusalPart) return message
+    changed = true
+    const clean: Record<string, unknown> = { ...raw }
+    for (const key of dropped) delete clean[key]
+    if (parts && hasRefusalPart) {
+      clean.content = parts.filter(part => !(part && part.type === 'refusal'))
+    }
+    return clean as unknown as T
+  })
+  return changed ? result : messages
+}
+
 export interface StreamCallbacks {
   onToken: (token: string) => void
   onDone: (fullText: string) => void
@@ -245,7 +309,25 @@ export class AIClient {
     this.client = this.createClient()
   }
 
-  /** Prefer the actual chat/run model when its native media API is confirmed; auxiliary assignment is fallback. */
+  /** Объявленные моделью input_modalities: админка gateway → сохранённые модели → каталог. */
+  private declaredInputModalities(provider: Provider, model: string): string[] | undefined {
+    const list = provider.id === GATEWAY_PROVIDER_ID
+      ? getGatewayModelsCache()
+      : [
+          ...(this.store.get('customModels', []) as ModelMeta[]),
+          ...(this.store.get('cachedModels', []) as ModelMeta[]),
+        ]
+    const hit = list.find(m => m.id === model && m.providerId === provider.id)
+    if (hit) return hit.inputModalities
+    return getCatalogModel(provider.id, model)?.inputModalities ?? undefined
+  }
+
+  /** Транспорт с учётом объявленных модальностей конкретной модели/назначения. */
+  private mediaTransportFor(provider: Provider, model: string, kind: MediaKind): MediaTransport {
+    return resolveMediaTransport(provider, model, kind, { inputs: this.declaredInputModalities(provider, model) })
+  }
+
+  /** Prefer the actual chat/run model when its media transport is confirmed; auxiliary assignment is fallback. */
   private mediaAssignment(kind: MediaKind, modelRole: 'main' | 'subagent' = 'main') {
     const assignments = this.store.get('modelAssignments') as Array<{ role: string; modelId: string; providerId: string }> | undefined
     const providers = this.store.get('providers', []) as Provider[]
@@ -255,7 +337,7 @@ export class AIClient {
     if (primary?.modelId && primary.providerId) {
       const provider = providers.find(p => p.id === primary.providerId && p.enabled)
       if (provider) {
-        try { return { assignment: primary, provider, transport: resolveMediaTransport(provider, primary.modelId, kind), providers, primary: true } }
+        try { return { assignment: primary, provider, transport: this.mediaTransportFor(provider, primary.modelId, kind), providers, primary: true } }
         catch (error) { primaryTransportError = error }
       }
     }
@@ -266,21 +348,40 @@ export class AIClient {
     }
     const provider = providers.find(p => p.id === assignment.providerId && p.enabled)
     if (!provider) throw new Error(`Assigned ${kind} provider is missing or disabled. Update Settings → AI & Models → Assignments.`)
-    return { assignment, provider, transport: resolveMediaTransport(provider, assignment.modelId, kind), providers, primary: false }
+    return { assignment, provider, transport: this.mediaTransportFor(provider, assignment.modelId, kind), providers, primary: false }
   }
 
-  /** Preflight before reading/encoding the file; only documented native transports qualify. */
-  validateMediaAssignment(kind: MediaKind, modelRole: 'main' | 'subagent' = 'main'): void {
-    this.mediaAssignment(kind, modelRole)
+  /** Preflight before reading/encoding the file; returns the resolved transport (endpoint + size limit). */
+  validateMediaAssignment(kind: MediaKind, modelRole: 'main' | 'subagent' = 'main'): MediaTransport {
+    return this.mediaAssignment(kind, modelRole).transport
   }
 
   async analyzeMedia(input: AuxiliaryMediaInput & { modelRole?: 'main' | 'subagent' }): Promise<string> {
     input.signal?.throwIfAborted()
-    const { assignment, transport, providers, primary } = this.mediaAssignment(input.kind, input.modelRole)
-    const { key, updatedProviders } = getNextApiKey(providers, assignment.providerId)
-    if (!key) throw new Error(`${primary ? 'Primary' : `Assigned ${input.kind}`} provider has no API key. Configure its credentials in Settings → AI & Models → Providers.`)
-    this.store.set('providers', updatedProviders)
+    const { assignment, provider, transport, providers, primary } = this.mediaAssignment(input.kind, input.modelRole)
+    let key: string
+    if (provider.id === GATEWAY_PROVIDER_ID || provider.type === 'syntee-gateway') {
+      // Gateway авторизует по JWT сессии — статического apiKey у провайдера нет.
+      key = (await this.resolveGatewayToken()) ?? ''
+      if (!key) throw new Error('Not authenticated with Syntee-Gateway. Sign in via Profile → Sign In.')
+    } else {
+      const next = getNextApiKey(providers, assignment.providerId)
+      key = next.key
+      if (!key) throw new Error(`${primary ? 'Primary' : `Assigned ${input.kind}`} provider has no API key. Configure its credentials in Settings → AI & Models → Providers.`)
+      this.store.set('providers', next.updatedProviders)
+    }
     return requestMediaAnalysis(transport, assignment.modelId, key, input)
+  }
+
+  /** Gateway JWT: в worker — из workerData/override, в main — через gatewayClient (с авто-refresh). */
+  private async resolveGatewayToken(): Promise<string | null> {
+    if (!isMainThread) return getWorkerGatewayToken()
+    try {
+      const { getGatewayAuthToken } = await import('../../main/services/gatewayClient')
+      return await getGatewayAuthToken()
+    } catch {
+      return null
+    }
   }
 
   /** Заголовки идентификации с учётом настройки anonymousUserAgent. */
@@ -745,6 +846,13 @@ export class AIClient {
     const deadlineMs = Date.now() + OVERALL_TIMEOUT_MS
 
     while (attempt <= this.maxRetries) {
+      // Отмена могла прийти, пока ждали backoff: новый запрос (ретрай после
+      // 429/сети) после abort не отправляем — иначе отменённая операция
+      // продолжала бы висеть на свежем сетевом запросе.
+      if (signal?.aborted) {
+        callbacks.onDone(fullText)
+        return
+      }
       try {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         callbacks.onWaiting?.()
@@ -858,14 +966,17 @@ export class AIClient {
           callbacks.onThinkingDone?.(Date.now() - thinkingStartMs)
         }
 
-        // Фоллбэк: стрим дал 0 токенов
-        if (!fullText) {
+        // Фоллбэк: стрим дал 0 токенов. После отмены его не запускаем: SDK
+        // гасит оборванный по abort стрим молча (`fullText` пуст), и раньше
+        // здесь уходил НОВЫЙ нестриминговый запрос вообще без signal — отмена
+        // превращалась в ещё один полный запрос к модели.
+        if (!fullText && !signal?.aborted) {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const res = await (client.chat.completions.create as any)({
             model, messages: allMessages, stream: false,
-          temperature: temperatureOverride ?? DEFAULT_TEMPERATURE,
+            temperature: temperatureOverride ?? DEFAULT_TEMPERATURE,
             max_tokens: DEFAULT_MAX_TOKENS,
-          })
+          }, { signal })
           fullText = res.choices[0]?.message?.content || ''
           if (fullText) callbacks.onToken(fullText)
           const u = res.usage as { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | undefined
@@ -1543,6 +1654,19 @@ export class AIClient {
         return viaResponses()
       }
     }
+
+    // §reasoning-passback: chat-история не должна тащить reasoning_content
+    // маршрутам, которые его не проигрывают (иначе 400 "cannot preserve Chat
+    // reasoning or refusal history on this route"). Строгие thinking-mode
+    // провайдеры (GLM/DeepSeek/Qwen) — исключение, им passback обязателен.
+    messages = stripNonPortableAssistantFields(
+      messages,
+      modelNeedsReasoningPassback(
+        model,
+        providerInfo?.provider.id,
+        this.getReasoningMeta(model, resolvedRole, override?.providerId),
+      ),
+    )
 
     let attempt = 0
     let retried401 = false

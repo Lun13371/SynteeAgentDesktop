@@ -1,12 +1,14 @@
-﻿.todo-checklist {
-  background: var(--bg-secondary, var(--overlay-2));
-  border: 1px solid var(--border, var(--overlay-4));
-  border-radius: var(--radius-md, 12px);
-  padding: 12px 14px;
-  margin: 6px 0;
+/* ── План задачи (todo) в ленте работы агента ───────────────────────────
+   Раньше это была отдельная карточка с рамкой и фоном — ещё один «виджет»
+   в сообщении. Теперь план читается как часть той же ленты: без рамки,
+   с тонкой полосой прогресса и приглушёнными выполненными пунктами. */
+
+.todo-checklist {
+  margin: 4px 0 6px;
+  padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 5px;
 }
 
 .todo-header {
@@ -14,93 +16,102 @@
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  font-weight: 600;
-  color: var(--text-primary);
+  font-weight: 500;
+  color: var(--text-secondary);
 }
+.todo-header > svg { color: var(--text-muted); }
+
 .todo-title { flex: 1; }
+
 .todo-progress {
   font-size: 11px;
   color: var(--text-muted);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
+  opacity: 0.85;
 }
 
 .todo-bar {
-  height: 3px;
-  background: var(--overlay-4);
+  height: 2px;
+  background: var(--overlay-3);
   border-radius: 2px;
   overflow: hidden;
 }
 .todo-bar-fill {
   height: 100%;
-  background: var(--accent-bg, #4ade80);
+  background: color-mix(in srgb, var(--accent, #4ade80) 70%, transparent);
   border-radius: 2px;
 }
 
 .todo-items {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
 }
 
 .todo-item {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  padding: 3px 0;
-  line-height: 1.4;
+  gap: 7px;
+  font-size: 12.5px;
+  padding: 1px 0;
+  line-height: 1.45;
 }
 
 .todo-item-icon {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   flex-shrink: 0;
+  color: var(--text-muted);
 }
 
 .todo-item--done {
   color: var(--text-muted);
 }
 .todo-item--done .todo-item-text {
-  text-decoration: line-through;
   opacity: 0.6;
 }
 
 .todo-item--in_progress {
-  color: var(--accent, #4ade80);
+  color: var(--text-primary);
   font-weight: 500;
 }
 
 .todo-item--pending {
-  color: var(--text-secondary);
+  color: color-mix(in srgb, var(--text-secondary) 88%, var(--text-primary));
 }
 
 .todo-item--skipped {
   color: var(--text-muted);
   opacity: 0.5;
+  text-decoration: line-through;
 }
 
 .todo-circle {
-  width: 12px;
-  height: 12px;
-  border: 1.5px solid var(--text-muted);
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid color-mix(in srgb, var(--text-muted) 70%, transparent);
   border-radius: 50%;
   display: inline-block;
 }
 
 .todo-spinner {
-  width: 12px;
-  height: 12px;
-  border: 1.5px solid color-mix(in srgb, var(--accent, #4ade80) 30%, transparent);
-  border-top-color: var(--accent, #4ade80);
+  width: 10px;
+  height: 10px;
   border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, var(--accent, #4ade80) 28%, transparent);
+  border-top-color: var(--accent, #4ade80);
+  animation: todo-spin 0.75s linear infinite;
   display: inline-block;
-  animation: todo-spin 0.8s linear infinite;
 }
 
 @keyframes todo-spin {
   to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .todo-spinner { animation: none; }
 }

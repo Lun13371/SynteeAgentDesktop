@@ -8,14 +8,27 @@ import {
   pinMemoryItem,
   getMemoryStats,
   decayPrune,
+  decayAutoFacts,
   reindexAllEmbeddings,
   updateMemoryItemImportance,
+  setMemoryItemStatus,
   listMemoryCategories,
   createMemoryCategory,
   deleteMemoryCategory,
   type MemoryScope,
   type MemoryKind,
+  type MemoryStatus,
 } from '../../core/memory/MemoryStore'
+import { diagnoseRecall, runMemoryCleanup, getMemoryHealthSummary } from '../../core/memory/maintenance'
+import {
+  listProjectTasks,
+  getActiveProjectTasks,
+  setProjectTaskStatus,
+  updateProjectTask,
+  deleteProjectTask,
+  type ProjectTaskStatus,
+  type ProjectTaskPatch,
+} from '../../core/memory/projectTasks'
 import { extractAndSaveOutcomes } from '../../core/memory/outcomeExtractor'
 import { pruneOldAgentLogs } from '../../core/db/memory'
 import {
@@ -51,11 +64,16 @@ export function registerMemoryIPC(_store: Store): void {
   // Не блокирует IPC-регистрацию.
   ;(async () => {
     try {
+      // Сначала decay авто-записей (важность может опуститься ниже 0.2 —
+      // раньше пол 0.2 делал forget-policy мёртвой), затем prune. Вызывается
+      // на старте независимо от Archivist (раньше decayAutoFacts звался
+      // только из Archivist → при выключенном Archivist не работал вовсе).
+      const decayedMem = decayAutoFacts()
       const prunedMem = decayPrune()
       const prunedLogs = pruneOldAgentLogs()
       const prunedGraph = decayPruneGraph()
-      if (prunedMem > 0 || prunedLogs > 0 || prunedGraph > 0) {
-        console.log(`[memory] startup prune: ${prunedMem} memory_items, ${prunedLogs} agent_logs, ${prunedGraph} graph_nodes`)
+      if (decayedMem > 0 || prunedMem > 0 || prunedLogs > 0 || prunedGraph > 0) {
+        console.log(`[memory] startup policy: decayed ${decayedMem}, pruned ${prunedMem} memory_items, ${prunedLogs} agent_logs, ${prunedGraph} graph_nodes`)
       }
     } catch (e) {
       console.warn('[memory] startup prune failed:', (e as Error).message)
@@ -142,6 +160,41 @@ export function registerMemoryIPC(_store: Store): void {
   // Обновить importance
   ipcMain.handle('memory:setImportance', (_, id: string, importance: number) => {
     return updateMemoryItemImportance(id, importance)
+  })
+
+  // Статус актуальности записи (archived/superseded/rejected/active)
+  ipcMain.handle('memory:setStatus', (_, id: string, status: MemoryStatus) => {
+    return setMemoryItemStatus(id, status)
+  })
+
+  // Диагностика: что находит recall и что уходит в промпт по запросу
+  ipcMain.handle('memory:diagnose', async (_, params: { query: string; projectId?: string }) => {
+    return await diagnoseRecall(params?.query ?? '', params?.projectId)
+  })
+
+  // Очистка памяти: по умолчанию dryRun=true (только отчёт, ничего не меняет)
+  ipcMain.handle('memory:cleanup', (_, options?: { dryRun?: boolean; projectId?: string }) => {
+    return runMemoryCleanup(options ?? {})
+  })
+
+  // Здоровье памяти: размеры/распределение по статусам и источникам
+  ipcMain.handle('memory:health', () => {
+    return getMemoryHealthSummary()
+  })
+
+  // === Project Tasks (незавершённая работа проекта) ===
+  ipcMain.handle('tasks:list', (_, projectId: string, opts?: { includeDone?: boolean }) => {
+    if (!projectId) return []
+    return opts?.includeDone ? listProjectTasks(projectId) : getActiveProjectTasks(projectId, 20)
+  })
+  ipcMain.handle('tasks:setStatus', (_, id: string, status: ProjectTaskStatus) => {
+    return setProjectTaskStatus(id, status)
+  })
+  ipcMain.handle('tasks:update', (_, id: string, patch: ProjectTaskPatch) => {
+    return updateProjectTask(id, patch)
+  })
+  ipcMain.handle('tasks:delete', (_, id: string) => {
+    return deleteProjectTask(id)
   })
 
   // Статистика

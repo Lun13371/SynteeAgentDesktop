@@ -7,6 +7,11 @@
 
 import { getDB } from '../../db/handle'
 import { getGlobalMemoryEnabled, getMemorySettings } from '../globalMemorySettings'
+import {
+  CURATED_MEMORY_MAX_CHARS,
+  composeCuratedSummary,
+} from './curatedBudget'
+export { CURATED_MEMORY_MAX_CHARS, CURATED_LINE_MAX_CHARS, composeCuratedSummary, formatCuratedMemoryLine } from './curatedBudget'
 import { cosineSimilarity, bufferToEmbedding } from '../../context/embeddings'
 import {
   searchMessagesFTS,
@@ -17,6 +22,12 @@ import {
   type SearchSourceName,
 } from '../chatSearch'
 import { searchSemanticSources } from '../semanticIndex'
+import { getActiveProjectTasks } from '../projectTasks'
+import {
+  curatedQueryTerms,
+  selectCuratedRows,
+  selectCuratedTasks,
+} from './curatedSelection'
 import {
   embedText,
   rowToItem,
@@ -66,16 +77,16 @@ export function searchGraphDirect(query: string, projectId: string): MultiSource
     if (nodes.length === 0) return []
 
     const results: MultiSourceResult[] = []
-    const edgeLabels: Record<string, string> = {
-      imports: '→imports→',
-      calls: '→calls→',
-      references: '→refs→',
-      affects: '→affects→',
-      mentions: '→mentions→',
-      implemented_in: '→impl-in→',
-      depends_on: '→depends→',
-      supersedes: '→replaces→',
-      implements: '→implements→',
+    const edgeNames: Record<string, string> = {
+      imports: 'imports',
+      calls: 'calls',
+      references: 'refs',
+      affects: 'affects',
+      mentions: 'mentions',
+      implemented_in: 'impl-in',
+      depends_on: 'depends',
+      supersedes: 'replaces',
+      implements: 'implements',
     }
 
     for (const node of nodes.slice(0, 7)) {
@@ -93,9 +104,11 @@ export function searchGraphDirect(query: string, projectId: string): MultiSource
         neighbor_label: string; edge_type: string; direction: string
       }>
 
-      // Форматируем: "[graph:file] contextManager.ts →imports→ embeddings.ts, →calls→ cosineSimilarity"
+      // Форматируем: "[graph:file] contextManager.ts →imports→ embeddings.ts"
+      // Направление ребра сохраняется: входящее («X зависит от нас») раньше
+      // печаталось как исходящее — для supersedes/depends_on это переворачивало смысл.
       const connections = neighbors
-        .map(n => `${edgeLabels[n.edge_type] ?? `→${n.edge_type}→`} ${n.neighbor_label}`)
+        .map(n => `${n.direction === 'in' ? '←' : '→'}${edgeNames[n.edge_type] ?? n.edge_type}→ ${n.neighbor_label}`)
         .join(', ')
 
       const content = connections
@@ -106,6 +119,7 @@ export function searchGraphDirect(query: string, projectId: string): MultiSource
         source: 'graph' as const,
         content,
         score: Math.min(0.55, 0.3 + (node.weight ?? 1) * 0.05),
+        sourceId: `graph:${node.id}`,
       })
     }
 
@@ -195,10 +209,13 @@ export async function searchMemory(params: SearchMemoryParams): Promise<SearchRe
   const db = getDB()
   const settings = getMemorySettings()
   const globalEnabled = settings.global && settings.enabled
-  const limit = params.limit ?? 8
+  const limit = Math.max(1, Math.min(params.limit ?? 8, 50))
   const minScore = params.minScore ?? 0.01
 
   // ── Scope filter ──
+  // Каждая ветка уважает тумблеры памяти (global/project/chat) — раньше
+  // 'all' отдавал project-записи при выключенной проектной памяти, а
+  // 'project' без projectId проваливался в 'all'.
   let scopeWhere: string
   const scopeArgs: unknown[] = []
   if (params.crossProject) {
@@ -211,19 +228,24 @@ export async function searchMemory(params: SearchMemoryParams): Promise<SearchRe
     scopeWhere = allowed.length ? `(${allowed.join(' OR ')})` : `0=1`
   } else if (params.scope === 'global') {
     scopeWhere = globalEnabled ? `scope = 'global'` : `0=1`
-  } else if (params.scope === 'project' && params.projectId) {
-    scopeWhere = settings.project ? `scope = 'project' AND project_id = ?` : `0=1`
-    scopeArgs.push(params.projectId)
-  } else if (params.scope === 'chat' && params.projectId) {
-    // 'chat' трактуем как project+chat — но для простоты ищем в project scope
-    scopeWhere = settings.chat ? `scope = 'project' AND project_id = ?` : `0=1`
-    scopeArgs.push(params.projectId)
+  } else if (params.scope === 'project') {
+    if (params.projectId && settings.project) {
+      scopeWhere = `scope = 'project' AND project_id = ?`
+      scopeArgs.push(params.projectId)
+    } else {
+      scopeWhere = `0=1`
+    }
+  } else if (params.scope === 'chat') {
+    scopeWhere = settings.chat ? `scope = 'chat'` : `0=1`
   } else {
-    // 'all' (default): global + текущий проект
-    scopeWhere = globalEnabled
-      ? `(scope = 'global' OR (scope = 'project' AND project_id = ?))`
-      : `(scope = 'project' AND project_id = ?)`
-    scopeArgs.push(params.projectId ?? '__none__')
+    // 'all' (default): global + текущий проект (каждая часть по своему тумблеру)
+    const parts: string[] = []
+    if (globalEnabled) parts.push(`scope = 'global'`)
+    if (settings.project && params.projectId) {
+      parts.push(`(scope = 'project' AND project_id = ?)`)
+      scopeArgs.push(params.projectId)
+    }
+    scopeWhere = parts.length ? `(${parts.join(' OR ')})` : `0=1`
   }
 
   // ── Kind filter ──
@@ -233,13 +255,15 @@ export async function searchMemory(params: SearchMemoryParams): Promise<SearchRe
     kindWhere = `AND kind = ?`
     kindArgs.push(params.kind)
   }
+  // Неактуальные (archived/superseded/rejected) не выдаются как знания.
+  const statusWhere = `AND COALESCE(status, 'active') NOT IN ('archived', 'superseded', 'rejected')`
 
   // Берём top-500 по importance (чтобы не гонять cosine по всей базе).
   // LIKE pre-filter убран — он исключал семантически релевантные записи,
   // не содержащие точной подстроки запроса. TF-IDF cosine + LIKE boost
   // в скоринге ниже обеспечивают ранжирование без потери recall.
   const rows = db.prepare(
-    `SELECT * FROM memory_items WHERE ${scopeWhere} ${kindWhere}
+    `SELECT * FROM memory_items WHERE ${scopeWhere} ${kindWhere} ${statusWhere}
      ORDER BY importance DESC, updated_at DESC LIMIT 500`
   ).all(...scopeArgs, ...kindArgs) as Record<string, unknown>[]
 
@@ -262,6 +286,7 @@ export async function searchMemory(params: SearchMemoryParams): Promise<SearchRe
          FROM memory_fts mfts
          JOIN memory_items mi ON mi.id = mfts.item_id
          WHERE memory_fts MATCH ? AND ${miScopeWhere} ${miKindWhere}
+           AND COALESCE(mi.status, 'active') NOT IN ('archived', 'superseded', 'rejected')
          ORDER BY bm25(memory_fts)
          LIMIT 100`
       ).all(ftsQuery, ...scopeArgs, ...kindArgs) as Array<{ item_id: string }>
@@ -327,7 +352,13 @@ export async function searchMemory(params: SearchMemoryParams): Promise<SearchRe
     // но не исключает семантически релевантные записи без подстроки.
     // FTS boost (+2.5) — trigram-совпадение по слову (морфология).
     const likeBoost = hasSubstring ? 1.0 : 0
-    const ftsBoost = ftsIds.has(row.id as string) ? 2.5 : 0
+    const isFtsHit = ftsIds.has(row.id as string)
+    const ftsBoost = isFtsHit ? 2.5 : 0
+    // Гейт доказательства релевантности: раньше combo включал importance,
+    // recency и pinned, поэтому запись без единого совпадения с запросом
+    // проходила порог 0.01 (важность 0.8 × 0.5 = 0.4) и выдавалась как
+    // «результат». Теперь нужен хотя бы один сигнал совпадения.
+    if (tfidfCos <= 0.03 && !hasSubstring && !isFtsHit) continue
     const combo = tfidfCos * 12 + importance * 0.5 + recencyBoost * 0.8 + pinnedBoost * 0.8 + likeBoost + ftsBoost
     if (combo < minScore) continue
 
@@ -505,11 +536,19 @@ export async function searchAllSources(params: SearchMemoryParams): Promise<Mult
     : (sources as SearchSourceName[])
 
   const perSourceLimit = 5
-  const totalLimit = params.limit ?? 20
+  // Схема тула обещает max 30 — раньше limit не ограничивался вовсе.
+  const totalLimit = Math.max(1, Math.min(params.limit ?? 20, 30))
 
   const crossProject = params.crossProject ?? false
   // When crossProject, chat sources search ALL projects (pass undefined projectId)
   const chatProjectId = crossProject ? undefined : params.projectId
+  const memSettings = getMemorySettings()
+  // Chat-источники (messages/summaries/agent_logs/pinned) — «Память чатов».
+  // Уважаем тумблеры и scope: при scope='global' они не ищутся, при
+  // выключенной памяти чатов — тоже; проектные чаты требуют и память проектов.
+  const chatSourcesAllowed = memSettings.chat
+    && params.scope !== 'global'
+    && (crossProject || !params.projectId || memSettings.project)
 
   // Запускаем все источники параллельно. memory_items — async (TF-IDF embedding),
   // остальные — sync (FTS5/LIKE). Оборачиваем в Promise.all для единообразия.
@@ -544,7 +583,7 @@ export async function searchAllSources(params: SearchMemoryParams): Promise<Mult
     )
   }
 
-  if (allSources.includes('messages')) {
+  if (chatSourcesAllowed && allSources.includes('messages')) {
     tasks.push(
       Promise.resolve(
         searchMessagesFTS(params.query, chatProjectId, perSourceLimit, crossProject)
@@ -553,7 +592,7 @@ export async function searchAllSources(params: SearchMemoryParams): Promise<Mult
     )
   }
 
-  if (allSources.includes('summaries')) {
+  if (chatSourcesAllowed && allSources.includes('summaries')) {
     tasks.push(
       Promise.resolve(
         searchChatSummaries(params.query, chatProjectId, perSourceLimit, crossProject)
@@ -562,7 +601,7 @@ export async function searchAllSources(params: SearchMemoryParams): Promise<Mult
     )
   }
 
-  if (allSources.includes('agent_logs')) {
+  if (chatSourcesAllowed && allSources.includes('agent_logs')) {
     tasks.push(
       Promise.resolve(
         searchAgentLogs(params.query, chatProjectId, perSourceLimit, crossProject)
@@ -571,7 +610,7 @@ export async function searchAllSources(params: SearchMemoryParams): Promise<Mult
     )
   }
 
-  if (allSources.includes('pinned')) {
+  if (chatSourcesAllowed && allSources.includes('pinned')) {
     tasks.push(
       Promise.resolve(
         searchPinnedMessages(params.query, chatProjectId, perSourceLimit, crossProject)
@@ -585,8 +624,10 @@ export async function searchAllSources(params: SearchMemoryParams): Promise<Mult
   // (фоновый индексер semanticIndex.ts). Недоступен (E5 не инициализирован /
   // индекс пуст / ошибка SQL) → [] — работает чистый lexical-путь ниже.
   // Ошибки глотаем: semantic-канал — усилитель качества, не критический путь.
+  const chatSourceNames: SearchSourceName[] = ['messages', 'summaries', 'agent_logs', 'pinned']
+  const semanticSources = allSources.filter(s => chatSourcesAllowed || !chatSourceNames.includes(s))
   const semanticTask: Promise<MultiSourceResult[]> = searchSemanticSources(params.query, {
-    sources: allSources,
+    sources: semanticSources,
     scope: crossProject ? 'all' : params.scope,
     projectId: params.projectId,
     kind: params.kind,
@@ -600,21 +641,31 @@ export async function searchAllSources(params: SearchMemoryParams): Promise<Mult
   // При живом semantic-индексе кандидаты сначала гибридно сливаются по
   // (source, sourceId) — один объект на строку источника (см. mergeSourceHybrid).
   const seen = new Set<string>()
+  const seenIds = new Set<string>()
   const merged: MultiSourceResult[] = []
   const pushDedup = (r: MultiSourceResult): void => {
     // Defense in depth: apply the live setting to both lexical and semantic hits.
     if (r.source === 'memory' && r.item?.scope === 'global' && !getGlobalMemoryEnabled()) return
-    const dedupKey = r.content.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 100)
+    if (r.sourceId) {
+      const idKey = `${r.source}:${r.sourceId}`
+      if (seenIds.has(idKey)) return
+      seenIds.add(idKey)
+    }
+    // Ключ дедупа — 200 символов (раньше 100: записи с общим шаблонным
+    // началом схлопывались, даже если дальше различались).
+    const dedupKey = r.content.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 200)
     if (dedupKey && seen.has(dedupKey)) return
     if (dedupKey) seen.add(dedupKey)
     merged.push(r)
   }
 
   if (semanticResults.length === 0) {
-    // Semantic-индекс пуст / E5 недоступен — старый lexical ranking без сжатия.
-    for (const results of perSourceResults) {
-      for (const r of results) pushDedup(r)
-    }
+    // Semantic-индекс пуст / E5 недоступен — lexical ranking.
+    // Раньше здесь шёл порядок источников (memory → messages → …), и при
+    // дедупе побеждал первый источник, а не лучший по score (pinned-копия
+    // сообщения почти всегда отбрасывалась). Теперь сортируем по score до дедупа.
+    const flat = perSourceResults.flat().sort((a, b) => b.score - a.score)
+    for (const r of flat) pushDedup(r)
   } else {
     // Hybrid-merge: группируем оба канала по источникам, сливаем по sourceId.
     const lexicalBySource = new Map<string, MultiSourceResult[]>()
@@ -655,7 +706,8 @@ export async function searchAllSources(params: SearchMemoryParams): Promise<Mult
   // Прямой поиск по графу: ищет узлы (files, decisions, concepts) по keywords
   // запроса напрямую — БЕЗ зависимости от memory hits. Даёт AI карту связей.
   // Только при наличии projectId (граф per-project) и не в crossProject mode.
-  if (!crossProject && params.projectId) {
+  if (!crossProject && params.projectId
+    && (sources === 'all' || (Array.isArray(sources) && (sources.includes('memory') || (sources as string[]).includes('graph'))))) {
     const graphDirectResults = searchGraphDirect(params.query, params.projectId)
     merged.push(...graphDirectResults)
   }
@@ -726,165 +778,117 @@ export async function searchAllSources(params: SearchMemoryParams): Promise<Mult
 }
 
 /**
- * Компактная сводка памяти для системного промпта (~500 токенов).
- * Заменяет getAllMemoriesForContext() из MemoryEngine.ts.
- *
- *   - top-8 global user_fact (по importance × confidence × recency)
- *   - top-3 global convention / agent_outcome / project_decision
- *     (глобальные уроки и правила раньше были невидимы в промпте)
- *   - top-8 project_decision для текущего проекта (если есть)
- *   - top-5 project convention, top-3 conversation, top-3 agent_outcome
- *
- * Бюджет токенов вместо дампа всей базы — масштабируется.
+ * §prompt-budget: формат записи и укладка в бюджет живут в curatedBudget.ts
+ * (чистая логика, тестируется без БД). Здесь — выборка и скоринг по запросу.
  */
-export function buildCuratedSummary(projectId?: string): string {
+export interface CuratedSummaryOptions {
+  /** Текст текущего запроса — записи, пересекающиеся с ним, идут первыми. */
+  query?: string
+  /** Переопределить общий бюджет (в символах). */
+  maxChars?: number
+}
+
+// §curated-relevance: термины, совпадения, защищённые записи и отбор строк
+// живут в curatedSelection.ts (чистая логика, тестируется без БД).
+
+const CURATED_STATUS_FILTER = `AND COALESCE(status, 'active') NOT IN ('archived', 'superseded', 'rejected')`
+
+/**
+ * Строки группы для сводки: SQL-порядок (важность/свежесть) сохраняется,
+ * но при известном запросе записи без совпадений отбрасываются. Защищённые
+ * (pinned/manual/постоянные предпочтения) остаются всегда и идут первыми,
+ * чтобы лимит группы их не вытеснил.
+ */
+function curatedRows(
+  db: ReturnType<typeof getDB>,
+  sql: string,
+  params: unknown[],
+  terms: string[],
+  hasQuery: boolean,
+): Record<string, unknown>[] {
+  const rows = db.prepare(sql).all(...params) as Record<string, unknown>[]
+  return selectCuratedRows(rows, terms, hasQuery)
+}
+
+/**
+ * Компактная сводка памяти для системного промпта (~750 токенов):
+ * только заголовки записей, жёсткий общий бюджет и лимит на строку.
+ * Полные тексты и связи графа достаются recall_memory по запросу.
+ *
+ * Отбор: сначала релевантность текущему запросу среди ВСЕХ кандидатов
+ * группы (лимит выборки поднят с 16 до 200), затем важность/свежесть.
+ * Раньше брались 16 самых важных записей и только потом они сортировались
+ * по совпадению токенов — 17-я по важности релевантная запись не
+ * рассматривалась вовсе.
+ */
+export function buildCuratedSummary(projectId?: string, options?: CuratedSummaryOptions): string {
   if (!getMemorySettings().enabled) return ''
   const db = getDB()
-  const lines: string[] = []
+  const hasQuery = typeof options?.query === 'string' && options.query.trim().length > 0
+  const techTokens = options?.query ? extractTechnicalTokens(options.query) : []
+  const terms = curatedQueryTerms(options?.query, techTokens)
+  const budget = options?.maxChars ?? CURATED_MEMORY_MAX_CHARS
   const globalEnabled = getGlobalMemoryEnabled()
+  const factLabels: Record<string, string> = {
+    personal: 'личное', work: 'работа', preferences: 'предпочтения', projects: 'проекты', facts: 'факты',
+  }
+  const curatedColumns = 'title, content, pinned, source, kind, category, metadata'
 
-  // ── Global user_facts ──
-  const globalFacts = globalEnabled ? db.prepare(
+  const userFacts = globalEnabled ? curatedRows(db,
     `SELECT * FROM memory_items
-     WHERE scope = 'global' AND kind = 'user_fact'
-     ORDER BY importance DESC, confidence DESC, updated_at DESC LIMIT 8`
-  ).all() as Record<string, unknown>[] : []
+     WHERE scope = 'global' AND kind = 'user_fact' ${CURATED_STATUS_FILTER}
+     ORDER BY importance DESC, confidence DESC, updated_at DESC LIMIT 200`, [], terms, hasQuery) : []
+  const withCategory = userFacts.map(row => ({
+    ...row,
+    title: `${factLabels[String(row.category ?? 'facts')] ?? String(row.category ?? '')}: ${row.title ?? row.content ?? ''}`,
+  }))
 
-  if (globalFacts.length > 0) {
-    lines.push('[Память о пользователе]')
-    const labels: Record<string, string> = {
-      personal: 'Личное',
-      work: 'Работа',
-      preferences: 'Предпочтения',
-      projects: 'Проекты',
-      facts: 'Факты',
-    }
-    const grouped: Record<string, string[]> = {}
-    for (const f of globalFacts) {
-      const cat = (f.category as string) || 'facts'
-      if (!grouped[cat]) grouped[cat] = []
-      const title = (f.title as string) || (f.content as string)
-      grouped[cat].push(title)
-    }
-    for (const [cat, items] of Object.entries(grouped)) {
-      const label = labels[cat] || cat
-      lines.push(`${label}: ${items.join('; ')}`)
-    }
-  }
-
-  // ── Global conventions (gotchas/traps — применяются во ВСЕХ проектах) ──
-  const globalConventions = globalEnabled ? db.prepare(
-    `SELECT title, content FROM memory_items
-     WHERE scope = 'global' AND kind = 'convention'
-     ORDER BY importance DESC, updated_at DESC LIMIT 3`
-  ).all() as Array<{ title: string; content: string }> : []
-
-  if (globalConventions.length > 0) {
-    if (lines.length > 0) lines.push('')
-    lines.push('[Глобальные конвенции]')
-    for (const c of globalConventions) {
-      lines.push(`- ${(c.title || c.content).slice(0, 120)}`)
-    }
-  }
-
-  // ── Global lessons (agent_outcome — уроки, применимые везде) ──
-  const globalLessons = globalEnabled ? db.prepare(
-    `SELECT title, content FROM memory_items
-     WHERE scope = 'global' AND kind = 'agent_outcome'
-     ORDER BY importance DESC, updated_at DESC LIMIT 3`
-  ).all() as Array<{ title: string; content: string }> : []
-
-  if (globalLessons.length > 0) {
-    if (lines.length > 0) lines.push('')
-    lines.push('[Глобальные уроки]')
-    for (const l of globalLessons) {
-      lines.push(`- ${(l.title || l.content).slice(0, 120)}`)
-    }
-  }
-
-  // ── Global decisions (архитектурные решения, применимые везде) ──
-  const globalDecisions = globalEnabled ? db.prepare(
-    `SELECT title, content FROM memory_items
-     WHERE scope = 'global' AND kind = 'project_decision'
-     ORDER BY importance DESC, updated_at DESC LIMIT 3`
-  ).all() as Array<{ title: string; content: string }> : []
-
-  if (globalDecisions.length > 0) {
-    if (lines.length > 0) lines.push('')
-    lines.push('[Глобальные решения]')
-    for (const d of globalDecisions) {
-      lines.push(`- ${(d.title || d.content).slice(0, 120)}`)
-    }
-  }
-
-  // ── Project decisions ──
+  // Незавершённая работа проекта. При известном запросе берём только задачи,
+  // совпадающие с его темой: короткое «продолжай» не тащит чужие задачи —
+  // актуальную карточку продолжения добавляет chatSystemPrompt.
+  let activeTaskRows: Record<string, unknown>[] = []
   if (projectId) {
-    const decisions = db.prepare(
-      `SELECT * FROM memory_items
-       WHERE scope = 'project' AND project_id = ? AND kind = 'project_decision'
-       ORDER BY importance DESC, updated_at DESC LIMIT 8`
-    ).all(projectId) as Record<string, unknown>[]
-
-    if (decisions.length > 0) {
-      if (lines.length > 0) lines.push('')
-      lines.push('[Решения проекта]')
-      for (const d of decisions) {
-        const title = (d.title as string) || (d.content as string)
-        lines.push(`- ${title}`)
-      }
-    }
+    try {
+      const taskRows = getActiveProjectTasks(projectId, 2).map(task => ({
+        title: `${task.title}${task.nextAction ? ` → ${task.nextAction}` : ''} (${task.status})`,
+        nextAction: task.nextAction,
+      }))
+      activeTaskRows = selectCuratedTasks(taskRows, terms, hasQuery).map(task => ({ title: task.title }))
+    } catch { /* таблица ещё не создана — не блокируем промпт */ }
   }
 
-  // ── Project conventions ──
-  if (projectId) {
-    const conventions = db.prepare(
-      `SELECT title, content FROM memory_items
-       WHERE scope = 'project' AND project_id = ? AND kind = 'convention'
-       ORDER BY importance DESC, updated_at DESC LIMIT 5`
-    ).all(projectId) as Array<{ title: string; content: string }>
+  const groups: Array<{ header: string; rows: Record<string, unknown>[] }> = [
+    { header: '[Активная задача проекта]', rows: activeTaskRows },
+    { header: '[Память о пользователе]', rows: withCategory.slice(0, 6) },
+    { header: '[Решения проекта]', rows: projectId ? curatedRows(db,
+      `SELECT ${curatedColumns} FROM memory_items
+       WHERE scope = 'project' AND project_id = ? AND kind = 'project_decision' ${CURATED_STATUS_FILTER}
+       ORDER BY importance DESC, updated_at DESC LIMIT 200`, [projectId], terms, hasQuery).slice(0, 5) : [] },
+    { header: '[Глобальные конвенции]', rows: globalEnabled ? curatedRows(db,
+      `SELECT ${curatedColumns} FROM memory_items
+       WHERE scope = 'global' AND kind = 'convention' ${CURATED_STATUS_FILTER}
+       ORDER BY importance DESC, updated_at DESC LIMIT 200`, [], terms, hasQuery).slice(0, 3) : [] },
+    { header: '[Конвенции проекта]', rows: projectId ? curatedRows(db,
+      `SELECT ${curatedColumns} FROM memory_items
+       WHERE scope = 'project' AND project_id = ? AND kind = 'convention' ${CURATED_STATUS_FILTER}
+       ORDER BY importance DESC, updated_at DESC LIMIT 200`, [projectId], terms, hasQuery).slice(0, 4) : [] },
+    { header: '[Глобальные уроки]', rows: globalEnabled ? curatedRows(db,
+      `SELECT ${curatedColumns} FROM memory_items
+       WHERE scope = 'global' AND kind = 'agent_outcome' ${CURATED_STATUS_FILTER}
+       ORDER BY importance DESC, updated_at DESC LIMIT 200`, [], terms, hasQuery).slice(0, 3) : [] },
+    { header: '[Уроки проекта]', rows: projectId ? curatedRows(db,
+      `SELECT ${curatedColumns} FROM memory_items
+       WHERE scope = 'project' AND project_id = ? AND kind = 'agent_outcome' ${CURATED_STATUS_FILTER}
+       ORDER BY importance DESC, updated_at DESC LIMIT 200`, [projectId], terms, hasQuery).slice(0, 2) : [] },
+    { header: '[Итоги диалогов]', rows: projectId ? curatedRows(db,
+      `SELECT ${curatedColumns} FROM memory_items
+       WHERE scope = 'project' AND project_id = ? AND kind = 'conversation' ${CURATED_STATUS_FILTER}
+       ORDER BY updated_at DESC LIMIT 200`, [projectId], terms, hasQuery).slice(0, 2) : [] },
+    { header: '[Глобальные решения]', rows: globalEnabled ? curatedRows(db,
+      `SELECT ${curatedColumns} FROM memory_items
+       WHERE scope = 'global' AND kind = 'project_decision' ${CURATED_STATUS_FILTER}
+       ORDER BY importance DESC, updated_at DESC LIMIT 200`, [], terms, hasQuery).slice(0, 2) : [] },
+  ]
 
-    if (conventions.length > 0) {
-      if (lines.length > 0) lines.push('')
-      lines.push('[Конвенции проекта]')
-      for (const c of conventions) {
-        lines.push(`- ${(c.title || c.content).slice(0, 120)}`)
-      }
-    }
-  }
-
-  // ── Recent conversations (task outcomes) ──
-  if (projectId) {
-    const conversations = db.prepare(
-      `SELECT title, content FROM memory_items
-       WHERE scope = 'project' AND project_id = ? AND kind = 'conversation'
-       ORDER BY updated_at DESC LIMIT 3`
-    ).all(projectId) as Array<{ title: string; content: string }>
-
-    if (conversations.length > 0) {
-      if (lines.length > 0) lines.push('')
-      lines.push('[Итоги диалогов]')
-      for (const c of conversations) {
-        lines.push(`- ${(c.title || c.content).slice(0, 120)}`)
-      }
-    }
-  }
-
-  // ── Agent outcomes (lessons) ──
-  if (projectId) {
-    const outcomes = db.prepare(
-      `SELECT title, content FROM memory_items
-       WHERE scope = 'project' AND project_id = ? AND kind = 'agent_outcome'
-       ORDER BY importance DESC, updated_at DESC LIMIT 3`
-    ).all(projectId) as Array<{ title: string; content: string }>
-
-    if (outcomes.length > 0) {
-      if (lines.length > 0) lines.push('')
-      lines.push('[Уроки]')
-      for (const o of outcomes) {
-        lines.push(`- ${(o.title || o.content).slice(0, 120)}`)
-      }
-    }
-  }
-
-  return lines.join('\n')
+  return composeCuratedSummary(groups, budget)
 }

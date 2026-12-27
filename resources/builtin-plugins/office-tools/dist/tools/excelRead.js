@@ -3,6 +3,7 @@ const state = require('../state')
 const settings = require('../lib/settings')
 const recent = require('../lib/recent')
 const widgets = require('../ui/widgets')
+const registry = require('./registry')
 
 async function readExcel({ path: p, sheet, range, mode }) {
   if (!p) throw new Error('path обязателен')
@@ -27,7 +28,7 @@ async function readExcel({ path: p, sheet, range, mode }) {
     })
   }
 
-  // Виджет-превью таблицы для values-режима
+  // Виджет-превью таблицы для values-режима + сами значения для AI
   const s = await settings.get()
   if (m === 'values' && s.showPreview && res.preview) {
     return (
@@ -38,17 +39,16 @@ async function readExcel({ path: p, sheet, range, mode }) {
         rows: res.preview.rows,
         totalRows: res.preview.totalRows,
         totalCols: res.preview.totalCols,
-      }) + '\n' + JSON.stringify(res.meta.stats)
+      }) + '\n' + JSON.stringify({ version: res.version, sheet: res.preview.name, values: res.values })
     )
   }
   return typeof res === 'string' ? res : JSON.stringify(res, null, 1)
 }
 
 function registerExcelReadTools(syntee) {
-  syntee.registerTool({
+  registry.defineCore([{
     name: 'excel_read',
-    description:
-      'Read an .xlsx file. Modes: "meta" (sheets list: name/rows/cols/merged/hasFormulas), "values" (cell values of a sheet, default — returns a table preview widget), "formulas" (values + formula strings), "full" (full JSON spec suitable for rebuilding via excel_create/excel_edit: cells, styles, merges, freeze, filters, protection, data validation, conditional formatting, comments, row heights, hidden rows/columns/sheets, tab color). Optional sheet name (default first) and range like "A1:C20".',
+    description: 'Read an .xlsx workbook. Modes: "meta" (sheets: names, row/col counts, merges, hasFormulas, hidden rows/cols, protection, defined names), "values" (cell values of a sheet/range, default), "formulas" (values + formula strings and cached results), "full" (full JSON spec with styles, merges, validation, conditional formatting, comments, defined names — for rebuilding via excel_create). Each answer carries the file version. Cell-based editing (excel_cells/excel_format) works on ranges from this read.',
     parameters: {
       type: 'object',
       properties: {
@@ -60,7 +60,7 @@ function registerExcelReadTools(syntee) {
       required: ['path'],
     },
     handler: readExcel,
-  })
+  }])
 }
 
 module.exports = { registerExcelReadTools, readExcel }

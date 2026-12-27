@@ -7,8 +7,10 @@ import {
 } from '../../core/db'
 import { getContextPreferences } from '../../core/db/contextControls'
 import type { ContextInspection } from '../../shared/types/contextControls'
-import { buildCuratedSummary, getMemoryStatsForProject } from '../../core/memory/MemoryStore'
+import { buildCuratedSummary } from '../../core/memory/MemoryStore'
+import { formatProjectTaskBriefing, getLatestActiveProjectTask, isContinuationQuery } from '../../core/memory/projectTasks'
 import { getGlobalMemoryEnabled, getMemorySettings } from '../../core/memory/globalMemorySettings'
+import { getToolSettings, isToolDisabled } from '../../shared/toolSettings'
 import { buildProjectGraph } from '../../core/memory/graphBuilder'
 import { getGraphStats } from '../../core/memory/graphStore'
 import { compactWorkingMemoryForPrompt } from '../../core/context/structuredMemory'
@@ -19,15 +21,25 @@ import { compactStoredProjectScan } from '../../core/projectMap/projectScan'
 import { readProjectContextFiles } from '../../core/prompts/projectInstructions'
 import { resolveActive } from '../services/protectedVarsStore'
 import { getSkillManager } from '../../core/skills/skillManager'
-import { getMcpManager } from '../../core/mcp/McpManager'
+import { collectExtensionCatalog } from './extensionTools'
+import { buildContextAutoRecall } from './contextAutoRecall'
+import { formatProjectExperience } from '../../core/context/projectExperience'
+
 import { getPluginManager } from '../../core/plugins/pluginManager'
 import { perfPhase, perfPhaseAsync } from '../../core/performanceDiagnostics'
 import { log } from '../../core/logger'
-import { formatSkillSearch } from '../../core/skills/skillSearch'
+
 import { DEFAULT_AGENT_SETTINGS } from '../../shared/types'
 import type { AgentSettings } from '../../shared/types'
 
-export async function getSystemPrompt(store: Store, chatId?: string, isIncognito?: boolean, oneShotSkill?: { name: string; instructions: string }, inspection?: Pick<ContextInspection, 'sources' | 'files'>, imageModeOverride?: boolean): Promise<string> {
+/**
+ * Tools that exist only outside read-only modes (ask/plan). Their prompt
+ * sections are dropped there — telling a read-only agent how to call edit_file
+ * wastes context and invites calls that must be refused.
+ */
+const READ_ONLY_TOOLS = ['edit_file', 'write_file', 'run_command', 'manage_dots']
+
+export async function getSystemPrompt(store: Store, chatId?: string, isIncognito?: boolean, oneShotSkill?: { name: string; instructions: string }, inspection?: Pick<ContextInspection, 'sources' | 'files'>, imageModeOverride?: boolean, query?: string): Promise<string> {
     const contextPrefs = getContextPreferences(chatId)
     const memorySettings = getMemorySettings()
     const includeMemory = !isIncognito && contextPrefs.sources.memory && memorySettings.enabled
@@ -102,16 +114,50 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
       console.warn('[getSystemPrompt] workdir resolution failed:', e?.message ?? e)
       log('[getSystemPrompt] workdir failed: %s', (e?.message ?? String(e)).slice(0, 200))
     }
-    // Curated memory summary: top global user_facts + top project_decisions.
-    // Replaces the full getAllMemoriesForContext dump — ~400 token budget.
+    // Состояние карты кода. Живой индекс делает сохранённый при создании
+    // проекта скан устаревшим: скан фиксирует дерево на момент создания (в
+    // старом проекте — один \logs), а карта знает 900+ файлов. Два
+    // противоречащих описания проекта в одном промпте — хуже, чем одно.
+    const projectMapInfo = withRetrySync('projectMap', () => {
+      if (!promptProjectId) return undefined
+      const st = getProjectMapStatus(promptProjectId)
+      return { state: st.state, files: st.indexedFiles, nodes: st.totalNodes, edges: st.totalEdges }
+    }, undefined)
+    const mapUsable = !!projectMapInfo && projectMapInfo.nodes > 0
+      && projectMapInfo.state !== 'idle' && projectMapInfo.state !== 'error'
+    if (mapUsable) projectContext = undefined
+
+    // Curated memory summary: заголовки top-записей под жёстким бюджетом
+    // (CURATED_MEMORY_MAX_CHARS). Записи, совпадающие с текущим запросом по
+    // техническим токенам, идут первыми.
     memoryContext = includeMemory
-      ? withRetrySync('buildCuratedSummary', () => buildCuratedSummary(memorySettings.project ? promptProjectId : undefined), '')
+      ? withRetrySync('buildCuratedSummary', () => buildCuratedSummary(memorySettings.project ? promptProjectId : undefined, { query }), '')
       : ''
+    // Продолжение работы («продолжи/дальше/с того места»): к сводке добавляем
+    // полную карточку активной задачи проекта — что сделано, что осталось,
+    // следующий шаг, файлы, решения. В новом чате модель продолжает работу
+    // без расспросов «а что мы делали».
+    if (includeMemory && memorySettings.project && promptProjectId && isContinuationQuery(query)) {
+      try {
+        const task = getLatestActiveProjectTask(promptProjectId)
+        if (task) {
+          const card = formatProjectTaskBriefing(task, true)
+          memoryContext = `${memoryContext ? memoryContext + '\n\n' : ''}[Продолжение задачи проекта]\n${card}`
+        }
+        const experience = formatProjectExperience(promptProjectId, 600)
+        if (experience) memoryContext = `${memoryContext ? memoryContext + '\n\n' : ''}${experience}`
+      } catch { /* таблица задач может быть недоступна — не блокируем промпт */ }
+    }
     workingMemory = includeMemory && memorySettings.chat
       ? withRetrySync('workingMemory', () => chatId ? getWorkingMemory(chatId) : '', '')
       : ''
-    summary = includeMemory && memorySettings.chat
-      ? withRetrySync('chatSummary', () => chatId ? getChatSummary(chatId) : '', '')
+    // Резюме сжатия — часть ИСТОРИИ этого чата, а не долговременной памяти:
+    // после /compact full живые сообщения выпадают из контекста, и если
+    // привязать резюме к тумблеру памяти, модель осталась бы вообще без
+    // прошлого (история исключена, резюме не подгружено). Зависит только от
+    // приватности (инкогнито) и от источника «История сообщений».
+    summary = !isIncognito && chatId && contextPrefs.sources.history
+      ? withRetrySync('chatSummary', () => getChatSummary(chatId), '')
       : ''
 
     // Live-read project instructions: авто-дискавери AGENTS.md/CLAUDE.md +
@@ -158,48 +204,38 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
     }
 
     const promptWorkingMemory = compactWorkingMemoryForPrompt(workingMemory)
-    const mergedWorkingMemory = summary
-      ? `${promptWorkingMemory ? promptWorkingMemory + '\n\n' : ''}## Earlier conversation summary\n${summary}`
-      : promptWorkingMemory
+
+    // §extensions-catalog: снимок каталога для динамических рекомендаций.
+    // Инкогнито — пусто (приватность); каталог не ломает промпт при ошибках.
+    let extensionCatalog: import('../../core/extensions/catalog').CatalogEntry[] = []
+    if (!isIncognito) {
+      extensionCatalog = withRetrySync('extensionCatalog', () =>
+        collectExtensionCatalog({ projectWorkdir: workdir, projectId: promptProjectId }, chatId), [])
+    }
+    // Резюме больше не склеивается с рабочей памятью: оно уходит в промпт
+    // отдельной секцией (compactionSummary) и живёт независимо от тумблера
+    // памяти. Иначе при выключенной памяти sources.memory обнулял и его.
+    const mergedWorkingMemory = promptWorkingMemory
 
     // Global system prompt from Settings → AI → Parameters (or /sys command)
     const customSystemPrompt = (store.get('modelParams') as { systemPrompt?: string } | undefined)?.systemPrompt
 
     // Memory counters for the system prompt — the agent sees how much memory it has.
-    const memoryStats: { globalCount: number; projectCount: number; globalByKind: Record<string, number>; projectByKind: Record<string, number> } | undefined =
-      includeMemory
-        ? withRetrySync('memoryStats', () => getMemoryStatsForProject(memorySettings.project ? promptProjectId : undefined), undefined)
-        : undefined
-
-    // Knowledge graph stats — the agent sees the project structure.
-    let graphStats: ReturnType<typeof getGraphStats> | undefined
-    graphStats = includeMemory && memorySettings.project
-      ? withRetrySync('graphStats', () => promptProjectId ? getGraphStats(promptProjectId) : undefined, undefined)
-      : undefined
-
-    // Auto-build graph if empty (first project open)
-    if (graphStats && graphStats.nodeCount === 0 && promptProjectId) {
-      try {
-        const buildResult = buildProjectGraph(promptProjectId)
-        log('[getSystemPrompt] auto-built graph: nodes=%d edges=%d', buildResult.nodes, buildResult.edges)
-        // Re-fetch stats after build
-        graphStats = withRetrySync('graphStats', () => getGraphStats(promptProjectId), undefined)
-      } catch (e) {
-        log('[getSystemPrompt] auto-build graph failed: %s', (e as Error).message)
+    // Граф знаний нужен recall_memory (связи подмешиваются в результаты).
+    // Счётчики узлов/хабов в промпт больше не идут: это состояние UI, а не
+    // вход модели — агент не может использовать «485 nodes, 590 edges».
+    if (includeMemory && memorySettings.project && promptProjectId) {
+      const graphStats = withRetrySync('graphStats', () => getGraphStats(promptProjectId), undefined)
+      // Auto-build graph if empty (first project open)
+      if (graphStats && graphStats.nodeCount === 0) {
+        try {
+          const buildResult = buildProjectGraph(promptProjectId)
+          log('[getSystemPrompt] auto-built graph: nodes=%d edges=%d', buildResult.nodes, buildResult.edges)
+        } catch (e) {
+          log('[getSystemPrompt] auto-build graph failed: %s', (e as Error).message)
+        }
       }
     }
-
-    // Only index state goes in the session tail; tool guidance stays static.
-    const projectMapInfo = withRetrySync('projectMap', () => {
-      if (!promptProjectId) return undefined
-      const st = getProjectMapStatus(promptProjectId)
-      return {
-        state: st.state,
-        files: st.indexedFiles,
-        nodes: st.totalNodes,
-        edges: st.totalEdges,
-      }
-    }, undefined)
 
     // Absolute path to the global skills folder — for the install reference in the prompt.
     let globalSkillsDir = ''
@@ -254,12 +290,54 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
       inspection.sources = [
         { key: 'instructions', label: 'Дополнительные инструкции', enabled: sources.instructions, detail: 'Custom system prompt, инструкции проекта и статические секции плагинов. Базовые правила и режимы остаются.', characters: (customSystemPrompt?.length ?? 0) + projectInstructions.reduce((n, f) => n + f.content.length, 0) + pluginSections.reduce((n, f) => n + f.content.length, 0) },
         { key: 'projectFiles', label: 'Контекст проекта и файлы', enabled: sources.projectFiles, detail: 'Скан проекта, файлы инструкций и живой контекст плагинов. Workdir и доступ к файлам остаются.', characters: (projectContext?.length ?? 0) + projectInstructions.reduce((n, f) => n + f.content.length, 0) + pluginContext.reduce((n, f) => n + f.content.length, 0) },
-        { key: 'memory', label: 'Память в system prompt', enabled: includeMemory, detail: 'Curated memory, working memory, summary и граф. Явные вызовы recall_memory не блокируются.', characters: memoryContext.length + mergedWorkingMemory.length },
+        { key: 'memory', label: 'Память в system prompt', enabled: includeMemory, detail: 'Curated memory (только заголовки под бюджетом), working memory и summary чата. Счётчики памяти и графа в промпт не идут. Явные вызовы recall_memory не блокируются.', characters: memoryContext.length + mergedWorkingMemory.length + (sources.history ? summary.length : 0) },
         { key: 'history', label: 'История сообщений', enabled: sources.history, detail: 'После последнего сжатия. Закреплённые сообщения включаются даже при выключенной истории.', characters: 0 },
         { key: 'tools', label: 'История инструментов', enabled: sources.tools, detail: 'Прошлые tool calls и результаты. Доступность инструментов текущего запуска не меняется.', characters: 0 },
       ]
     }
-    let systemPrompt = perfPhase('chat.system_prompt.build', () => buildSystemPrompt({ userName, memoryContext: sources.memory ? memoryContext : '', memoryStats: sources.memory ? memoryStats : undefined, graphStats: sources.memory ? graphStats : undefined, projectMap: projectMapInfo, workingMemory: sources.memory ? mergedWorkingMemory : '', customSystemPrompt: sources.instructions ? customSystemPrompt : undefined, workdir, projectContext: sources.projectFiles ? projectContext : undefined, projectInstructions: includedFiles, activeSkills, activePlugins, oneShotSkill, globalSkillsDir, globalPluginsDir, browserMode: promptBrowserMode, imageMode: promptImageMode, maxParallelSubAgents: (store.get('agentSettings', DEFAULT_AGENT_SETTINGS) as AgentSettings)?.maxParallelSubAgents, pluginContext: sources.projectFiles ? pluginContext : [], pluginSections: sources.instructions ? pluginSections : [], protectedVars }))
+    // Инструменты, недоступные в ЭТОМ запуске: отключённые пользователем плюс
+    // запрещённые режимом. Секции промпта, которым нужен такой инструмент, не
+    // добавляются вовсе — read-only чат больше не читает правила про edit_file.
+    const toolSettings = getToolSettings(store)
+    const unavailableTools = [
+      ...toolSettings.disabledTools.filter(name => isToolDisabled(name, toolSettings)),
+      ...(chatId && (getChatModes(chatId).planningMode || getChatModes(chatId).askMode) ? READ_ONLY_TOOLS : []),
+    ]
+    const goal = !isIncognito && chatId ? getChatGoal(chatId) : undefined
+    const goalInfo = goal && ['running', 'paused', 'blocked'].includes(goal.status)
+      ? {
+          objective: goal.objective,
+          progress: goal.progress,
+          lastReason: goal.lastReason,
+          turnsEvaluated: goal.turnsEvaluated,
+          steps: goal.steps,
+          maxSteps: goal.maxSteps,
+          status: goal.status,
+        }
+      : undefined
+
+    let systemPrompt = perfPhase('chat.system_prompt.build', () => buildSystemPrompt({ userName, memoryContext: sources.memory ? memoryContext : '', projectMap: projectMapInfo, workingMemory: sources.memory ? mergedWorkingMemory : '', compactionSummary: summary, customSystemPrompt: sources.instructions ? customSystemPrompt : undefined, workdir, projectContext: sources.projectFiles ? projectContext : undefined, projectInstructions: includedFiles, activeSkills, activePlugins, oneShotSkill, globalSkillsDir, globalPluginsDir, browserMode: promptBrowserMode, imageMode: promptImageMode, maxParallelSubAgents: (store.get('agentSettings', DEFAULT_AGENT_SETTINGS) as AgentSettings)?.maxParallelSubAgents, pluginContext: sources.projectFiles ? pluginContext : [], pluginSections: sources.instructions ? pluginSections : [], protectedVars, unavailableTools, memoryEnabled: getMemorySettings().enabled, globalMemoryEnabled: getGlobalMemoryEnabled(), goal: goalInfo, query, extensionCatalog }))
+
+    // Автовосстановление прошлых решений: только при явном вопросе о прошлом,
+    // только этот чат и с гейтами инкогнито/памяти/источников. Блок добавляется
+    // в конец динамического хвоста (после CACHE_BREAK), статичный префикс не
+    // меняется. Ошибка/недоступность БД = пустой блок.
+    if (!isIncognito && !inspection && chatId && query) {
+      const autoRecall = withRetrySync('autoRecall', () => {
+        let userDataPath = ''
+        try { userDataPath = app.getPath('userData') } catch { return '' }
+        return buildContextAutoRecall({
+          chatId,
+          query,
+          userDataPath,
+          incognito: !!isIncognito,
+          memoryEnabled: memorySettings.enabled,
+          sources: { memory: contextPrefs.sources.memory, history: contextPrefs.sources.history, tools: contextPrefs.sources.tools },
+          excludeSummary: summary,
+        })
+      }, '')
+      if (autoRecall) systemPrompt = `${systemPrompt}\n\n${autoRecall}`
+    }
 
     // Хук prompt:before-build — последняя точка вмешательства плагинов
     // в system prompt (modify → новый текст).
@@ -269,157 +347,6 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
       } catch { /* ignore */ }
     }
 
-    if (!getMemorySettings().enabled) {
-      systemPrompt += '\n\n## Memory — DISABLED by user\nAll Syntee memory is OFF. Do not read or write global, project, chat, working, summary, or recall memory. Do not claim memory is enabled or available.\n'
-    } else if (!getGlobalMemoryEnabled()) {
-      systemPrompt += '\n\n## Global memory — DISABLED by user\nGlobal long-term memory is OFF. Do not claim it is enabled or available.\n'
-    }
-    if (!isIncognito && chatId) {
-      const goal = getChatGoal(chatId)
-      if (goal && ['running', 'paused', 'blocked'].includes(goal.status)) {
-        systemPrompt += `\n\n## ACTIVE USER GOAL (persistent, /goal)\nCompletion condition: ${goal.objective}\n` +
-          `An INDEPENDENT evaluator reads this transcript after every turn and decides met / not_met / impossible — your own claim of completion is not evidence. Make the check visible: run it and let the real output appear in the conversation.\n` +
-          `Progress: ${goal.progress.slice(-12).join(' | ') || '(none yet)'}\n` +
-          (goal.lastReason ? `Last verdict: not yet met — ${goal.lastReason}\n` : '') +
-          `Turn ${goal.turnsEvaluated} evaluated${goal.maxSteps > 0 ? `, round budget ${goal.steps}/${goal.maxSteps}` : ', no round cap'}. ` +
-          'If the condition cannot be satisfied, say so explicitly. Never bypass tool permissions, and never repeat irreversible side effects without checking the current state. ' +
-          `Goal status: ${goal.status}.`
-      }
-    }
     return systemPrompt
 
-}
-
-/**
- * Строит текстовый отчёт об установленных расширениях для агента
- * (тул list_extensions). Включает MCP-серверы (статус, тулы) и skills.
- */
-export async function buildExtensionsReport(chatId: string, options?: { scope?: string; query?: string; offset?: number }): Promise<string> {
-    if (options?.scope === 'skills') {
-      const { workdir } = getChatWorkdirContext(chatId)
-      const projectId = workdir ? getAllProjects().find(p => path.resolve(p.workdir) === path.resolve(workdir))?.id : undefined
-      const skills = getSkillManager().getAllWithState({ projectWorkdir: workdir, projectId })
-      return formatSkillSearch(skills, options.query, options.offset)
-    }
-    const lines: string[] = []
-
-    // MCP-серверы
-    try {
-      const mgr = getMcpManager()
-      const wctx = (() => {
-        try { return getChatWorkdirContext(chatId) } catch { return {} as ReturnType<typeof getChatWorkdirContext> }
-      })()
-      const mcpWorkdir = wctx.workdir
-      let mcpProjectId: string | undefined
-      if (mcpWorkdir) {
-        const found = getAllProjects().find(p => p.workdir === mcpWorkdir)
-        mcpProjectId = found?.id
-      }
-      const servers = mgr.getAllServers({ projectWorkdir: mcpWorkdir, projectId: mcpProjectId })
-        .filter(s => s.enabled && mgr.isScopeApplicable(s.scope, mcpProjectId))
-      lines.push('## MCP-серверы')
-      if (servers.length === 0) {
-        lines.push('MCP-серверы не установлены.')
-      } else {
-        for (const srv of servers) {
-          const statusIcon = srv.status === 'connected' ? '✓' : srv.status === 'connecting' ? '⏳' : srv.status === 'error' ? '✗' : '○'
-          lines.push(`- ${statusIcon} **${srv.name}** (${srv.status})${srv.enabled ? '' : ' [отключён]'}${srv.source === 'global' ? '' : ' [проект]'}`)
-          if (srv.error) lines.push(`  Ошибка: ${srv.error.slice(0, 200)}`)
-          if (srv.tools.length > 0) {
-            lines.push(`  Тулы: ${srv.tools.map(t => t.shortName).join(', ')}`)
-          } else if (srv.status === 'connected') {
-            lines.push('  Тулы: (нет)')
-          }
-        }
-      }
-    } catch (e) {
-      const msg = (e as Error).message
-      log('[list_extensions] MCP error:', msg)
-      lines.push('## MCP-серверы')
-      lines.push(`MCP недоступен: ${msg}`)
-    }
-
-    // Skills
-    lines.push('')
-    lines.push('## Skills')
-    lines.push('Skills — инструкции для подходящих задач. Сначала вызови get_skill(name или точный id), затем следуй инструкциям. Папки содержат вложенные скиллы и связанные материалы; get_skill возвращает базовую папку для относительных ссылок.')
-    try {
-      const wctx = (() => {
-        try { return getChatWorkdirContext(chatId) } catch { return {} as ReturnType<typeof getChatWorkdirContext> }
-      })()
-      const workdir = wctx.workdir
-      let skillProjectId: string | undefined
-      if (workdir) {
-        const found = getAllProjects().find(p => p.workdir === workdir)
-        skillProjectId = found?.id
-      }
-      // Показываем ВСЕ skills с состоянием — не только активные.
-      const allSkills = getSkillManager().getAllWithState({
-        projectWorkdir: workdir,
-        projectId: skillProjectId,
-      })
-      if (allSkills.length === 0) {
-        lines.push('Скиллы не установлены. Создайте .md-файл в .syntee/skills/ проекта или userData/skills/.')
-      } else {
-        const active = allSkills.filter(s => s.state.enabled)
-        const inactive = allSkills.filter(s => !s.state.enabled)
-        if (active.length > 0) {
-          lines.push(`Активные (${active.length}):`)
-          for (const s of active) {
-            lines.push(`- **${s.name}** [${s.source}] (id: ${s.id}; путь: ${s.relativePath ?? s.filePath}): ${s.description || '(без описания)'}`)
-          }
-        }
-        if (inactive.length > 0) {
-          lines.push(`Неактивные (${inactive.length}, можно включить в Настройки → Расширения):`)
-          for (const s of inactive) {
-            lines.push(`- ${s.name} [${s.source}] (id: ${s.id}; путь: ${s.relativePath ?? s.filePath}): ${s.description || '(без описания)'}`)
-          }
-        }
-      }
-    } catch (e) {
-      const msg = (e as Error).message
-      log('[list_extensions] Skills error:', msg)
-      lines.push(`Ошибка загрузки скиллов: ${msg}`)
-    }
-
-    // Plugins
-    lines.push('')
-    lines.push('## Плагины')
-    lines.push('Плагины — локальные расширения с кодом (utilityProcess). Их тулы имеют формат plugin__{pluginId}__{toolName} и вызываются как обычные тулы.')
-    try {
-      const wctx = (() => {
-        try { return getChatWorkdirContext(chatId) } catch { return {} as ReturnType<typeof getChatWorkdirContext> }
-      })()
-      const workdir = wctx.workdir
-      let pluginProjectId: string | undefined
-      if (workdir) {
-        pluginProjectId = getAllProjects().find(p => p.workdir === workdir)?.id
-      }
-      const allPlugins = getPluginManager().getAllWithState({
-        projectWorkdir: workdir,
-        projectId: pluginProjectId,
-      })
-      if (allPlugins.length === 0) {
-        lines.push('Плагины не установлены. Папка плагина: plugin.json + entry (см. секцию Where to install extensions).')
-      } else {
-        for (const p of allPlugins) {
-          const statusIcon = p.status === 'running' ? '✓' : p.status === 'error' ? '✗' : '○'
-          lines.push(`- ${statusIcon} **${p.manifest.name}** (id: ${p.id}, v${p.manifest.version}, ${p.status})${p.state.enabled ? '' : ' [отключён]'}${p.source === 'global' ? '' : ' [проект]'}`)
-          if (p.error) lines.push(`  Ошибка: ${p.error.slice(0, 200)}`)
-          if (p.manifest.description) lines.push(`  ${p.manifest.description}`)
-          if (p.tools.length > 0) {
-            lines.push(`  Тулы: ${p.tools.map(t => t.shortName).join(', ')}`)
-          }
-          if (p.manifest.permissions?.length) {
-            lines.push(`  Права: ${p.manifest.permissions.join(', ')}`)
-          }
-        }
-      }
-    } catch (e) {
-      const msg = (e as Error).message
-      log('[list_extensions] Plugins error:', msg)
-      lines.push(`Ошибка загрузки плагинов: ${msg}`)
-    }
-
-    return lines.join('\n')
 }

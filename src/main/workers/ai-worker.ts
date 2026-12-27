@@ -24,6 +24,7 @@ import { setGatewayModelsCache } from '../../core/tokens/gatewayModelsCache'
 import { getToolSchemas } from '../../core/tools/index'
 import { requestBrowserOperation } from '../../core/agent/browserWorkerBroker'
 import { requestMcpTool } from '../../core/mcp/mcpWorkerBroker'
+import { requestMainReply } from './requestMainReply'
 import { filterToolSchemas, getToolSettings } from '../../shared/toolSettings'
 import { teardownSidecar } from '../../core/sidecar/sidecarClient'
 import { log, setDefaultLogPrivacy, flushLogs } from '../../core/logger'
@@ -524,8 +525,7 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
       // request_access может включить browser_control или image_generation
       // посреди рана. Добавляем только запрошенную capability и оставляем
       // request_access, если вторая capability всё ещё выключена.
-      const enableCapabilityMidRun = (capability: 'browser_control' | 'image_generation'): number => {
-        const names = new Set(runTools.map(t => t.function.name))
+      const enableCapabilityMidRun = (capability: 'browser_control' | 'image_generation'): number => {        const names = new Set(runTools.map(t => t.function.name))
         const permitted = filterToolSchemas(getToolSchemas({
           planningMode, askMode, imageMode: capability === 'image_generation' || runImageMode,
           browserMode: capability === 'browser_control' || runBrowserMode, mode: workerMode, ...toolSettings,
@@ -544,6 +544,43 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
         }
         console.log('[ai-worker] %s access granted mid-run: added %d tools (total=%d)', capability, additions.length, runTools.length)
         return additions.length
+      }
+
+      // §extensions-access: MCP-сервер с политикой 'ask' подтверждается
+      // посреди рана. main подключает сервер и присылает его тулы — здесь
+      // добавляем их схемы в текущий ран (как browser-тулы выше) и запоминаем
+      // per-tool флаги подтверждения для нового набора.
+      const runMcpApprovalMap: Record<string, boolean> = {
+        ...(((workerData as Record<string, unknown>).mcpApprovalMap as Record<string, boolean> | undefined) ?? {}),
+      }
+      const appendMcpToolsMidRun = (tools: unknown): number => {
+        if (!Array.isArray(tools)) return 0
+        const names = new Set(runTools.map(t => t.function.name))
+        let added = 0
+        for (const raw of tools as Array<Record<string, unknown>>) {
+          const name = typeof raw.name === 'string' ? raw.name : ''
+          if (!name.startsWith('mcp__') || names.has(name)) continue
+          const inputSchema = raw.inputSchema && typeof raw.inputSchema === 'object' && !Array.isArray(raw.inputSchema)
+            ? raw.inputSchema as Record<string, unknown> : undefined
+          const schema = {
+            type: 'function',
+            function: {
+              name,
+              description: typeof raw.description === 'string' && raw.description
+                ? raw.description
+                : `MCP tool ${String(raw.shortName ?? name)}`,
+              parameters: inputSchema && Object.keys(inputSchema).length > 0
+                ? inputSchema
+                : { type: 'object', properties: {} },
+            },
+          }
+          runTools.push(schema as unknown as (typeof runTools)[number])
+          runMcpApprovalMap[name] = raw.requiresApproval === false ? false : true
+          names.add(name)
+          added += 1
+        }
+        if (added) console.log('[ai-worker] mcp access granted mid-run: added %d tools (total=%d)', added, runTools.length)
+        return added
       }
 
       // Прокидываем chatId и колбэки рабочей памяти
@@ -866,9 +903,10 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
             })
           },
           onQuestion: (questions) => {
-            return new Promise((resolve) => {
+            return new Promise((resolve, reject) => {
               const reqId = `question-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
               replyHandlers.set(`question-reply-${reqId}`, (reply) => {
+                if (typeof reply.error === 'string') { reject(new Error(reply.error)); return }
                 const answers = (reply.answers as import('../../shared/types').QuestionAnswer[]) ?? []
                 resolve(answers)
               })
@@ -1008,6 +1046,25 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
                 allowedTools: runTools.map(t => t.function.name) })
             })
           },
+          // read_chat: чтение чата, прикреплённого к ТЕКУЩЕМУ запросу.
+          // Списка разрешённых id здесь нет намеренно: main берёт его из
+          // вложений запроса, а не из аргументов модели. Схема тула
+          // присутствует только в таком ране (см. chatSendEngine).
+          onReadChat: (request) => {
+            return new Promise((resolve) => {
+              const replyId = `read-chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+              const timer = setTimeout(() => {
+                replyHandlers.delete(replyId)
+                resolve({ success: false, output: '', error: 'read_chat: main не ответил вовремя' })
+              }, 20000)
+              replyHandlers.set(replyId, (reply) => {
+                clearTimeout(timer)
+                resolve((reply.result as import('../../shared/readChat').ReadChatResult)
+                  ?? { success: false, output: '', error: 'read_chat: нет ответа от main' })
+              })
+              send({ type: 'read_chat', chatId, msgId, replyId, payload: request.params })
+            })
+          },
           onManageDots: (payload) => {
             // Round-trip в main-процесс, где живёт DotManager (worker не может
             // импортировать менеджер — это создало бы второй экземпляр с
@@ -1025,6 +1082,30 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
             const result = await requestBrowserOperation(payload, replyHandlers, send, runAbort.signal)
             if (!runAbort.signal.aborted && result.success && result.enabled && payload.action === 'request_access') {
               const capability = result.capability ?? payload.capability ?? 'browser_control'
+              // Доступ к скиллу не меняет тулсет: get_skill уже в ране.
+              if (capability === 'skill') {
+                return {
+                  ...result,
+                  capability,
+                  output: result.output ?? 'Skill access granted. Call get_skill again now and follow its instructions.',
+                }
+              }
+              if (capability === 'mcp') {
+                const added = appendMcpToolsMidRun(result.tools)
+                if (added === 0) {
+                  return {
+                    success: false,
+                    enabled: false,
+                    capability,
+                    error: 'MCP access was confirmed, but no new tools could be added to this run. Start a normal chat (not a restricted side chat/one-shot run) and try again.',
+                  }
+                }
+                return {
+                  ...result,
+                  capability,
+                  output: `MCP server access ENABLED. Added ${added} MCP tools to the current run. Use them immediately.`,
+                }
+              }
               const added = enableCapabilityMidRun(capability)
               if (added === 0) {
                 return {
@@ -1076,10 +1157,10 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
           onMcpCall: (fullToolName, args, signal) =>
             requestMcpTool(fullToolName, args, replyHandlers, send, signal ?? runAbort.signal),
           onMcpRequiresApproval: (fullToolName) => {
-            // Синхронный ответ из кэша workerData.mcpApprovalMap (заполняется main
-            // при spawn-е: { [toolFullName]: boolean }). По умолчанию true (безопаснее).
-            const map = ((workerData as Record<string, unknown>).mcpApprovalMap as Record<string, boolean> | undefined) ?? {}
-            return map[fullToolName] ?? true
+            // Синхронный ответ из карты подтверждений: снапшот из main
+            // (workerData.mcpApprovalMap) + тулы, добавленные посреди рана
+            // через request_access (capability="mcp"). По умолчанию true.
+            return runMcpApprovalMap[fullToolName] ?? true
           },
           onPluginRequiresApproval: (fullToolName) => {
             // Аналогично MCP: { [toolFullName]: boolean } из main. По умолчанию
@@ -1105,23 +1186,15 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
             // Fire-and-forget: событие tool:call для плагинов (main рассылает).
             send({ type: 'tool_call_event', chatId, msgId, toolName: name, args })
           },
-          onListExtensions: (options) => {
-            return new Promise((resolve) => {
-              const replyId = `list-ext-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-              replyHandlers.set(replyId, (reply) => {
-                resolve((reply.report as string) ?? 'Расширения недоступны')
-              })
-              send({ type: 'list_extensions', chatId, msgId, replyId, options })
-            })
+          onListExtensions: async (options, signal = runAbort.signal) => {
+            const reply = await requestMainReply({ type: 'list_extensions', chatId, msgId, options }, replyHandlers, send, signal, 20_000)
+            if (typeof reply.report !== 'string') throw new Error('list_extensions: invalid response from main')
+            return reply.report
           },
-          onGetSkill: (name) => {
-            return new Promise((resolve) => {
-              const replyId = `get-skill-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-              replyHandlers.set(replyId, (reply) => {
-                resolve((reply.instructions as string) ?? 'Скилл не найден')
-              })
-              send({ type: 'get_skill', chatId, msgId, replyId, skillName: name })
-            })
+          onGetSkill: async (name, options, signal = runAbort.signal) => {
+            const reply = await requestMainReply({ type: 'get_skill', chatId, msgId, skillName: name, section: options?.section }, replyHandlers, send, signal, 20_000)
+            if (typeof reply.instructions !== 'string') throw new Error('get_skill: invalid response from main')
+            return reply.instructions
           },
           onSaveMemory: (params) => {
             return new Promise((resolve) => {

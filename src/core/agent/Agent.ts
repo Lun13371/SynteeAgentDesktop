@@ -20,8 +20,10 @@ import {
   getHardLimitTokens, getHardLimitTargetTokens,
 } from '../context/contextManager'
 import type { ChatMessage } from '../context/contextManager'
+import { ActiveContext } from '../context/activeContext'
+import { projectToolProfile } from '../context/projectExperience'
 import { calibrationKey, computeRequestContextSnapshot, type UsageSnapshot } from '../tokens/usageTracker'
-import { MAX_TOOL_TIMEOUT_MS, MAX_RUN_COMMAND_TIMEOUT_MS } from '../ai/shared'
+import { MAX_TOOL_TIMEOUT_MS, MAX_RUN_COMMAND_TIMEOUT_MS, MAX_MEDIA_TOOL_TIMEOUT_MS } from '../ai/shared'
 import { getSubagentRole } from '../../shared/subagent-roles'
 import type { FileCacheEntry } from '../context/fileCacheTypes'
 import { resolve } from 'path'
@@ -59,13 +61,16 @@ import type { OrchestrationModel } from '../../shared/orchestration'
 import { sanitizeToolInstructions, splitSystemPromptForCache } from '../prompts/buildSystemPrompt'
 import { executeCode, EphemeralArtifactStore } from '../codeMode'
 import type { CodeTraceEntry } from '../codeMode'
-import { Janitor } from '../context/janitor'
+import {
+  collectRecallRefs, formatCompactSummaryList, formatRecallSearch, Janitor, readCompactSummary, searchContextRecall,
+} from '../context/janitor'
 import { PlanProgress } from '../context/planProgress'
 import { runOrderedTools } from './toolSchedule'
 import { runWithSubagentBatches } from './subagentBatches'
 import { DeferredMcpTools } from './deferredMcpTools'
 import { McpResultPages, MCP_INLINE_CHARS, READ_MCP_RESULT, readMcpResultSchema } from './mcpResultPages'
-import { loadAssistantState, saveAssistantState, ASSISTANT_STATE_VERSION } from '../context/assistantState'
+import { loadAssistantState, saveAssistantState, mergeCompactSummaries, ASSISTANT_STATE_VERSION, type CompactSummaryEntry } from '../context/assistantState'
+
 import { Constitution } from '../context/constitution'
 import { consumeHintBudget, MAX_PENDING_HINTS } from '../context/hintBudget'
 import { CONSTITUTION_MARKER, BRIEFING_MARKER, DEFAULT_ASSISTANTS_SETTINGS, type AssistantsSettings, type HintCandidate } from '../../shared/assistants'
@@ -226,6 +231,8 @@ export class Agent {
   private hintCooldown = 0
   private recentHintIds = new Set<string>()
   private janitor: Janitor
+  /** Резюме прошлых сжатий чата — индекс для recall_context (mode='search'/'summary'). */
+  private compactSummaries: CompactSummaryEntry[] = []
   private assistantsSettings: AssistantsSettings = { ...DEFAULT_ASSISTANTS_SETTINGS }
   private janitorRoundCounter = 0
   private constitution = new Constitution()
@@ -322,14 +329,31 @@ export class Agent {
     }
   }
 
-  /** Слив состояния мини-агентов на диск (конституция + recall-архив).
-   *  Воркер живёт один запрос — без этого ограничения юзера и архив
-   *  умирают между сообщениями чата. */
-  private persistStateNow(): void {
+  /**
+   * Слив состояния мини-агентов на диск (конституция + recall-архив).
+   * Воркер живёт один запрос — без этого ограничения юзера и архив
+   * умирают между сообщениями чата.
+   *
+   * `messages` — текущая история рана: по ней считаются живые `[recall:id]`,
+   * чтобы обрезка архива по лимиту не выбросила запись, на которую модель
+   * ещё ссылается.
+   */
+  private persistStateNow(messages?: AgentMessage[]): void {
     if (!this.persistAssistantState || !this.chatId || !this.userDataPath) return
+    // Резюме сжатий пишет main (во время рана туда могло добавиться новое) —
+    // объединяем с диском, иначе наша запись затёрла бы свежее резюме.
+    let summaries = this.compactSummaries
+    try {
+      const disk = loadAssistantState(this.userDataPath, this.chatId)?.compactSummaries ?? []
+      for (const entry of disk) summaries = mergeCompactSummaries(summaries, entry)
+    } catch { /* диск недоступен — пишем как есть */ }
+    this.compactSummaries = summaries
     saveAssistantState(this.userDataPath, this.chatId, {
       constitution: this.constitution.list(),
       janitorArchive: this.janitor.getArchiveEntries(),
+      compactSummaries: summaries,
+    }, {
+      keepIds: collectRecallRefs(messages as Array<{ content?: unknown }> | undefined),
     })
   }
 
@@ -408,7 +432,7 @@ export class Agent {
     })
     callbacks.onContextUpdate?.({ modelId: model?.modelId, providerId: model?.providerId, promptTokens: after.estimated, breakdown: after.breakdown })
     // Архив вырос — сливаем на диск, чтобы [recall:id] пережил смену воркера.
-    if (applied.some(a => a.kind === 'summarize_stale')) this.persistStateNow()
+    if (applied.some(a => a.kind === 'summarize_stale')) this.persistStateNow(messages)
     log('[Agent] janitor: %d actions, estimated %d tokens saved (%dms)', applied.length, saved, report.durationMs)
   }
 
@@ -625,6 +649,7 @@ export class Agent {
       if (st) {
         this.constitution.hydrate(st.constitution ?? [])
         this.janitor.hydrateArchive(st.janitorArchive ?? [])
+        this.compactSummaries = st.compactSummaries ?? []
         // Миграция схемы: старые авто-пункты вычищены — фиксируем на диск,
         // чтобы они не вернулись и не разбирались заново.
         if (st.migrated) {
@@ -712,6 +737,12 @@ export class Agent {
       this.undoStack = this.undoStack.slice(-50)
     }
     const ctxSettings = getContextSettings(this.store.get('contextSettings') as Partial<import('../context/contextManager').ContextSettings> ?? {})
+    if (this.projectId && ctxSettings.deferredMcpTools !== false && !ctxSettings.contextShadow) {
+      try {
+        const profile = projectToolProfile(this.projectId)
+        if (profile.length) ctxSettings.deferredBuiltins = profile
+      } catch { /* Fresh/headless session: keep the complete permitted tool set. */ }
+    }
     const activeSchemas = (toolSchemas ?? [...TOOL_SCHEMAS]) as unknown as Array<{
       type: 'function'; function: { name: string; description?: string; parameters?: { type?: string; required?: string[]; properties?: Record<string, unknown> } }
     }>
@@ -720,20 +751,31 @@ export class Agent {
     const filteredSchemas = filterToolSchemas(activeSchemas, toolSettings)
     activeSchemas.splice(0, activeSchemas.length, ...filteredSchemas)
     if (!activeSchemas.some(schema => schema.function.name === 'recall_context')
-      && (this.janitor.getArchiveSize() > 0 || (this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled))) {
+      && (this.janitor.getArchiveSize() > 0 || this.compactSummaries.length > 0
+        || (this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled))) {
       activeSchemas.push({
         type: 'function',
         function: {
           name: 'recall_context',
-          description: 'Read an original tool result replaced by a [recall:id] summary. Paginated; use the returned next offset for more.',
+          description: 'Recover context that is no longer in the message history. '
+            + 'mode="archive" (default, needs archive_id) reads the original tool result behind a [recall:id] summary, paginated. '
+            + 'mode="search" (needs query) searches archived tool originals AND summaries of previous compactions — use it to recover an old requirement, decision or reason after compaction. '
+            + 'mode="summary" without compact_id lists previous compaction summaries; with compact_id reads one (paginated).',
           parameters: {
-            type: 'object', required: ['archive_id'],
-            properties: { archive_id: { type: 'string' }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 8000 } },
+            type: 'object',
+            properties: {
+              mode: { type: 'string', enum: ['archive', 'search', 'summary'] },
+              archive_id: { type: 'string' },
+              compact_id: { type: 'string' },
+              query: { type: 'string' },
+              offset: { type: 'integer', minimum: 0 },
+              limit: { type: 'integer', minimum: 1, maximum: 8000 },
+            },
           },
         },
       })
     }
-    const mcpDiscovery = new DeferredMcpTools(activeSchemas, options?.deferredMcpTools !== false && ctxSettings.deferredMcpTools !== false)
+    const mcpDiscovery = new DeferredMcpTools(activeSchemas, options?.deferredMcpTools !== false && ctxSettings.deferredMcpTools !== false, ctxSettings.deferredBuiltins)
     mcpDiscovery.restoreSelections(messages, activeSchemas)
     const scope = this.persistAssistantState && this.userDataPath && this.chatId && this.messageId
       ? { userDataPath: this.userDataPath, chatId: this.chatId, messageId: this.messageId } : undefined
@@ -859,6 +901,7 @@ export class Agent {
     const runCallbacks = callbacks
     const planProgress = new PlanProgress()
     const injectedAdvice = new Set<AgentMessage>()
+    const activeContext = new ActiveContext(ctxSettings, this.janitor)
     callbacks = {
       ...runCallbacks,
       onTodoUpdate: items => {
@@ -1032,16 +1075,27 @@ export class Agent {
       const requestModel = phaseModel ?? assignedModel
       const realContextWindow = getModelContextWindow(contextStore, this.role, phaseModel)
       const contextCalibration = calibrationKey(requestModel?.providerId, requestModel?.modelId)
-      const hardLimitTokens = getHardLimitTokens(realContextWindow)
-      const hardLimitTargetTokens = getHardLimitTargetTokens(realContextWindow)
-      const requestContext = computeRequestContextSnapshot(messages, realContextWindow, roundSchemas, contextCalibration)
-      const calibratedTokens = requestContext.estimated
-      // Порог относительно окна модели: 1M → 30%, 500k → 60%, 256k → 70%,
-      // <256k → 80%. Ступень 1 (порог) — лёгкий дедуп, ступень 2 (+15%) —
-      // глубокое сжатие с резюме. Отдельного «Economist» больше нет: это
-      // ровно решение Janitor'а «когда и насколько глубоко сжимать».
+      const requestBudget = activeContext.budget(realContextWindow)
+      const hardLimitTokens = ctxSettings.contextShadow
+        ? getHardLimitTokens(realContextWindow) : requestBudget.hard
+      const hardLimitTargetTokens = ctxSettings.contextShadow
+        ? getHardLimitTargetTokens(realContextWindow) : requestBudget.target
+      let requestContext = computeRequestContextSnapshot(messages, realContextWindow, roundSchemas, contextCalibration)
+      let calibratedTokens = requestContext.estimated
+      const requestKey = `${requestModel?.providerId ?? ''}:${requestModel?.modelId ?? ''}:${roundSchemas.length}`
+      const contextRound = activeContext.bind(messages, requestContext, roundSchemas, requestKey, requestModel, EFFECTIVE_MAX_STEPS - step)
+      const activeArchive = this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled
+      if (activeArchive && !ctxSettings.contextShadow
+        && activeContext.compact(contextRound, this.assistantsSettings.janitorMinSavingsTokens ?? 0)) {
+        this.reinjectConstitution(messages)
+        this.markCacheAnchor(messages)
+        this.persistStateNow(messages)
+        callbacks.onStep({ type: 'janitor', content: 'Контекст оптимизирован · история доступна через recall_context.' })
+        requestContext = computeRequestContextSnapshot(messages, realContextWindow, roundSchemas, contextCalibration)
+        calibratedTokens = requestContext.estimated
+      }
       const ecoFrac = realContextWindow >= 1_000_000 ? 0.3 : realContextWindow >= 500_000 ? 0.6 : realContextWindow >= 256_000 ? 0.7 : 0.8
-      const ecoThreshold = realContextWindow * ecoFrac
+      const ecoThreshold = ctxSettings.contextShadow ? realContextWindow * ecoFrac : requestBudget.pressure
       const contextPressure = calibratedTokens > ecoThreshold
       const stage = calibratedTokens > ecoThreshold * 1.15 ? 2 : contextPressure ? 1 : 0
       if (stage > this.ecoStage) this.forceJanitorMode = stage === 2 ? 'deep' : 'light'
@@ -1085,8 +1139,12 @@ export class Agent {
       if (this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled && janitorDue) {
         const report = this.janitor.scan(messages as ChatMessage[], this.janitorRoundCounter, scanMode, tailOverride, contextCalibration)
         log('[Agent] janitor scan round=%s mode=%s actions=%d saved=%d enabled=%s', this.janitorRoundCounter, scanMode, report.actions.length, report.totalTokensSaved, this.assistantsSettings.enabled)
-        // J2: не применяем микро-компакции — они инвалидируют кэш чаще, чем экономят.
-        if (report.actions.length > 0 && report.totalTokensSaved >= this.assistantsSettings.janitorMinSavingsTokens) {
+        const firstJanitorIndex = report.actions.reduce((min, action) =>
+          Math.min(min, ...action.messageIndices), messages.length)
+        const janitorRound = activeContext.bind(messages, requestContext, roundSchemas, requestKey, requestModel, EFFECTIVE_MAX_STEPS - step)
+        if (report.actions.length > 0 && report.totalTokensSaved >= this.assistantsSettings.janitorMinSavingsTokens
+          && (ctxSettings.contextShadow || activeContext.allow(janitorRound, report.totalTokensSaved, firstJanitorIndex,
+            this.assistantsSettings.janitorMinSavingsTokens ?? 300, 'janitor'))) {
           // Снапшот ДО скана уже посчитан в этом раунде — второй раз не считаем.
           this.applyJanitorReport(messages, report, callbacks, roundSchemas, requestContext, contextCalibration, requestModel)
         } else {
@@ -1167,6 +1225,7 @@ export class Agent {
         const streamPhaseAnswer = !orchestration
         // Match provider tokenization against the complete request, including tools.
         const trackUsage = (promptTokens: number, completionTokens: number, cacheRead?: number, cacheWrite?: number) => {
+          activeContext.observe(requestKey, cacheRead, cacheWrite)
           if (goalRuntime) goalRuntime.addTokens(promptTokens + completionTokens)
           // Атрибуция расхода по модели-роли внутри рана.
           if (orchestration && phaseModel) orchestration.recordUsage(phaseModel, promptTokens, completionTokens)
@@ -1178,6 +1237,7 @@ export class Agent {
         // читается из кеша, и по полной цене идёт только новый tool-результат.
         // Раньше якорь ставился лишь после janitor/overflow, поэтому обычный
         // ран платил полную цену за историю на каждом раунде.
+        if (activeArchive) activeContext.prepare(activeContext.bind(messages, requestContext, roundSchemas, requestKey, requestModel, EFFECTIVE_MAX_STEPS - step))
         this.markCacheAnchor(messages)
         let response!: Awaited<ReturnType<typeof this.client.chatWithTools>>
         try {
@@ -1850,6 +1910,9 @@ export class Agent {
             return
           }
           const schemaNameSet = new Set(dispatchSchemas.map(s => s.function.name))
+          // Read-only ран (Ask/Planning, read-only роли): get_diagnostics не должен
+          // запускать проверки, исполняющие сборку проекта (dotnet build, gradle, load-file).
+          this.toolDispatcher.readOnly = !schemaNameSet.has('run_command')
           if (!schemaNameSet.has(fn.name)) {
             const allowed = [...schemaNameSet].join(', ')
             // В planning-режиме даём явное напоминание вместо generic-блока —
@@ -2118,10 +2181,21 @@ export class Agent {
                 } else {
                   // run_command живёт по своему таймауту (900 с по умолчанию) —
                   // общий guard в 180 с срезал бы долгую сборку раньше времени.
-                  const toolTimeoutMs = fn.name === 'run_command' ? MAX_RUN_COMMAND_TIMEOUT_MS : MAX_TOOL_TIMEOUT_MS
+                  // Видео/аудио живут по таймауту mediaSupport (до 600 с у видео
+                  // через Gateway, максимум 900 с) — им нужен тот же потолок.
+                  const toolTimeoutMs = fn.name === 'run_command'
+                    ? MAX_RUN_COMMAND_TIMEOUT_MS
+                    : fn.name === 'analyze_video' || fn.name === 'analyze_audio'
+                      ? MAX_MEDIA_TOOL_TIMEOUT_MS
+                      : MAX_TOOL_TIMEOUT_MS
                   let timer: ReturnType<typeof setTimeout> | undefined
                   const timeout = new Promise<never>((_, reject) => {
-                    timer = setTimeout(() => reject(new Error(`Tool ${fn.name} exceeded the execution timeout (${toolTimeoutMs / 1000}s).`)), toolTimeoutMs)
+                    timer = setTimeout(() => {
+                      // Guard срабатывает только если тул завис: гасим и сам вызов,
+                      // иначе фоновый fetch медиа живёт до своего таймера (до 900 с).
+                      callAbort.abort(new Error(`Tool ${fn.name} timed out`))
+                      reject(new Error(`Tool ${fn.name} exceeded the execution timeout (${toolTimeoutMs / 1000}s).`))
+                    }, toolTimeoutMs)
                   })
                   try { result = await Promise.race([toolPromise, timeout]) }
                   finally { clearTimeout(timer) }
@@ -2207,7 +2281,15 @@ export class Agent {
           }
 
           const imageMatch = result.output?.match(/^\[IMAGE:(.+)\]$/)
-          const imageUrl = imageMatch ? imageMatch[1] : undefined
+          // generate_image возвращает Markdown ![Generated Image](file:///...),
+          // поэтому локальный file://-URL тоже считаем imageUrl: тогда UI
+          // показывает карточку результата, а дженитор не режет вывод.
+          // Только для generate_image — в выводе других тулов такая разметка
+          // (например, фрагмент документации) не должна становиться imageUrl.
+          const imageMd = fn.name !== 'generate_image' || imageMatch
+            ? null
+            : result.output?.match(/!\[[^\]]*\]\((file:\/\/[^)]+)\)/i)
+          const imageUrl = imageMatch ? imageMatch[1] : imageMd ? imageMd[1].trim() : undefined
           // Если output есть — используем его даже при success=false.
           // Некоторые тулы (get_diagnostics) возвращают success=false
           // с осмысленным output (ошибки в коде / частичные результаты),
@@ -2293,7 +2375,12 @@ export class Agent {
             || fn.name === 'read_file' || fn.name === 'read_files'
             || fn.name === 'spawn_agent'
             || fn.name === 'manage_chats' // Own bounded output + offset pagination; preserve valid JSON.
+            || fn.name === 'read_chat' // Own max_chars budget + offset pagination; keep message ranges intact.
             || fn.name === 'recall_context' || fn.name === READ_MCP_RESULT // Keep paginated payloads and offsets intact.
+            // get_diagnostics сам ограничивает вывод бюджетом max_chars и отдаёт
+            // report_id для пагинации: повторная обрезка здесь резала записи,
+            // которые тул считал показанными.
+            || fn.name === 'get_diagnostics'
             || mcpDiscovery.isDiscovery(fn.name) // Bounded JSON pages retain exact names and next_offset.
             || fn.name === 'fetch_page'  // своя обрезка по maxChars (default 50000) с сообщением
             // Плагинные и MCP-тулы — НЕ обрезаем вообще: автор тула сам
@@ -2305,6 +2392,8 @@ export class Agent {
             // от переполнения контекста — rolling-компакция.
             || fn.name.startsWith('plugin__')
             || fn.name.startsWith('mcp__')
+          // Список синхронизирован с core/context/toolResultPolicy (его
+          // применяет пересборка истории из БД — P1-16).
           const perToolMax = (fn.name === 'search_code' || fn.name === 'get_file_outline')
             ? Math.max(ctxSettings.toolMaxChars, 20000)
             : ctxSettings.toolMaxChars
@@ -2394,6 +2483,7 @@ export class Agent {
             callId,
             hidden: isHiddenTool || !!(result as { hidden?: boolean }).hidden,
             serverName: extractMcpServerName(fn.name),
+            ...(result.diagnostic ? { diagnostic: result.diagnostic } : {}),
             ...(fn.name === 'execute_code' ? { codeMode: { code: String(args.code ?? ''), trace: codeTrace ?? [] } } : {}),
           })
 
@@ -2432,6 +2522,11 @@ export class Agent {
           }
         }, item => goalWait(executeWithResult(item)))
 
+        // Compare original results before projecting them. Project before copying strings
+        // into messages; mutating resultMap afterwards cannot change a sent tool result.
+        const readHint = !goalRuntime && !signal?.aborted && activeArchive
+          ? activeContext.readCycle(normalizedCalls, resultMap) : null
+        const projected = activeArchive && activeContext.project(normalizedCalls, resultMap, requestContext, messages)
         for (const item of normalizedCalls) {
           const r = resultMap.get(item.callId)
           messages.push({
@@ -2448,6 +2543,14 @@ export class Agent {
               ? [...r.imageParts, { type: 'text' as const, text: r.contentForAI }]
               : r?.contentForAI ?? (signal?.aborted ? 'Tool call cancelled.' : 'Tool call did not produce a result.'),
           })
+        }
+
+        if (projected) this.persistStateNow(messages)
+        if (!goalRuntime && !signal?.aborted && activeArchive) {
+          if (readHint) messages.push({ role: 'user', content: readHint })
+          else if (activeContext.stalled(normalizedCalls, resultMap)) {
+            messages.push({ role: 'user', content: 'The same failure repeated without a successful edit. Stop retrying unchanged. Inspect the current failure or change approach; preserve what already works.' })
+          }
         }
 
         if (!signal?.aborted && this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled) {
@@ -2639,9 +2742,25 @@ export class Agent {
     signal?: AbortSignal,
   ): Promise<ToolResult> {
     if (name === 'recall_context') {
+      const mode = String(args.mode ?? (args.archive_id ? 'archive' : args.compact_id ? 'summary' : args.query ? 'search' : 'archive'))
+      if (mode === 'search') {
+        const query = String(args.query ?? '').trim()
+        if (!query) return { success: false, output: '', error: 'recall_context mode="search" needs a query (file name, function, value or the wording of the requirement).' }
+        const limit = Math.min(12, Math.max(1, Number(args.limit ?? 6)))
+        const result = searchContextRecall(query, this.janitor.getArchiveEntries(), this.compactSummaries, limit)
+        return { success: true, output: formatRecallSearch(result) }
+      }
+      if (mode === 'summary') {
+        const compactId = String(args.compact_id ?? '')
+        if (!compactId) return { success: true, output: formatCompactSummaryList(this.compactSummaries) }
+        const page = readCompactSummary(this.compactSummaries, compactId, { offset: Number(args.offset ?? 0), limit: Number(args.limit ?? 8000) })
+        return page === null
+          ? { success: false, output: '', error: `Compaction summary ${compactId} not found. Call recall_context({ mode: "summary" }) to list available ones.` }
+          : { success: true, output: page }
+      }
       const output = this.janitor.recallPage(String(args.archive_id ?? ''), Number(args.offset ?? 0), Number(args.limit ?? 4000))
       return output === null
-        ? { success: false, output: '', error: 'Context archive entry not found. Repeat the original read/search if available.' }
+        ? { success: false, output: '', error: 'Context archive entry not found. Repeat the original read/search if available, or use recall_context({ mode: "search", query }).' }
         : { success: true, output }
     }
     return this.toolDispatcher.executeTool(name, args, callbacks, dryRun, callId, signal)
