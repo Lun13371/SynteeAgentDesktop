@@ -4,6 +4,7 @@ import { app } from 'electron'
 import { promises as fs } from 'fs'
 import type Store from 'electron-store'
 import { DEFAULT_TOOL_SETTINGS, normalizeDisabledTools } from '../../shared/toolSettings'
+import { currentBundledResourcesContext, findBundledResourceDir } from '../../shared/bundledResources'
 import { getActivityManager } from '../managers/ActivityManager'
 import { getPluginManager } from '../../core/plugins/pluginManager'
 import type { MainWindow } from '../windows/MainWindow'
@@ -578,7 +579,10 @@ function registerSystemIPC(_ctx: IPCContext): void {
       mcpConfig: join(homedir(), '.syntee', 'mcp.json'),
       mcpConfigDir: join(homedir(), '.syntee'),
       skillsUserDir: join(app.getPath('userData'), 'skills'),
-      skillsBuiltinDir: join(process.resourcesPath ?? app.getAppPath(), 'skills'),
+      skillsBuiltinDir: findBundledResourceDir(
+        currentBundledResourcesContext({ isPackaged: app.isPackaged, appPath: app.getAppPath() }),
+        ['skills'],
+      ),
     }
   })
 }

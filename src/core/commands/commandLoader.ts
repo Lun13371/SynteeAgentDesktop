@@ -27,6 +27,7 @@
 import { existsSync } from 'fs'
 import { join } from 'path'
 import { app } from 'electron'
+import { currentBundledResourcesContext, findBundledResourceDir } from '../../shared/bundledResources'
 import type { SlashCommand, SlashCommandSource } from '../../shared/slashCommands'
 import { SLASH_COMMANDS } from '../../shared/slashCommands'
 import {
@@ -154,9 +155,12 @@ function userDataPath(...segments: string[]): string {
 
 function builtinResourcesPath(...segments: string[]): string {
   try {
-    return process.resourcesPath ? join(process.resourcesPath, ...segments) : ''
+    return findBundledResourceDir(
+      currentBundledResourcesContext({ isPackaged: app.isPackaged, appPath: app.getAppPath() }),
+      segments,
+    )
   } catch {
-    return ''
+    return findBundledResourceDir(currentBundledResourcesContext(), segments)
   }
 }
 

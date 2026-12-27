@@ -2,6 +2,7 @@
 import { existsSync, statSync, readdirSync, readFileSync } from 'fs'
 import { join, relative, dirname, basename, resolve } from 'path'
 import type { Skill, SkillSource } from '../../shared/types'
+import { currentBundledResourcesContext, findBundledResourceDir } from '../../shared/bundledResources'
 import {
   detectSkillFormat,
   isSkillEntrypoint,
@@ -120,7 +121,10 @@ export function scanSkillDirectory(dir: string, source: SkillSource): Skill[] {
 
 export function loadAllSkills(userDataPath: string, projectWorkdir?: string, builtinDir?: string): Skill[] {
   const out: Skill[] = []
-  const builtinPath = builtinDir ?? join(process.resourcesPath ?? '', 'skills')
+  // Packaged: resources/ is copied to process.resourcesPath. Dev: Electron runs
+  // from node_modules/electron, where resourcesPath has no skills/ — resolve
+  // the repo resources folder through the shared candidate list.
+  const builtinPath = builtinDir ?? findBundledResourceDir(currentBundledResourcesContext(), ['skills'])
   if (builtinPath && existsSync(builtinPath)) out.push(...scanSkillDirectory(builtinPath, 'builtin'))
   out.push(...scanSkillDirectory(join(userDataPath, 'skills'), 'user'))
   if (projectWorkdir) out.push(...scanSkillDirectory(join(projectWorkdir, '.syntee', 'skills'), 'project'))
