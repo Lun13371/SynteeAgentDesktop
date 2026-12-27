@@ -243,6 +243,17 @@ export interface LastTurnChanges {
   assistantMessageId: string
 }
 
+/** Пер-file дифф с содержимым — для diff-панели «Сессии» (Monaco). */
+export interface CheckpointFileDiff {
+  filePath: string
+  original: string
+  modified: string
+  added: number
+  deleted: number
+  created: boolean
+  removed: boolean
+}
+
 // Метаданные одного запроса в очереди или активного запуска чата.
 // Используется UI-панелью очереди для отображения preview/управления.
 export interface QueueItemMeta {

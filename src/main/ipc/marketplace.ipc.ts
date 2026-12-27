@@ -95,9 +95,10 @@ export function registerMarketplaceIPC(store: Store): void {
   // настраивает mcp.json и сообщает какие env нужны.
   ipcMain.handle('marketplace:buildMcpUrlInstruction', (_e, params: McpUrlInstallParams) => {
     const instruction = buildMcpUrlInstallInstruction(params)
-    if (params.scope === 'global') {
+    const scope = params.scope
+    if (scope === 'global') {
       return finalizeMcpUrlInstruction(instruction, join(homedir(), '.syntee', 'mcp.json'))
     }
-    return finalizeMcpUrlInstruction(instruction, join(params.workdir, '.mcp.json'))
+    return finalizeMcpUrlInstruction(instruction, join(scope.workdir, '.mcp.json'))
   })
 }

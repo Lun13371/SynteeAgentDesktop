@@ -63,16 +63,8 @@ export interface TurnChanges {
   assistantMessageId: string
 }
 
-/** Per-file дифф с содержимым — для diff-панели «Сессии» (Monaco). */
-export interface CheckpointFileDiff {
-  filePath: string
-  original: string
-  modified: string
-  added: number
-  deleted: number
-  created: boolean
-  removed: boolean
-}
+import type { CheckpointFileDiff } from '../../shared/types'
+export type { CheckpointFileDiff }
 
 /** Резолв пути снапшота против workdir чата — единый для всех сравнений. */
 function chatSnapshotPath(chatId: string, p: string): string {

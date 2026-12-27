@@ -83,7 +83,7 @@ export class McpManager {
    * прямо внутри chat:send — весь UI казался "зависшим".
    */
   warmupGlobalServers(): void {
-    const configs = loadAllServers(this.store).filter(c => c.source === 'global')
+    const configs = loadAllServers().filter(c => c.source === 'global')
     this.globalConfigSignature = this.configSignature(configs)
     for (const config of configs) {
       if (!this.getServerEnabled(config)) continue
@@ -95,7 +95,7 @@ export class McpManager {
 
   /** Подхватывает изменения ~/.syntee/mcp.json без перезапуска приложения. */
   reloadGlobalServers(): void {
-    const configs = loadAllServers(this.store).filter(c => c.source === 'global')
+    const configs = loadAllServers().filter(c => c.source === 'global')
     const signature = this.configSignature(configs)
     if (signature === this.globalConfigSignature) return
     this.globalConfigSignature = signature
@@ -137,7 +137,7 @@ export class McpManager {
 
   /** Загружает все конфиги серверов (глобальные + проектные). */
   private loadConfigs(projectWorkdir?: string, projectId?: string): McpServerConfig[] {
-    this.lastConfigs = loadAllServers(this.store, projectWorkdir, projectId)
+    this.lastConfigs = loadAllServers(projectWorkdir, projectId)
     return this.lastConfigs
   }
 
@@ -683,7 +683,7 @@ export class McpManager {
     }
 
     // Инвалидируем кэш конфигов чтобы новый сервер подхватился
-    this.lastConfigs = loadAllServers(this.store, scope === 'global' ? undefined : scope.workdir)
+    this.lastConfigs = loadAllServers(scope === 'global' ? undefined : scope.workdir)
 
     // Запускаем подключение в фоне — не блокируем IPC-ответ.
     const targetConfig = this.lastConfigs.find(c => c.name === serverName && c.source === config.source)
