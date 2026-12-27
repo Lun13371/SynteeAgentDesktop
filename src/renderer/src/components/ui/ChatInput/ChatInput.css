@@ -566,6 +566,79 @@
   border-radius: 2px;
 }
 
+/* ── §voice-on-stop: выезжающий микрофон над кнопкой Stop ───────────────
+   Обёртка держит габариты кнопки, чтобы вёрстка строки не прыгала.
+   Сама кнопка микрофона живёт поверх (absolute) и выкатывается вверх. */
+.chat-input-action-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+}
+
+.chat-input-voice-overlay {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 4px);
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: var(--accent-bg);
+  color: #000000;
+  cursor: pointer;
+  z-index: 3;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+
+/* Курсор переходит на микрофон через 4px зазора — прячем кнопку с
+   задержкой (140мс в onMouseLeave), этого хватает. Мост не нужен. */
+
+.chat-input-voice-overlay:hover {
+  opacity: 0.88;
+}
+
+.chat-input-voice-overlay span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.chat-input-voice-overlay svg {
+  color: #000000 !important;
+  stroke: #000000 !important;
+  opacity: 1 !important;
+}
+
+/* Запись с верхней кнопки: красный фон + пульс, как у основной recording. */
+.chat-input-voice-overlay--recording {
+  background: #ef4444 !important;
+  color: #ffffff !important;
+  animation: voice-rec-pulse 1.4s ease-in-out infinite;
+}
+
+.chat-input-voice-overlay--recording svg {
+  color: #ffffff !important;
+  stroke: #ffffff !important;
+}
+
+.chat-input-voice-overlay--busy {
+  background: var(--bg-hover) !important;
+  color: var(--accent) !important;
+  opacity: 0.85;
+}
+
+.chat-input-voice-overlay--busy svg {
+  color: var(--accent) !important;
+  stroke: var(--accent) !important;
+}
+
 /* Иконки внутри кнопки — всегда чёрные, без прозрачности */
 .chat-input-action-btn svg {
   color: #000000 !important;
