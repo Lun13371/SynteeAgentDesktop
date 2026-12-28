@@ -2315,6 +2315,7 @@ function resolveSelectedModelId(settings: Record<string, unknown>): VoiceModelId
   const v = settings['sttLocalModel']
   if (v === 'gigaam-v4-ctc-int8' || v === 'whisper-tiny' || v === 'whisper-base') return v
   if (settings['sttModelSize'] === 'base') return 'whisper-base'
+  if (settings['sttModelSize'] === 'tiny') return 'whisper-tiny'
   return 'gigaam-v4-ctc-int8'
 }
 

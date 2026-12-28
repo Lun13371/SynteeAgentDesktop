@@ -112,14 +112,14 @@ export function registerVoiceIPC(
     return getEngine(store).listModels()
   })
 
-  ipcMain.handle('voice:models:download', async (_, modelId: string) => {
+  ipcMain.handle('voice:models:download', async (event, modelId: string) => {
     if (!isVoiceModelId(modelId)) return { ok: false, error: `Неизвестная модель: ${modelId}` }
     try {
       await getEngine(store).downloadModel(modelId)
       return { ok: true }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
-      broadcast('voice:progress', { stage: 'error', modelId, message } satisfies VoiceProgressEvent)
+      event.sender.send('voice:progress', { stage: 'error', modelId, message } satisfies VoiceProgressEvent)
       return { ok: false, error: message }
     }
   })
@@ -138,10 +138,18 @@ export function registerVoiceIPC(
   ipcMain.handle('voice:stream:start', async (event) => {
     const sessionId = `vs${++streamSeq}`
     const sender = event.sender
-    const session = await getEngine(store).createStream((e: VoiceStreamEvent) => {
-      if (sender.isDestroyed()) return
-      sender.send('voice:stream:event', { sessionId, ...e })
-    })
+    let session: VoiceStreamSession
+    try {
+      session = await getEngine(store).createStream((e: VoiceStreamEvent) => {
+        if (sender.isDestroyed()) return
+        sender.send('voice:stream:event', { sessionId, ...e })
+      })
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      // Ошибку старта получает только окно, которое нажало микрофон.
+      sender.send('voice:progress', { stage: 'error', message } satisfies VoiceProgressEvent)
+      throw e
+    }
     // Окно закрыли посреди записи — сессия не должна висеть в памяти.
     const onDestroyed = (): void => {
       const rec = streams.get(sessionId)
