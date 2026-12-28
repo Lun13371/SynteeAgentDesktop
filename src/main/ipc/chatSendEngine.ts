@@ -1238,7 +1238,11 @@ async function runChatSendScoped(
           ? manager.getAllServers({ projectWorkdir: chatWorkdir, projectId: mcpProjectId })
             .find(item => sanitize(item.name) === rawName)
           : undefined
-        if (!server) return { success: false, output: '', error: 'MCP-инструмент недоступен в этом запуске' }
+        if (!server) return {
+          success: false,
+          output: '',
+          error: `MCP-инструмент "${toolName}" недоступен: сервер "${rawName}" не найден в конфигурации этого чата (проверь точное имя через list_extensions({ scope: "mcp" }) и request_access).`,
+        }
         serverId = server.id
         allowDisabled = isExtensionGranted(params.chatId, 'mcp', serverId)
       }
