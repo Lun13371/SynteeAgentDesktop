@@ -19,6 +19,7 @@ import { grantExtension, isExtensionGranted } from '../../core/extensions/grants
 import { canLoad, resolvePolicy } from '../../core/extensions/policy'
 import { log } from '../../core/logger'
 import { getMcpManager } from '../../core/mcp/McpManager'
+import { getPluginManager } from '../../core/plugins/pluginManager'
 import { getSkillManager } from '../../core/skills/skillManager'
 import type { ExtensionScope, McpToolRuntime } from '../../shared/types'
 import { confirmWithUser } from './agentConfirm'
@@ -39,13 +40,6 @@ export interface ExtensionAccessResult {
 }
 
 type ExtensionContext = { projectWorkdir?: string; projectId?: string }
-
-// Лениво: модуль плагинов тянет Electron/utilityProcess и не нужен, когда
-// агент запрашивает только скилл или MCP.
-function getPluginManagerLazy(): typeof import('../../core/plugins/pluginManager') {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  return require('../../core/plugins/pluginManager')
-}
 
 function resolveContext(chatId: string): ExtensionContext {
   const { workdir } = getChatWorkdirContext(chatId)
@@ -270,7 +264,7 @@ async function requestPluginAccess(input: {
     return fail('Плагины недоступны в инкогнито-чате. Открой обычный чат для запуска плагинов.')
   }
   const context = resolveContext(chatId)
-  const manager = getPluginManagerLazy().getPluginManager()
+  const manager = getPluginManager()
   const findPlugin = () => {
     const plugins = manager.getAllWithState(context)
     return plugins.find(entry => entry.id === id)
