@@ -1,8 +1,8 @@
 /**
- * §extensions-access — обычный request_access для skills и MCP.
+ * §extensions-access — обычный request_access для skills, MCP и плагинов.
  *
  * Настройки политик нет: агент видит в каталоге запись `[skill:ask]` /
- * `[mcp:ask]` (расширение выключено в настройках) и просто просит доступ —
+ * `[mcp:ask]` / `[plugin:ask]` (расширение выключено в настройках) и просто просит доступ —
  * тем же тулом, что и браузер/генерацию картинок:
  *   1. расширение уже включено (auto/always) — отвечаем без диалога и, для
  *      MCP, подключаем сервер и отдаём его тулы;
@@ -14,13 +14,13 @@
  */
 import type { BrowserWindow } from 'electron'
 import * as path from 'path'
-import { getAllProjects, getChatWorkdirContext } from '../../core/db'
+import { getAllProjects, getChatWorkdirContext, getDB } from '../../core/db'
 import { grantExtension, isExtensionGranted } from '../../core/extensions/grants'
 import { canLoad, resolvePolicy } from '../../core/extensions/policy'
 import { log } from '../../core/logger'
 import { getMcpManager } from '../../core/mcp/McpManager'
 import { getSkillManager } from '../../core/skills/skillManager'
-import type { McpToolRuntime } from '../../shared/types'
+import type { ExtensionScope, McpToolRuntime } from '../../shared/types'
 import { confirmWithUser } from './agentConfirm'
 
 export interface ExtensionAccessTool extends McpToolRuntime {
@@ -31,14 +31,21 @@ export interface ExtensionAccessTool extends McpToolRuntime {
 export interface ExtensionAccessResult {
   success: boolean
   enabled?: boolean
-  capability?: 'skill' | 'mcp'
+  capability?: 'skill' | 'mcp' | 'plugin'
   output?: string
   error?: string
-  /** MCP: тулы сервера, которые воркер добавляет в текущий ран. */
+  /** MCP/плагин: тулы, которые воркер добавляет в текущий ран. */
   tools?: ExtensionAccessTool[]
 }
 
 type ExtensionContext = { projectWorkdir?: string; projectId?: string }
+
+// Лениво: модуль плагинов тянет Electron/utilityProcess и не нужен, когда
+// агент запрашивает только скилл или MCP.
+function getPluginManagerLazy(): typeof import('../../core/plugins/pluginManager') {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return require('../../core/plugins/pluginManager')
+}
 
 function resolveContext(chatId: string): ExtensionContext {
   const { workdir } = getChatWorkdirContext(chatId)
@@ -78,7 +85,7 @@ async function connectWithSoftTimeout(
 export async function handleExtensionAccessRequest(input: {
   win: BrowserWindow | null
   chatId: string
-  kind: 'skill' | 'mcp'
+  kind: 'skill' | 'mcp' | 'plugin'
   id: string
   reason?: string
   signal?: AbortSignal
@@ -87,9 +94,9 @@ export async function handleExtensionAccessRequest(input: {
   if (!chatId) return fail('request_access: нет контекста чата')
   if (!id) return fail(`request_access: укажи id расширения из list_extensions (capability="${kind}")`)
   try {
-    return kind === 'skill'
-      ? await requestSkillAccess({ win, chatId, id, reason, signal })
-      : await requestMcpAccess({ win, chatId, id, reason, signal })
+    if (kind === 'skill') return await requestSkillAccess({ win, chatId, id, reason, signal })
+    if (kind === 'plugin') return await requestPluginAccess({ win, chatId, id, reason, signal })
+    return await requestMcpAccess({ win, chatId, id, reason, signal })
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e)
     log('[extensions-access] %s failed: %s', kind, message)
@@ -208,5 +215,141 @@ async function requestMcpAccess(input: {
   return {
     success: true, enabled: true, capability: 'mcp', tools,
     output: `Доступ к MCP-серверу «${server.name}» разрешён. Добавлено тулов: ${tools.length} — используй их в текущем ране.`,
+  }
+}
+
+/** Тот же мягкий таймаут, что у MCP: установка npm/pip-зависимостей при первом
+ *  старте плагина может занять больше лимита request_access (~120с). */
+type PluginManagerApi = ReturnType<typeof import('../../core/plugins/pluginManager').getPluginManager>
+
+async function startPluginWithSoftTimeout(
+  manager: PluginManagerApi,
+  pluginId: string,
+): Promise<{ started: boolean; pending?: boolean; error?: string }> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const pending = new Promise<{ started: boolean; pending?: boolean; error?: string }>(resolve => {
+      timer = setTimeout(() => resolve({ started: false, pending: true }), 90_000)
+      if (typeof timer.unref === 'function') timer.unref()
+    })
+    return await Promise.race([
+      manager.start(pluginId)
+        .then(() => ({ started: true }))
+        .catch((e: unknown) => ({ started: false, error: e instanceof Error ? e.message : String(e) })),
+      pending,
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+function scopeAppliesToProject(scope: ExtensionScope | undefined, projectId?: string): boolean {
+  if (!scope || scope.type !== 'projects') return true
+  if (!projectId || !scope.projectIds?.length) return false
+  return scope.projectIds.includes(projectId)
+}
+
+function isIncognitoChat(chatId: string): boolean {
+  try {
+    const row = getDB().prepare('SELECT is_incognito as incognito FROM chats WHERE id = ?').get(chatId) as { incognito?: number } | undefined
+    return !!row?.incognito
+  } catch {
+    return false
+  }
+}
+
+async function requestPluginAccess(input: {
+  win: BrowserWindow | null
+  chatId: string
+  id: string
+  reason?: string
+  signal?: AbortSignal
+}): Promise<ExtensionAccessResult> {
+  const { win, chatId, id, reason, signal } = input
+  if (isIncognitoChat(chatId)) {
+    return fail('Плагины недоступны в инкогнито-чате. Открой обычный чат для запуска плагинов.')
+  }
+  const context = resolveContext(chatId)
+  const manager = getPluginManagerLazy().getPluginManager()
+  const findPlugin = () => {
+    const plugins = manager.getAllWithState(context)
+    return plugins.find(entry => entry.id === id)
+      ?? plugins.find(entry => entry.manifest.name.toLowerCase() === id.toLowerCase())
+  }
+  const plugin = findPlugin()
+  if (!plugin) return fail(`Плагин "${id}" не найден. Найди точный id через list_extensions({ scope: "plugins", query }).`)
+  if (!scopeAppliesToProject(plugin.state?.scope, context.projectId)) {
+    return fail(`Плагин «${plugin.manifest.name}» ограничен областью применения (другие проекты) и не может быть включён в этом чате.`)
+  }
+
+  const policy = resolvePolicy({ enabled: !!plugin.state?.enabled, always: plugin.source === 'global' })
+  let granted = canLoad(policy, isExtensionGranted(chatId, 'plugin', plugin.id))
+  if (!granted) {
+    const permissions = plugin.manifest.permissions ?? []
+    const permissionsText = permissions.length ? ` Запрашиваемые права: ${permissions.join(', ')}.` : ''
+    granted = await confirmWithUser(win, {
+      toolName: 'request_access',
+      args: { capability: 'plugin', id: plugin.id, name: plugin.manifest.name, reason: reason ?? '', permissions },
+      title: `Включить плагин «${plugin.manifest.name}»? Сейчас он выключен в настройках.${permissionsText}${reason ? ` Причина: ${reason}` : ''}`,
+      chatId,
+      signal,
+    })
+    if (!granted) {
+      return {
+        success: true, enabled: false, capability: 'plugin',
+        output: `Пользователь отклонил включение плагина «${plugin.manifest.name}». Не используй его и не запрашивай снова без новой просьбы пользователя.`,
+      }
+    }
+    // Согласие в диалоге (со списком прав) = и подтверждение прав (consent),
+    // и включение того же тумблера, что в настройках.
+    try { manager.setConsented(plugin.id, true) } catch { /* enable ниже всё равно проверит */ }
+    grantExtension(chatId, 'plugin', plugin.id)
+  }
+
+  // Включённый тумблер ≠ запущенный процесс: запускаем при необходимости
+  // (grant-обход тумблера внутри startForAccess; обычный путь — setEnabled).
+  // Тумблер фиксируем ДО ожидания старта (как у MCP), но процесс запускаем
+  // только через start(), а не setEnabled(): при установке npm/pip-зависимостей
+  // мы выйдем по мягкому таймауту раньше окончания setEnabled. Параллельные
+  // start() одного плагина склеены в PluginManager.starting.
+  if (!plugin.state?.enabled) {
+    try { await manager.setEnabled(plugin.id, true, context.projectWorkdir, context.projectId) } catch { /* процесс стартуем ниже напрямую */ }
+  }
+  // setEnabled выше уже запускает процесс; если он вышел с ошибкой — start()
+  // ниже повторит и вернёт точную причину.
+  const started = await startPluginWithSoftTimeout(manager, plugin.id)
+  if (!started.started) {
+    if (started.pending) {
+      return {
+        success: true, enabled: true, capability: 'plugin',
+        output: `Плагин «${plugin.manifest.name}» включён и сейчас запускается (первая установка зависимостей может занять пару минут). Его тулы появятся в следующем сообщении — продолжи задачу без них или напомни о себе позже.`,
+      }
+    }
+    return fail(`Доступ разрешён, но плагин «${plugin.manifest.name}» не запустился: ${started.error ?? 'нет ответа процесса'}`)
+  }
+
+  const tools: ExtensionAccessTool[] = manager
+    .getActiveToolsForChat({ ...context, isIncognito: false })
+    .filter(tool => tool.pluginId === plugin.id)
+    .map(tool => ({
+      serverId: tool.pluginId,
+      serverName: plugin.manifest.name,
+      name: tool.name,
+      shortName: tool.shortName,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+      // У плагинов обратная политика, чем у MCP: подтверждение только у явно
+      // помеченных requiresApproval:true тулы.
+      requiresApproval: tool.requiresApproval === true,
+    }))
+  if (!tools.length) {
+    return {
+      success: true, enabled: true, capability: 'plugin',
+      output: `Плагин «${plugin.manifest.name}» включён и запущен. Он не зарегистрировал AI-тулов (работает через UI/команды/панели) — используй доступные команды или продолжи задачу.`,
+    }
+  }
+  return {
+    success: true, enabled: true, capability: 'plugin', tools,
+    output: `Плагин «${plugin.manifest.name}» включён и запущен. Добавлено тулов: ${tools.length} — используй их в текущем ране.`,
   }
 }

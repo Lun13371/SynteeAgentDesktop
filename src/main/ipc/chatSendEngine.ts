@@ -2860,7 +2860,7 @@ ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}
       const ALLOWED_ALWAYS = new Set([
         'update_todo', 'update_working_memory',
         'save_memory', 'recall_memory', 'ask_user',
-        'list_extensions', 'get_skill',
+        'list_extensions', 'get_skill', 'request_access',
       ])
       const allowed = new Set([...params.oneShotAllowedTools, ...ALLOWED_ALWAYS])
       sideToolSchemas = sideToolSchemas.filter(

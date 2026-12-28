@@ -96,11 +96,11 @@ export const REQUEST_ACCESS_SCHEMA = {
   type: 'function' as const,
   function: {
       name: 'request_access',
-      description: 'Ask the user to enable a disabled capability for this chat: browser_control (built-in browser tools), image_generation (generate_image), skill or mcp (an extension marked "ask" in list_extensions). If approved it becomes available in this run; if declined, continue without it.',
+      description: 'Ask the user to enable a disabled capability for this chat: browser_control (built-in browser tools), image_generation (generate_image), or an extension marked "ask" in list_extensions — skill (capability "skill" + id), MCP server (capability "mcp" + id), or plugin (capability "plugin" + id). Match capability to the entry prefix ([skill:ask]/[mcp:ask]/[plugin:ask]); never substitute a different kind. If approved it becomes available in this run; if declined, continue without it.',
     parameters: { type: 'object', properties: {
-      capability: enumeration(['browser_control', 'image_generation', 'skill', 'mcp'], 'Capability to enable.'),
+      capability: enumeration(['browser_control', 'image_generation', 'skill', 'mcp', 'plugin'], 'Capability to enable.'),
       reason: string('Short reason shown to the user.'),
-      id: string('Skill id/name or MCP server id from list_extensions. Required for capability skill and mcp.'),
+      id: string('Skill id/name, MCP server id or plugin id from list_extensions. Required for capability skill, mcp and plugin.'),
     }, required: ['capability'], additionalProperties: false },
   },
 }

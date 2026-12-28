@@ -70,7 +70,7 @@ For current information use search_web, then fetch_page for the source. Use sear
 /** Extensions — dropped when the extension tools are unavailable. */
 export function buildExtensionsBlock(): string {
   return `## Extensions
-Skills, MCP servers and plugins form a searchable catalogue: list_extensions({ query }) finds them, get_skill loads a skill. The summary shows counts, not names. Entries marked "ask" are switched off in settings and need request_access (capability "skill"/"mcp" + id) before use — ask only when the task really needs one. Need to install something? call list_extensions with scope="installation" — it returns the paths and record formats.`
+Skills, MCP servers and plugins form a searchable catalogue: list_extensions({ query }) finds them, get_skill loads a skill. The summary shows counts, not names. Entries marked "ask" are switched off in settings and need request_access with id + matching capability ("skill" for [skill:ask], "mcp" for [mcp:ask], "plugin" for [plugin:ask]) before use — approved MCP/plugin tools are added to the current run immediately. Ask only when the task really needs one. Need to install something? call list_extensions with scope="installation" — it returns the paths and record formats.`
 }
 
 /** Dots — dropped in read-only modes, where manage_dots is not exposed. */

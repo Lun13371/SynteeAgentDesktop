@@ -61,7 +61,7 @@ export interface BrowserOpResult {
   /** request_access: подтверждено ли включение. */
   enabled?: boolean
   /** request_access: capability that was enabled. */
-  capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp'
+  capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp' | 'plugin'
   /** request_access для mcp: тулы сервера, которые воркер добавляет в ран. */
   tools?: Array<Record<string, unknown>>
   /** screenshot: base64 PNG (без data:-префикса) для vision-модели. */
@@ -87,8 +87,8 @@ export interface BrowserOpPayload {
   amount?: number
   tabId?: string
   reason?: string
-  capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp'
-  /** request_access для skill/mcp: id расширения из list_extensions. */
+  capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp' | 'plugin'
+  /** request_access для skill/mcp/plugin: id расширения из list_extensions. */
   extensionId?: string
   ms?: number
   snapshotId?: string
@@ -787,10 +787,10 @@ class BrowserManagerImpl {
     // теперь обслуживает и image_generation: отдельный backend для диалога не нужен.
     if (p.action === 'request_access') {
       const requested = p.capability ?? 'browser_control'
-      // §extensions-access: skill/mcp обслуживает extensionAccess, браузер и
-      // картинки — прежний путь (тумблеры чата). Оба спрашивают пользователя
-      // через один AgentConfirmDialog.
-      if (requested === 'skill' || requested === 'mcp') {
+      // §extensions-access: skill/mcp/plugin обслуживает extensionAccess,
+      // браузер и картинки — прежний путь (тумблеры чата). Оба спрашивают
+      // пользователя через один AgentConfirmDialog.
+      if (requested === 'skill' || requested === 'mcp' || requested === 'plugin') {
         const access = await handleExtensionAccessRequest({
           win: this.getWin(),
           chatId,

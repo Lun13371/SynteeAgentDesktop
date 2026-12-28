@@ -26,7 +26,7 @@ type BrowserResult = {
   success: boolean
   error?: string
   enabled?: boolean
-  capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp'
+  capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp' | 'plugin'
   output?: string
   imageBase64?: string
   /** request_access для mcp: тулы сервера для добавления в текущий ран. */

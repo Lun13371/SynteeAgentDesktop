@@ -260,6 +260,10 @@ export class PluginManager {
 
   /** pluginId → запущенный процесс + агрегаты. */
   private running = new Map<string, RunningPlugin>()
+  /** Параллельный start() того же плагина (UI + request_access + autostart)
+   *  переиспользует один in-flight промис — иначе поднимались два процесса,
+   *  а тулы из этого чата могли остаться привязанными к первому. */
+  private starting = new Map<string, Promise<void>>()
   /** Последний ошибочный статус по pluginId (для UI, когда процесс умер). */
   private errors = new Map<string, string>()
   /** Кэш последнего скана (для getAll без перечитывания диска). */
@@ -541,7 +545,17 @@ export class PluginManager {
   }
 
   /** Запускает процесс плагина (по id из последнего скана). */
-  async start(pluginId: string): Promise<void> {
+  start(pluginId: string): Promise<void> {
+    if (this.running.has(pluginId)) return Promise.resolve()
+    const inFlight = this.starting.get(pluginId)
+    if (inFlight) return inFlight
+    const task = this.startInternal(pluginId)
+      .finally(() => { if (this.starting.get(pluginId) === task) this.starting.delete(pluginId) })
+    this.starting.set(pluginId, task)
+    return task
+  }
+
+  private async startInternal(pluginId: string): Promise<void> {
     if (this.running.has(pluginId)) return
     const plugin = this.lastScan.find(p => p.id === pluginId)
       ?? this.scan().find(p => p.id === pluginId)

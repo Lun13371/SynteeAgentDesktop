@@ -130,9 +130,10 @@ export function getToolSchemas(options: Partial<ToolSettings> & {
     // попросить её включить (browser_control / image_generation).
   ]
 
-  if (!browserMode || !imageMode) {
-    names.push('request_access')
-  }
+  // request_access нужен не только для браузера/картинок, но и для ask-скиллов,
+  // MCP и плагинов — держим его в тулсете всегда (разрешение на конкретный тул
+  // модель всё равно получает через подтверждение).
+  names.push('request_access')
   if (browserMode) {
     const researchOnly = planningMode || askMode
     names.push(...BROWSER_TOOL_SCHEMAS.map(schema => schema.function.name)
@@ -170,7 +171,7 @@ export function getToolSchemas(options: Partial<ToolSettings> & {
       ? BROWSER_TOOL_SCHEMAS.map(schema => schema.function.name)
         .filter(name => !browserResearchOnly || BROWSER_RESEARCH_TOOL_NAMES.has(name))
       : []),
-    ...(!browserMode || !imageMode ? ['request_access'] : []),
+    'request_access',
   ]
   const finalNames = [...new Set([
     ...names.filter(name => !name.startsWith('browser_') && name !== 'request_access'),

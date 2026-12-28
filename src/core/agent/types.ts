@@ -312,12 +312,12 @@ export interface AgentCallbacks {
     amount?: number
     tabId?: string
     reason?: string
-    /** request_access: браузер/картинки — тумблеры чата; skill/mcp — доступ к расширению. */
-    capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp'
-    /** request_access для skill/mcp: id из list_extensions. */
+    /** request_access: браузер/картинки — тумблеры чата; skill/mcp/plugin — доступ к расширению. */
+    capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp' | 'plugin'
+    /** request_access для skill/mcp/plugin: id из list_extensions. */
     extensionId?: string
     ms?: number
-  }) => Promise<{ success: boolean; output?: string; error?: string; enabled?: boolean; capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp'; imageBase64?: string; tools?: Array<Record<string, unknown>> }>
+  }) => Promise<{ success: boolean; output?: string; error?: string; enabled?: boolean; capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp' | 'plugin'; imageBase64?: string; tools?: Array<Record<string, unknown>> }>
 }
 
 export interface AgentSummaryDetails {
