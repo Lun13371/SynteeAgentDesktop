@@ -57,6 +57,7 @@ function resolveSubagentModelAssignment(
   assignments: Array<{ role: string; modelId: string; providerId: string }> | undefined,
   roleId: string,
   explicitModel?: string,
+  storeData?: Record<string, unknown>,
 ): { modelId: string; providerId: string } | undefined {
   const list = assignments ?? []
   const find = (role: string): { role: string; modelId: string; providerId: string } | undefined =>
@@ -65,10 +66,12 @@ function resolveSubagentModelAssignment(
   const roleSpecific = find(`subagent:${roleId}`)
   const generic = find('subagent')
   const main = find('main')
+  const modes = storeData?.modelAssignmentModes as Record<string, { mode?: string }> | undefined
 
-  // Уровень, задавший модель: role-specific > opts.model > generic > main.
-  // Пустой modelId = «не переопределять» (уровень пропускается).
-  const chosen = roleSpecific?.modelId
+  // Если авто-режим уже отрезолвил модель в modelAssignments (sync) — берём её.
+  // Если в modelAssignments лежит старая модель, а роль авто — доверяем sync при
+  // старте, но уважаем явный ручной override по конкретному типу суб-агента.
+  const chosen = roleSpecific?.modelId && modes?.[`subagent:${roleId}`]?.mode !== 'auto'
     ? roleSpecific
     : explicitModel
       ? { role: '', modelId: explicitModel, providerId: '' }
@@ -80,7 +83,6 @@ function resolveSubagentModelAssignment(
 
   if (!chosen) return undefined
 
-  // Провайдера берём у выбранного уровня; если пуст — наследуем generic/main.
   const providerId = chosen.providerId || generic?.providerId || main?.providerId || ''
   return { modelId: chosen.modelId, providerId }
 }
@@ -702,6 +704,7 @@ class AgentManager {
       opts.storeData.modelAssignments as Array<{ role: string; modelId: string; providerId: string }> | undefined,
       roleDef.id,
       opts.model,
+      opts.storeData,
     )
     const model = resolvedAssignment?.modelId || ''
 
@@ -715,7 +718,7 @@ class AgentManager {
       ...opts.storeData,
       chatApprovalAllowlist: this.store?.get('chatApprovalAllowlist', {}) ?? opts.storeData.chatApprovalAllowlist,
       modelAssignments: [
-        ...parentAssignments.filter(a => a.role !== 'subagent'),
+        ...parentAssignments.filter(a => a.role !== 'subagent' && a.role !== `subagent:${roleDef.id}`),
         ...(resolvedAssignment ? [{ role: 'subagent', ...resolvedAssignment }] : []),
       ],
     }

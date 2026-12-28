@@ -153,6 +153,11 @@ export interface Message {
    *  Используется ContextRing для показа кол-ва сжатий и сэкономленных токенов. */
   compactStats?: {
     removedCount: number; tokensBefore: number; tokensAfter: number; tokensSaved: number
+    /** Модель, реально сформировавшая резюме сжатия. */
+    modelId?: string
+    providerId?: string
+    /** true, если сжатие выполнено резервной моделью (не первичной ролью summary). */
+    isFallback?: boolean
     /** Сколько сообщений просмотрел анализ (лёгкая очистка). */
     scannedMessages?: number
     /** Разбивка очистки по видам: точные дубли / перечитывания / устаревшие. */

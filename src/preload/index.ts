@@ -129,6 +129,12 @@ const synteeAPI = {
     fetchProviderStatus: () => ipcRenderer.invoke('gateway:fetchProviderStatus'),
     // Доступен ли gateway (залогинен ли юзер).
     isAvailable: () => ipcRenderer.invoke('gateway:isAvailable') as Promise<boolean>,
+    getAssignmentModes: () => ipcRenderer.invoke('gateway:getAssignmentModes'),
+    setRoleAssignmentMode: (role: string, mode: 'auto' | 'manual', assignment?: unknown) =>
+      ipcRenderer.invoke('gateway:setRoleAssignmentMode', role, mode, assignment),
+    applyRecommendationsToAll: (includeManual = false) =>
+      ipcRenderer.invoke('gateway:applyRecommendationsToAll', includeManual),
+    getEffectiveAssignment: (role: string) => ipcRenderer.invoke('gateway:getEffectiveAssignment', role),
   },
 
   // Биллинг и лимиты (фаза 3)
@@ -983,6 +989,12 @@ const synteeAPI = {
     deleteCustom: (modelId: string, providerId: string) => ipcRenderer.invoke('models:deleteCustom', modelId, providerId),
     getAssignments: () => ipcRenderer.invoke('models:getAssignments'),
     setAssignment: (assignment: unknown) => ipcRenderer.invoke('models:setAssignment', assignment),
+    setAssignmentsBatch: (assignments: unknown[]) => ipcRenderer.invoke('models:setAssignmentsBatch', assignments),
+    onAssignmentsChanged: (cb: () => void) => {
+      const handler = () => cb()
+      ipcRenderer.on('models:assignmentsChanged', handler)
+      return () => { ipcRenderer.removeListener('models:assignmentsChanged', handler) }
+    },
     getParams: () => ipcRenderer.invoke('models:getParams'),
     setParams: (params: unknown) => ipcRenderer.invoke('models:setParams', params),
     getRecent: () => ipcRenderer.invoke('models:getRecent'),

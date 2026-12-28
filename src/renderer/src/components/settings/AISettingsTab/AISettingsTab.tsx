@@ -81,7 +81,7 @@ const ROLE_META: Record<
     filterCaps: ['embedding']
   },
   memory: { label: 'Память', desc: 'Экстракция фактов, исходов и графа памяти', icon: 'database' },
-  summary: { label: 'Суммаризация', desc: 'Авто-заголовки чатов', icon: 'fileText' }
+  summary: { label: 'Суммаризация и сжатие контекста', desc: 'Сжатие истории диалога, формирование резюме и авто-заголовки чатов', icon: 'fileText' }
 }
 
 const BUILTIN_PROVIDER_IDS = Object.keys(BUILTIN_PROVIDERS_META)
@@ -91,6 +91,9 @@ export default function AISettingsTab() {
   const [providers, setProviders] = useState<Provider[]>([])
   const [allModels, setAllModels] = useState<ModelMeta[]>([])
   const [assignments, setAssignments] = useState<ModelAssignment[]>([])
+  const [assignmentModes, setAssignmentModes] = useState<Record<string, { mode: 'auto' | 'manual' }>>({})
+  const [gatewayRecommendationsActive, setGatewayRecommendationsActive] = useState(false)
+  const gatewayConfigured = providers.some(p => p.type === 'syntee-gateway' && p.enabled) || gatewayRecommendationsActive
   const [subagentModelsOpen, setSubagentModelsOpen] = useState(false)
   const [params, setParams] = useState<ModelParams>({
     systemPrompt: '',
@@ -127,18 +130,21 @@ export default function AISettingsTab() {
 
   const load = async () => {
     try {
-      const [p, a, pm, imgS, models, codexState, orchRaw] = await Promise.all([
+      const [p, a, pm, imgS, models, codexState, orchRaw, modes] = await Promise.all([
         window.syntee.providers.getAll() as Promise<Provider[]>,
         window.syntee.models.getAssignments() as Promise<ModelAssignment[]>,
         window.syntee.models.getParams() as Promise<ModelParams>,
         window.syntee.image.getSettings(),
         window.syntee.models.getAll() as Promise<ModelMeta[]>,
         window.syntee.codex.status() as Promise<CodexAuthState>,
-        window.syntee.settings.get(ORCHESTRATION_DEFAULTS_KEY)
+        window.syntee.settings.get(ORCHESTRATION_DEFAULTS_KEY),
+        (window.syntee.gateway.getAssignmentModes?.() ?? Promise.resolve({})) as Promise<Record<string, { mode: 'auto' | 'manual' }>>
       ])
       setProviders(p)
       setAllModels(models)
       setAssignments(a)
+      setAssignmentModes(modes || {})
+      setGatewayRecommendationsActive(Object.values(modes || {}).some(m => m?.mode === 'auto'))
       setParams(pm)
       setCodexAuth(codexState)
       setOrchDefaults(normalizeOrchestrationDefaults(orchRaw))
@@ -155,6 +161,18 @@ export default function AISettingsTab() {
       void load()
     }, 0)
     return () => window.clearTimeout(timer)
+  }, [])
+
+  useEffect(() => {
+    const off = window.syntee.models.onAssignmentsChanged?.(() => {
+      void load()
+    })
+    const onSynced = () => { void load() }
+    window.addEventListener('syntee:gateway-assignments-synced', onSynced)
+    return () => {
+      off?.()
+      window.removeEventListener('syntee:gateway-assignments-synced', onSynced)
+    }
   }, [])
 
   /** Сохранить дефолты оркестрации (Settings → AI → Оркестрация).
@@ -254,10 +272,41 @@ export default function AISettingsTab() {
   const setAssignment = async (role: ModelRole, modelId: string, pid: string) => {
     const a: ModelAssignment = { role, modelId, providerId: pid }
     await window.syntee.models.setAssignment(a)
+    if (modelId) {
+      setAssignmentModes(prev => ({ ...prev, [role]: { mode: 'manual' } }))
+    }
     setAssignments((prev) => {
       const next = [...prev.filter((x) => x.role !== role), a]
       return next
     })
+  }
+
+  const setRoleAssignmentMode = async (role: ModelRole, mode: 'auto' | 'manual') => {
+    await window.syntee.gateway.setRoleAssignmentMode(role, mode)
+    const [nextAssignments, nextModes] = await Promise.all([
+      window.syntee.models.getAssignments() as Promise<ModelAssignment[]>,
+      window.syntee.gateway.getAssignmentModes() as Promise<Record<string, { mode: 'auto' | 'manual' }>>,
+    ])
+    setAssignments(nextAssignments)
+    setAssignmentModes(nextModes || {})
+    setGatewayRecommendationsActive(true)
+    window.syntee.chat.reloadClient().catch(() => {})
+  }
+
+  const applyGatewayRecommendationsToAll = async () => {
+    const gwRoles = ['main', 'fast', 'vision', 'memory', 'summary', 'subagent']
+    const nextModes = { ...assignmentModes }
+    for (const r of gwRoles) nextModes[r] = { mode: 'auto' }
+    await Promise.all(gwRoles.map(r => window.syntee.gateway.setRoleAssignmentMode(r, 'auto')))
+    setAssignmentModes(nextModes)
+    const [nextAssignments, freshModes] = await Promise.all([
+      window.syntee.models.getAssignments() as Promise<ModelAssignment[]>,
+      window.syntee.gateway.getAssignmentModes() as Promise<Record<string, { mode: 'auto' | 'manual' }>>,
+    ])
+    setAssignments(nextAssignments)
+    setAssignmentModes(freshModes || {})
+    setGatewayRecommendationsActive(true)
+    window.syntee.chat.reloadClient().catch(() => {})
   }
 
   const updateParams = async (patch: Partial<ModelParams>) => {
@@ -471,8 +520,26 @@ export default function AISettingsTab() {
       {tab === 'models' && (
         <div className="ai-assignments">
           <p className="ai-assignments-hint">
-            Назначьте модели для каждой роли. Модели берутся из настроенных провайдеров.
+            Выбирайте модели вручную или доверьте подбор рекомендациям Syntee Gateway с автоматическим резервом при сбоях.
           </p>
+          {gatewayConfigured && (
+            <div className="assignment-row" style={{ marginBottom: 12, alignItems: 'flex-start' }}>
+              <div className="assignment-info">
+                <AppIcon name="sparkles" size="sm" tone="accent" />
+                <div>
+                  <div className="assignment-label">Управление моделями через Syntee Gateway</div>
+                  <div className="assignment-desc">
+                    В режиме «Автоматически (Gateway)» модель роли выбирается по приоритетам из админки Gateway, с проверкой совместимости и переходом на резерв при сбоях. Если модель недоступна — используется следующая рекомендованная или основная.
+                  </div>
+                </div>
+              </div>
+              <div className="assignment-picker">
+                <button type="button" className="subagent-model-reset" onClick={() => { void applyGatewayRecommendationsToAll() }} title="Включить авто-режим Gateway для ролей main, fast, vision, memory, summary, subagent (ручные режимы переключаются тоже)">
+                  ✨ Применить рекомендации Gateway
+                </button>
+              </div>
+            </div>
+          )}
           <div className="ai-assignments-grid">
             {(Object.keys(ROLE_META) as BaseModelRole[]).map((role) => {
               const meta = ROLE_META[role]
@@ -504,10 +571,32 @@ export default function AISettingsTab() {
                           ? role
                           : undefined
                       }
-                      placeholder="Не выбрано"
+                      placeholder={assignmentModes[role]?.mode === 'auto' ? 'Автоматически (Gateway)' : 'Не выбрано'}
                       sharedModels={allModels}
                       sharedProviders={providers}
                     />
+                    {gatewayConfigured && (
+                      <div className="ai-role-mode-bar" style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 5, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className={`subagent-model-reset${assignmentModes[role]?.mode === 'auto' ? ' ai-role-mode-btn--active' : ''}`}
+                          style={assignmentModes[role]?.mode === 'auto'
+                            ? { borderColor: 'var(--accent-primary, #6c6cff)', color: 'var(--accent-primary, #6c6cff)', opacity: 1 }
+                            : { opacity: 0.8 }}
+                          onClick={() => { void setRoleAssignmentMode(role, assignmentModes[role]?.mode === 'auto' ? 'manual' : 'auto') }}
+                          title={assignmentModes[role]?.mode === 'auto'
+                            ? 'Роль управляется Gateway: нажмите, чтобы закрепить текущую модель вручную'
+                            : 'Нажмите, чтобы Gateway подбирал модель для этой роли автоматически по своим приоритетам'}
+                        >
+                          {assignmentModes[role]?.mode === 'auto' ? '✨ Автоматически (Gateway)' : '🔒 Вручную'}
+                        </button>
+                        {assignmentModes[role]?.mode === 'auto' && current?.modelId && (
+                          <span className="assignment-desc" style={{ fontSize: 11, margin: 0 }}>
+                            · {current.modelId}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                   {role === 'subagent' && (
                     <div className="subagent-inline-settings">

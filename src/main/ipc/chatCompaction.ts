@@ -45,6 +45,7 @@ export function createCompactDivider(chatId: string, opts: {
    * (showCompactResult), не ломая при этом границу live-истории.
    */
   modeArgs?: string
+  compactModel?: { modelId: string; providerId?: string; isFallback?: boolean }
 }): Message {
   const tokensSaved = Math.max(0, opts.tokensBefore - opts.tokensAfter)
   const modeSuffix = opts.modeLabel ? ` (${opts.modeLabel})` : ''
@@ -63,6 +64,7 @@ export function createCompactDivider(chatId: string, opts: {
       tokensBefore: opts.tokensBefore,
       tokensAfter: opts.tokensAfter,
       tokensSaved,
+      ...(opts.compactModel ? { modelId: opts.compactModel.modelId, providerId: opts.compactModel.providerId, isFallback: opts.compactModel.isFallback } : {}),
     },
     ...(opts.boundaryAt != null ? { compactBoundaryAt: opts.boundaryAt } : {}),
   }

@@ -576,6 +576,8 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   // было целиком (раньше фильтр по currentChatId терял начало стрима).
   // В state — текст только для текущего чата (для рендера).
   const [compactingSummary, setCompactingSummary] = useState('')
+  const [compactingModel, setCompactingModel] = useState<{ modelId: string; isFallback?: boolean } | null>(null)
+  const compactingModelsRef = useRef<Map<string, { modelId: string; isFallback?: boolean }>>(new Map())
   const compactingSummariesRef = useRef<Map<string, string>>(new Map())
   useEffect(() => {
     const api = window.syntee?.chat as unknown as {
@@ -901,12 +903,17 @@ const chatId = compactingCurrentChatIdRef.current
       setCompactingSummary(chatId ? compactingSummariesRef.current.get(chatId) ?? '' : '')
     }
     const off = window.syntee.on('chat:compact-stream', (data: unknown) => {
-      const d = data as { chatId: string; chunk?: string; start?: boolean }
-      // Без фильтра по currentChatId: стрим может идти в чат, который
-      // пользователь сейчас не открыл — копим в Map, чтобы при возврате
-      // резюме показалось целиком.
+      const d = data as { chatId: string; chunk?: string; start?: boolean; modelId?: string; isFallback?: boolean }
       if (d.start) {
         compactingSummariesRef.current.delete(d.chatId)
+        if (d.modelId) {
+          const m = { modelId: d.modelId, isFallback: d.isFallback }
+          compactingModelsRef.current.set(d.chatId, m)
+          if (d.chatId === currentChatId) setCompactingModel(m)
+        } else {
+          compactingModelsRef.current.delete(d.chatId)
+          if (d.chatId === currentChatId) setCompactingModel(null)
+        }
         if (d.chatId === currentChatId) {
           if (frame) cancelAnimationFrame(frame)
           frame = 0
@@ -926,6 +933,7 @@ const chatId = compactingCurrentChatIdRef.current
   // Смена чата — показываем накопленное резюме сжимаемого чата (если
   // вернулись в него), иначе пусто. Сама Map чистится по завершении /compact.
   useEffect(() => {     setCompactingSummary(currentChatId ? compactingSummariesRef.current.get(currentChatId) ?? '' : '') }, [currentChatId])
+  useEffect(() => { setCompactingModel(currentChatId ? compactingModelsRef.current.get(currentChatId) ?? null : null) }, [currentChatId])
 
   // Смена чата — очищаем множество анимированных id, чтобы сообщения нового
   // чата анимировались при появлении (как при полном перемонте раньше).
@@ -3060,11 +3068,12 @@ const chatId = compactingCurrentChatIdRef.current
         isPinned: 0,
         slashCommand: { name: 'compact', args: 'pending' },
         compactLiveSummary: compactingSummary,
+        ...(compactingModel ? { compactLiveModel: compactingModel } : {}),
       } as Message & { compactLiveSummary?: string }]
     }
     return result
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages, showLiveBubble, liveMsgId, isManualCompactingHere, planningMode, compactingSummary])
+  }, [messages, showLiveBubble, liveMsgId, isManualCompactingHere, planningMode, compactingSummary, compactingModel])
 
   // getItemKey: привязываем кэш высот к message.id (не к индексу позиции) —
   // иначе при замене массива (compact вставляет divider, окно сдвигается на 1)

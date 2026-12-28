@@ -99,6 +99,10 @@ declare const synteeAPI: {
     gateway: {
         fetchModels: () => Promise<any>;
         fetchModelStatus: () => Promise<any>;
+        getAssignmentModes: () => Promise<any>;
+        setRoleAssignmentMode: (role: string, mode: 'auto' | 'manual', assignment?: unknown) => Promise<any>;
+        applyRecommendationsToAll: (includeManual?: boolean) => Promise<any>;
+        getEffectiveAssignment: (role: string) => Promise<any>;
         fetchProviderStatus: () => Promise<any>;
         isAvailable: () => Promise<boolean>;
     };
@@ -867,6 +871,8 @@ declare const synteeAPI: {
         deleteCustom: (modelId: string, providerId: string) => Promise<any>;
         getAssignments: () => Promise<any>;
         setAssignment: (assignment: unknown) => Promise<any>;
+        setAssignmentsBatch: (assignments: unknown[]) => Promise<any>;
+        onAssignmentsChanged: (cb: () => void) => () => Electron.IpcRenderer;
         getParams: () => Promise<any>;
         setParams: (params: unknown) => Promise<any>;
         getRecent: () => Promise<any>;

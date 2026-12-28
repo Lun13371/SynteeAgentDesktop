@@ -25,6 +25,7 @@
 import { app } from 'electron'
 import type Store from 'electron-store'
 import { DEFAULT_SETTINGS } from '../../shared/constants'
+import { resolveRoleInStoreData } from '../../core/ai/roleModelResolver'
 import type { Message } from '../../shared/types'
 import { getChatModel } from '../../core/db'
 import { filterContextHistory } from '../../core/db/contextControls'
@@ -54,7 +55,7 @@ const CONTEXT_STORE_KEYS = [
   'projectPermissions', 'chatApprovalAllowlist', 'integrations',
   'voiceId', 'embeddingModel',
   'imageProviderId', 'imageModelId', 'imageDefaultSize', 'imageDefaultQuality',
-  'contextSettings',
+  'contextSettings', 'modelAssignmentModes', 'gatewayRecommendations',
 ] as const
 
 export function readContextStore(store: Store): Record<string, unknown> {
@@ -74,8 +75,7 @@ export function resolveChatModel(
   const chatModel = (() => {
     try { return getChatModel(chatId) } catch { return null }
   })()
-  const main = (storeData.modelAssignments as Array<{ role: string; modelId: string; providerId: string }> | undefined)
-    ?.find(a => a.role === 'main')
+  const main = resolveRoleInStoreData(storeData, 'main')
   const modelId = chatModel?.modelId
     || main?.modelId
     || (storeData.mainModel as string | undefined)

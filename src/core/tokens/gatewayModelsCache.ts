@@ -22,7 +22,28 @@ import type { ModelMeta } from '../../shared/types'
 /** providerId виртуального провайдера Syntee-Gateway. */
 export const GATEWAY_PROVIDER_ID = 'syntee-gateway'
 
+export interface RawGatewayModelMeta {
+  id: string
+  modality?: string
+  supports_tools?: boolean
+  supports_vision?: boolean
+  supports_streaming?: boolean
+  max_tokens?: number
+  input_modalities?: string[] | null
+  output_modalities?: string[] | null
+  status?: string
+}
+
 let gatewayModelsCache: ModelMeta[] = []
+let gatewayRawModelsCache: RawGatewayModelMeta[] = []
+
+export function setGatewayRawModelsCache(models: RawGatewayModelMeta[]): void {
+  gatewayRawModelsCache = models
+}
+
+export function getGatewayRawModelsCache(): RawGatewayModelMeta[] {
+  return gatewayRawModelsCache
+}
 
 export function setGatewayModelsCache(models: ModelMeta[]): void {
   gatewayModelsCache = models

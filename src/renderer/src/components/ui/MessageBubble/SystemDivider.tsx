@@ -248,6 +248,25 @@ export function SystemDivider({ message, isRewind, isCompact, isCompacting, time
         <span className="message-system-divider__text">
           {isCompacting && liveSummary ? 'AI пишет резюме контекста…' : message.content}
         </span>
+        {(isCompacting
+          ? (message as Message & { compactLiveModel?: { modelId?: string } }).compactLiveModel?.modelId
+          : message.compactStats?.modelId) && (
+          <span
+            className="message-system-divider__model opacity-80 text-[11px] font-normal ml-1.5"
+            title={(isCompacting
+              ? (message as Message & { compactLiveModel?: { isFallback?: boolean } }).compactLiveModel?.isFallback
+              : message.compactStats?.isFallback)
+              ? 'Использована резервная модель'
+              : 'Модель, выполнившая сжатие контекста'}
+          >
+            · {isCompacting
+              ? (message as Message & { compactLiveModel?: { modelId?: string } }).compactLiveModel?.modelId
+              : message.compactStats?.modelId}
+            {(isCompacting
+              ? (message as Message & { compactLiveModel?: { isFallback?: boolean } }).compactLiveModel?.isFallback
+              : message.compactStats?.isFallback) ? ' (резерв)' : ''}
+          </span>
+        )}
         {isCompacting && liveSummary && (
           <span className="message-system-divider__stats" title="Символов в резюме">
             {fmtChars(liveSummary.length)} симв
@@ -348,6 +367,12 @@ export function SystemDivider({ message, isRewind, isCompact, isCompacting, time
           <div className="message-system-divider__summary-head">
             <AppIcon name="layers" size="xs" tone="accent" animation="spin" />
             <span>AI пишет резюме контекста</span>
+            {(message as Message & { compactLiveModel?: { modelId?: string; isFallback?: boolean } }).compactLiveModel?.modelId && (
+              <span className="text-[11px] font-normal text-text-muted ml-1">
+                · {(message as Message & { compactLiveModel?: { modelId?: string } }).compactLiveModel?.modelId}
+                {(message as Message & { compactLiveModel?: { isFallback?: boolean } }).compactLiveModel?.isFallback ? ' (резерв)' : ''}
+              </span>
+            )}
           </div>
           <div ref={liveContentRef} className="message-system-divider__summary-content message-system-divider__summary-content--streaming selectable">
             <ReactMarkdown remarkPlugins={[remarkGfm]}>

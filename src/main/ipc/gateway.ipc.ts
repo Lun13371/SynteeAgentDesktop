@@ -9,7 +9,8 @@
  * All requests run from the main process with JWT bearer auth (auto-refresh
  * on 401). The renderer never sees the token — it goes through IPC.
  */
-import { ipcMain } from 'electron'
+import { ipcMain, BrowserWindow } from 'electron'
+import type Store from 'electron-store'
 import {
   getGatewayAuthToken,
   forceRefreshGatewayToken,
@@ -17,8 +18,18 @@ import {
   GatewayAuthError,
 } from '../services/gatewayClient'
 import { hasTokens } from '../services/tokenStore'
-import { setGatewayModelsCache, GATEWAY_PROVIDER_ID } from '../../core/tokens/gatewayModelsCache'
-import type { ModelMeta } from '../../shared/types'
+import { setGatewayModelsCache, setGatewayRawModelsCache, GATEWAY_PROVIDER_ID } from '../../core/tokens/gatewayModelsCache'
+import { setGatewayRecommendationsCache } from '../../core/tokens/gatewayRecommendationsCache'
+import type { ModelAssignment, ModelMeta } from '../../shared/types'
+import type { GatewayRecommendationsPayload } from '../../shared/gatewayRecommendations'
+import {
+  enableRoleAutoMode,
+  getRoleAssignmentModes,
+  isGatewayModelCoolingDown,
+  resolveEffectiveRoleModel,
+  setRoleManualMode,
+  syncAutoAssignmentsWithGateway,
+} from '../services/modelRecommendationSync'
 
 export interface GatewayModel {
   id: string
@@ -58,6 +69,7 @@ export interface GatewayModel {
 export interface GatewayModelsResponse {
   object: string
   data: GatewayModel[]
+  recommendations?: GatewayRecommendationsPayload
 }
 
 export interface UptimeBucket {
@@ -230,9 +242,16 @@ export interface FetchModelsResult {
   /** non-null, если запрос упал — рендерер показывает ошибку, но может
    *  использовать models (stale-кэш) вместо пустого списка. */
   error: string | null
+  recommendations?: GatewayRecommendationsPayload | null
 }
 
-export function registerGatewayIPC(): void {
+function notifyAssignmentsChanged(): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send('models:assignmentsChanged')
+  }
+}
+
+export function registerGatewayIPC(store?: Store): void {
   ipcMain.handle('gateway:fetchModels', async (): Promise<FetchModelsResult> => {
     // Контракт: при транзиентных сбоях (таймаут/сеть) НЕ reject'им —
     // возвращаем последний закэшированный список + error. Это убирает спам
@@ -248,13 +267,70 @@ export function registerGatewayIPC(): void {
       const models = data.data ?? []
       gatewayRawModelsCache = models
       setGatewayModelsCache(models.map(toModelMeta))
-      return { models, error: null }
+      setGatewayRawModelsCache(models)
+      const recommendations = data.recommendations && typeof data.recommendations === 'object'
+        ? data.recommendations
+        : null
+      if (recommendations) {
+        setGatewayRecommendationsCache(recommendations)
+        if (store) {
+          const changed = syncAutoAssignmentsWithGateway(store, recommendations)
+          if (changed) notifyAssignmentsChanged()
+        }
+      }
+      return { models, error: null, recommendations }
     } catch (e) {
       if (e instanceof GatewayAuthError) throw e
       const msg = e instanceof Error ? e.message : String(e)
       return { models: gatewayRawModelsCache, error: msg }
     }
   })
+
+  ipcMain.handle('gateway:getAssignmentModes', () => {
+    return store ? getRoleAssignmentModes(store) : {}
+  })
+
+  ipcMain.handle('gateway:setRoleAssignmentMode', (_e, role: string, mode: 'auto' | 'manual', assignment?: ModelAssignment) => {
+    if (!store || typeof role !== 'string' || !role) return { ok: false, error: 'Invalid role' }
+    if (mode === 'auto') {
+      const next = enableRoleAutoMode(store, role)
+      notifyAssignmentsChanged()
+      return { ok: true, assignment: next }
+    }
+    // При переходе auto → manual закрепляем ту модель, которая СЕЙЧАС разрешена
+    // в авто-режиме (modelAssignments могла не синхронизироваться, если список
+    // совпадал при последнем fetchModels).
+    let pinned = assignment
+    if (!pinned?.modelId) {
+      const eff = resolveEffectiveRoleModel(store, role)
+      if (eff.modelId) pinned = { role: role as ModelAssignment['role'], modelId: eff.modelId, providerId: eff.providerId }
+    }
+    const next = setRoleManualMode(store, role, pinned)
+    notifyAssignmentsChanged()
+    return { ok: true, assignment: next }
+  })
+
+  ipcMain.handle('gateway:applyRecommendationsToAll', (_e, includeManual = false) => {
+    if (!store) return { ok: false, changed: false }
+    if (includeManual) {
+      const modes = getRoleAssignmentModes(store)
+      const next = { ...modes }
+      for (const role of ['main', 'fast', 'vision', 'memory', 'summary', 'subagent', 'video', 'audio']) {
+        if (next[role]?.mode !== 'manual') next[role] = { mode: 'auto' }
+      }
+      store.set('modelAssignmentModes', next)
+    }
+    const changed = syncAutoAssignmentsWithGateway(store)
+    notifyAssignmentsChanged()
+    return { ok: true, changed }
+  })
+
+  ipcMain.handle('gateway:getEffectiveAssignment', (_e, role: string) => {
+    if (!store) return null
+    return resolveEffectiveRoleModel(store, role)
+  })
+
+  ipcMain.handle('gateway:isModelCoolingDown', (_e, modelId: string) => isGatewayModelCoolingDown(String(modelId || '')))
 
   ipcMain.handle('gateway:fetchModelStatus', async (): Promise<ModelStatusBuckets[]> => {
     try {

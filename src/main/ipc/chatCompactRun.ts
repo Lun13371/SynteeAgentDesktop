@@ -179,9 +179,11 @@ export async function runChatCompact(opts: ChatCompactOptions): Promise<ChatComp
     emitRunStatus(win, chatId, 'compacting')
     emitOperationState(win, operation, true)
 
+    let usedCompactModel: CompactModelInfo | undefined
     const summaryFn = createSummaryFn({
       store, chatId, win, operation,
       sender: isAuto ? null : opts.sender ?? null,
+      onModelUsed: info => { usedCompactModel = info },
     })
 
     // forceCompress=true — форсируем сжатие даже если порог токенов
@@ -291,6 +293,7 @@ export async function runChatCompact(opts: ChatCompactOptions): Promise<ChatComp
       createdAt: chatFeedTailAt(chatId),
       modeLabel: isAuto ? 'авто' : (focus ? `${compactMode} + фокус` : compactMode),
       modeArgs: isAuto ? 'smart' : '',
+      ...(usedCompactModel ? { compactModel: usedCompactModel } : {}),
     })
 
     setCompactPhase(win, operation, 'saving')
@@ -489,16 +492,19 @@ function describeSkip(reason: string): string {
  * модель успевала описать архитектуру, но не дописывала незавершённые
  * задачи — и агент терял контекст того, что надо доделать.
  */
+export interface CompactModelInfo { modelId: string; providerId?: string; isFallback?: boolean }
+
 function createSummaryFn(ctx: {
   store: Store
   chatId: string
   win: BrowserWindow | null
   operation: ReturnType<typeof createCompactOperation>
   sender: WebContents | null
+  onModelUsed?: (info: CompactModelInfo) => void
 }): (systemPrompt: string, userContent: string) => Promise<string> {
-  const { store, chatId, win, operation, sender } = ctx
+  const { store, chatId, win, operation, sender, onModelUsed } = ctx
 
-  const streamOnce = async (role: 'summary' | 'main', systemPrompt: string, userContent: string): Promise<string> => {
+  const streamOnce = async (role: 'summary' | 'main', isFallback: boolean, systemPrompt: string, userContent: string): Promise<string> => {
     const aiClient = new AIClient(store, { chatId, source: 'compaction' })
     let text = ''
     let completed = false
@@ -508,16 +514,19 @@ function createSummaryFn(ctx: {
       [{ role: 'user', content: userContent }],
       {
         onToken: (t: string) => {
-          // Отмена уже запрошена: операция покинута (слот освобождён), и
-          // поздние токены покинутого стрима не должны ни слать чанки в
-          // индикатор, ни эмитить active:true с уже закрытым runId.
           if (operation.controller.signal.aborted) return
           if (!started) {
             started = true
-            // Реальная фаза: первый токен резюме — суммаризатор работает.
             setCompactPhase(win, operation, 'summarizing')
+            const used = aiClient.getLastUsedModelForRole(role)
+            const info: CompactModelInfo = {
+              modelId: used?.modelId || '',
+              providerId: used?.providerId,
+              isFallback: isFallback || aiClient.wasLastRoleModelFallback(role),
+            }
+            if (info.modelId) onModelUsed?.(info)
             if (sender && !sender.isDestroyed()) {
-              sender.send(IPC_EVENTS.CHAT_COMPACT_STREAM, { chatId, start: true })
+              sender.send(IPC_EVENTS.CHAT_COMPACT_STREAM, { chatId, start: true, modelId: info.modelId, isFallback: info.isFallback })
             }
           }
           text += t
@@ -532,7 +541,6 @@ function createSummaryFn(ctx: {
       systemPrompt,
       operation.controller.signal,
     )
-    // AIClient при abort тоже зовёт onDone('') — поэтому сначала отмена.
     if (operation.controller.signal.aborted) throw new CompactAbortedError()
     if (streamError) throw streamError
     if (!completed) throw new Error('summary stream ended without completion')
@@ -542,12 +550,11 @@ function createSummaryFn(ctx: {
 
   return async (systemPrompt: string, userContent: string): Promise<string> => {
     try {
-      return await streamOnce('summary', systemPrompt, userContent)
+      return await streamOnce('summary', false, systemPrompt, userContent)
     } catch (e) {
       if (isCompactAbortError(e)) throw e
-      // Summary-модель не сработала — fallback на main (модель чата).
       log('[chat:compact] summary model failed chatId=%s: %s — fallback to main', chatId, (e as Error).message)
-      return await streamOnce('main', systemPrompt, userContent)
+      return await streamOnce('main', true, systemPrompt, userContent)
     }
   }
 }
