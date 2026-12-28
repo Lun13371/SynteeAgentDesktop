@@ -124,20 +124,34 @@ test('compactToolResultForHistory: JSON-страница остаётся вал
 
 test('legacy truncateToolResultForAi: явный recallAvailable управляет поведением', () => {
   const big = 'L'.repeat(20_000)
-  const legacy = truncateToolResultForAi(big, 'run_command', { toolTruncEnabled: true, toolMaxChars: 6000 })
+  const legacy = truncateToolResultForAi(big, 'execute_code', { toolTruncEnabled: true, toolMaxChars: 6000 })
   assert.equal(legacy.truncated, true)
   assert.ok(legacy.text.length <= 6000)
 
-  const noRecall = truncateToolResultForAi(big, 'run_command', {
+  const noRecall = truncateToolResultForAi(big, 'execute_code', {
     toolTruncEnabled: true, toolMaxChars: 6000, recallAvailable: false,
   })
   assert.equal(noRecall.text, big)
   assert.equal(noRecall.truncated, false)
 
-  const compact = truncateToolResultForAi(big, 'run_command', {
+  const compact = truncateToolResultForAi(big, 'execute_code', {
     toolTruncEnabled: true, toolMaxChars: 6000, recallAvailable: true, args: { command: 'x' },
   })
   assert.equal(compact.truncated, true)
   assert.ok(compact.text.length < big.length)
   assert.match(compact.text, /recall|truncated/)
+})
+
+test('run_command: общий потолок toolMaxChars больше не режет середину вывода', () => {
+  const middle = 'MIDDLE_MARKER'.repeat(2000)
+  const text = `[exit: 0]\nHEAD\n${middle}\nTAIL`
+  for (const opts of [
+    { toolTruncEnabled: true, toolMaxChars: 6000 },
+    { toolTruncEnabled: true, toolMaxChars: 6000, recallAvailable: true },
+    { toolTruncEnabled: true, toolMaxChars: 6000, recallAvailable: false },
+  ]) {
+    const out = truncateToolResultForAi(text, 'run_command', opts)
+    assert.equal(out.text, text)
+    assert.equal(out.truncated, false)
+  }
 })

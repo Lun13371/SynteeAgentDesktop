@@ -670,7 +670,10 @@ export class Janitor {
     const frozen = (idx: number, kind: JanitorActionKind): boolean =>
       kind === 'summarize_stale' ? idx >= boundary : idx >= softBoundary
     const protectedResult = (idx: number): boolean => isProtectedResult(messages[idx])
-    const summarized = (idx: number): boolean => !!messages[idx].janitorCollapsed || contentOf(idx).startsWith(JANITOR_MARKER)
+    // Уже проецируемые результаты со ссылкой [recall:id] повторно не сворачиваем —
+    // ссылка должна продолжать вести на полный оригинал, а не на сокращение.
+    const summarized = (idx: number): boolean =>
+      !!messages[idx].janitorCollapsed || contentOf(idx).startsWith(JANITOR_MARKER) || contentOf(idx).includes('[recall:')
     const required = new Set<number>()
     const skippable = (idx: number, kind: JanitorActionKind): boolean => frozen(idx, kind) || summarized(idx) || protectedResult(idx)
       || this.anchors.has(messages[idx]) || required.has(idx)
@@ -935,13 +938,15 @@ export class Janitor {
     return this.archive.get(archiveId)?.originalMessages ?? null
   }
 
-  recallPage(archiveId: string, offset = 0, limit = 4000): string | null {
+  recallPage(archiveId: string, offset = 0, limit = 24000, maxChars = 120000): string | null {
     const original = this.recall(archiveId)
     if (!original) return null
     const text = original.map(message => typeof message.content === 'string' ? message.content : JSON.stringify(message.content)).join('\n')
     let start = Number.isFinite(offset) ? Math.min(text.length, Math.max(0, Math.floor(offset))) : 0
     if (splitsSurrogatePair(text, start)) start--
-    const count = Number.isFinite(limit) ? Math.max(1, Math.min(8000, Math.floor(limit))) : 4000
+    const cap = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : 120000
+    const defaultCount = Math.min(24000, cap)
+    const count = Number.isFinite(limit) ? Math.max(1, Math.min(cap, Math.floor(limit))) : defaultCount
     let end = Math.min(text.length, start + count)
     // Continuation offsets must not split a UTF-16 surrogate pair.
     if (splitsSurrogatePair(text, end)) {
@@ -1109,9 +1114,14 @@ export class Janitor {
 
   /** Reapply committed summaries when a new worker reconstructs raw DB history. */
   restoreSummaries(messages: ChatMessage[]): number {
-    if (!this.settings.enabled || !this.settings.janitorEnabled || !this.archive.size) return 0
+    // Архив проекций (active context) работает независимо от janitorEnabled:
+    // результат уже сохранён с оригиналом, разворачивать его обратно на 80k — ошибка.
+    if (this.settings.enabled === false || !this.archive.size) return 0
+    const janitorOn = this.settings.janitorEnabled !== false
     const boundary = computeTailBoundary(messages, Math.max(1, this.settings.janitorTailSteps ?? 10))
-    if (boundary === 0) return 0
+    // При boundary === 0 короткий хвост закрыт только для обычных свёрток
+    // Janitor; явные проекции (projected === true) применяются всегда — их
+    // сделал сам активный контекст, и разворачивать их обратно нельзя.
     const byCall = new Map<string, JanitorArchiveEntry[]>()
     for (const entry of this.archive.values()) {
       // Only unambiguous one-original records are restored in place. Multi-original
@@ -1128,10 +1138,17 @@ export class Janitor {
     for (let i = 0; i < messages.length; i++) {
       const message = messages[i]
       if (message?.role !== 'tool' || !message.tool_call_id || typeof message.content !== 'string'
-        || isProtectedResult(message) || this.anchors.has(message)
+        || this.anchors.has(message)
         || message.content.startsWith(JANITOR_MARKER) || message.content.includes('[recall:')) continue
-      const entry = byCall.get(message.tool_call_id)?.find(candidate => {
-        if (i >= boundary && candidate.projected !== true) return false
+      const candidatesForCall = byCall.get(message.tool_call_id)
+      if (!candidatesForCall?.length) continue
+      const hasProjected = candidatesForCall.some(c => c.projected === true)
+      // Явные проекции активного контекста (command output / read reuse) можно
+      // восстанавливать и при janitorProtected (ошибки команд) и внутри tail.
+      if (isProtectedResult(message) && !(janitorOn && hasProjected)) continue
+      if (!janitorOn && !hasProjected) continue
+      const entry = candidatesForCall.find(candidate => {
+        if (candidate.projected !== true && (!janitorOn || boundary === 0 || i >= boundary)) return false
         const original = candidate.originalMessages[0]
         return original.role === message.role && original.content === message.content
           && (original.name ?? '') === (message.name ?? '')

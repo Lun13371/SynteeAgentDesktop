@@ -39,10 +39,27 @@ function loadAgent(stubs) {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
     fileName: file,
   })
+  const loadPureTs = (rel) => {
+    const target = path.resolve(path.dirname(file), rel)
+    const { outputText: out } = ts.transpileModule(fs.readFileSync(target, 'utf8'), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+      fileName: target,
+    })
+    const m = { exports: {} }
+    const req = name => {
+      if (!name.startsWith('.')) return require(name)
+      const rel = path.relative(path.dirname(file), path.resolve(path.dirname(target), name))
+      return loadPureTs(rel.endsWith('.ts') ? rel : `${rel}.ts`)
+    }
+    new Function('exports', 'require', 'module', out)(m.exports, req, m)
+    return m.exports
+  }
   vm.runInNewContext(outputText, {
     module,
     exports: module.exports,
-    require: name => Object.hasOwn(stubs, name) ? stubs[name] : require(name),
+    require: name => Object.hasOwn(stubs, name) ? stubs[name]
+      : name === '../context/commandOutputPolicy' ? loadPureTs('../context/commandOutputPolicy.ts')
+      : require(name),
     console: { log: () => {}, warn: () => {}, error: () => {} },
     AbortController, AbortSignal, setTimeout, clearTimeout, setInterval, clearInterval,
     process, Buffer, Promise, Date, Math, JSON, Map, Set, Number, String, Array, Object, RegExp, Error,

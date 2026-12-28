@@ -13,7 +13,7 @@ const source = readFileSync(commandFile, 'utf8')
 const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
 const bindings = {}
 new Function('require', 'exports', js)(
-  name => name === './_shared' ? { smartTrimOutput: text => text } : require(name),
+  name => name === './_shared' ? { stripAnsi: text => String(text).replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '') } : require(name),
   bindings,
 )
 const { runCommand, DEFAULT_COMMAND_TIMEOUT_SEC } = bindings

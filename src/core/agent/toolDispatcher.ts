@@ -326,7 +326,10 @@ export class ToolDispatcher {
           cmd, effectiveCwd, resolvedArgs.shell as string | undefined, timeoutSec,
           // Отмена конкретного вызова (кнопка «Остановить» в карточке тула) —
           // сигнал приходит из Agent.executeTool, он же несёт chat-level abort.
-          { signal },
+          // maxOutputChars: 0 — без необратимой обрезки в самом тула: объёмом
+          // выдачи управляет адаптивный бюджет контекста (ActiveContext),
+          // полный оригинал сохраняется в recall-архиве.
+          { signal, maxOutputChars: 0 },
         )
         if (cmdResult.cwd) {
           this.lastShellCwd = cmdResult.cwd

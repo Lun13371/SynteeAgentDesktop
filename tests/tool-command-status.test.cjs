@@ -13,7 +13,7 @@ const source = readFileSync(commandFile, 'utf8')
 const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
 const bindings = {}
 new Function('require', 'exports', js)(
-  name => name === './_shared' ? { execAsync: promisify(exec), smartTrimOutput: text => text } : require(name),
+  name => name === './_shared' ? { execAsync: promisify(exec), stripAnsi: text => String(text).replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '') } : require(name),
   bindings,
 )
 const { runCommand } = bindings
@@ -59,6 +59,14 @@ if (process.platform === 'win32') {
     assert.equal(res.success, true, res.output)
     assert.match(res.output, /test warning/)
     assert.ok(!res.output.includes('<Objs'), res.output)
+  })
+
+  test('run_command keeps the middle of large output intact (no 800+2000 head/tail cut)', async () => {
+    const cwd = realpathSync(resolve(__dirname, '..'))
+    const res = await runCommand(`node -e "process.stdout.write('P'.repeat(15000) + 'MIDDLE_ANCHOR' + 'T'.repeat(15000))"`, cwd, process.platform === 'win32' ? 'powershell' : 'bash', 20)
+    assert.equal(res.success, true, res.output)
+    assert.ok(res.output.includes('MIDDLE_ANCHOR'), 'middle of 30KB output must survive runCommand')
+    assert.ok(res.output.length > 30_000)
   })
 
   test('powershell: a literal CLIXML mention in output is not rewritten', async () => {

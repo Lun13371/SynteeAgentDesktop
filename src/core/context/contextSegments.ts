@@ -122,6 +122,8 @@ function sameOriginalBinding(a: ChatMessage | undefined, b: ChatMessage): boolea
 function isReadySegment(message: ChatMessage): boolean {
   if (message.janitorCollapsed) return true
   const content = typeof message.content === 'string' ? message.content : ''
+  // Сообщение, уже ссылающееся на архив (`[recall:...]`), повторно не сворачиваем:
+  // иначе новая архивная запись сохранила бы сокращение вместо полного оригинала.
   return content.startsWith(JANITOR_MARKER) || content.includes('[recall:')
 }
 
@@ -422,6 +424,53 @@ export function prepareSegments(
  * переполнен/недоступен или summary не даёт выгоды. До проверки всех
  * условий архив не изменяется.
  */
+/**
+ * Архивация полного оригинала для recall (в т.ч. больших команд, ошибок и логов),
+ * даже когда `janitorEnabled === false`. Модель должна получить честную ссылку
+ * на уже сохранённый оригинал, а не мнимый `[recall:id]` в пустоту.
+ *
+ * Возвращает готовый текст summary с уникальным `[recall:id]` или undefined,
+ * если архив переполнен/недоступен (тогда вызывающий НЕ вставляет ссылку).
+ */
+export function archiveToolOriginal(janitor: Janitor, original: ChatMessage, baseSummary: string): string | undefined {
+  if (!janitor || typeof janitor !== 'object' || !original || original.role !== 'tool') return undefined
+  if (typeof original.tool_call_id !== 'string' || !original.tool_call_id) return undefined
+  if (typeof original.content !== 'string' || !original.content.trim()) return undefined
+  if (original.imagePaths?.length) return undefined
+  const maybe = janitor as unknown as {
+    commitArchiveEntries?: (entries: JanitorArchiveEntry[], liveMessages?: ChatMessage[]) => boolean
+    recall?: (id: string) => unknown
+  }
+  if (typeof maybe.commitArchiveEntries !== 'function' || typeof maybe.recall !== 'function') return undefined
+
+  const entries = archiveEntriesOf(janitor)
+  const existing = findExistingEntry(janitor, original, entries)
+  if (existing) return existing.summary.includes(`[recall:${existing.id}]`) ? existing.summary : undefined
+
+  // Чистим базовое summary от чужих ссылок, но НЕ требуем наличие JANITOR_MARKER
+  // в самом summary (нужный префикс поставит сама проверка normalizeArchiveBatch).
+  const cleaned = baseSummary.replace(/\[recall:[^\]\s]+\]/g, '').trim()
+  if (!cleaned) return undefined
+
+  const capacity = archiveCapacityOf(janitor)
+  if (capacity.entries + 1 > capacity.maxEntries || capacity.chars + original.content.length > capacity.maxChars) return undefined
+
+  const byId = new Map(entries.map(entry => [entry.id, entry]))
+  const archiveId = chooseArchiveId(original, byId, new Map())
+  const summary = `${JANITOR_MARKER} ${cleaned} [recall:${archiveId}]`
+  if (textTokens(summary) >= textTokens(original.content)) return undefined
+
+  const entry: JanitorArchiveEntry = {
+    id: archiveId,
+    originalMessages: [{ ...original }],
+    summary,
+    ts: Date.now(),
+    projected: true,
+  }
+  if (!maybe.commitArchiveEntries([entry])) return undefined
+  return summary
+}
+
 export function archiveTool(janitor: Janitor, original: ChatMessage, summary: string): string | undefined {
   if (!janitor || typeof janitor !== 'object' || !original || typeof original !== 'object') return undefined
   if (original.role !== 'tool' || typeof original.tool_call_id !== 'string' || !original.tool_call_id) return undefined
@@ -429,6 +478,7 @@ export function archiveTool(janitor: Janitor, original: ChatMessage, summary: st
   if (typeof summary !== 'string' || !summary.trim()) return undefined
   if (summary.includes('[recall:')) return undefined
   const toolName = original.name?.trim() ?? ''
+  if (original.janitorCollapsed || original.imagePaths?.length || original.content.includes('[recall:')) return undefined
   if (isProtectedSegment(original, toolName)) return undefined
 
   const capacity = archiveCapacityOf(janitor)

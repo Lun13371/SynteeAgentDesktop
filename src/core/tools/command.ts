@@ -1,6 +1,6 @@
 ﻿import { homedir } from 'os'
 import { exec, spawn, type ExecOptions } from 'child_process'
-import { smartTrimOutput, type ToolResult } from './_shared'
+import { stripAnsi, type ToolResult } from './_shared'
 
 /**
  * Claude Code approach: persistent cwd через pwd marker.
@@ -40,6 +40,25 @@ export interface RunCommandOptions {
    *  По сигналу убивается всё дерево процессов команды, а не только shell —
    *  иначе дочерние node/gradle-процессы остаются висеть после остановки. */
   signal?: AbortSignal
+  /** Верхний аварийный предел на один поток (символов) для вызовов ВНЕ Agent.
+   *  Внутри Agent передаётся 0 (без обрезки) — вывод архивируется в Janitor
+   *  и подаётся модели адаптивным бюджетом, а не теряется навсегда. */
+  maxOutputChars?: number
+}
+
+/** Предохранитель для автономных вызовов runCommand вне агента (авто-проверки и т.п.). */
+export const STANDALONE_COMMAND_MAX_CHARS = 100_000
+
+function cleanCommandStream(text: string): string {
+  return stripAnsi(stripClixmlNoise(text)).replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+}
+
+/** Без потери данных для агента: уведомление о том, что показано начало и конец потока. */
+function capStream(text: string, maxChars: number | undefined): string {
+  if (!text || !maxChars || maxChars <= 0 || text.length <= maxChars) return text
+  const head = Math.floor(maxChars * 0.7)
+  const tail = maxChars - head
+  return `${text.slice(0, head)}\n\n...[output cap: omitted ${text.length - maxChars} chars; increase max_chars or narrow the command]...\n\n${text.slice(-tail)}`
 }
 
 /** Убивает процесс вместе с дочерними. Windows — taskkill /T, POSIX — группа. */
@@ -378,7 +397,7 @@ export async function runCommand(
 
     if (isTsc && timeout === undefined && effectiveTimeout < 120) effectiveTimeout = 120
     const timeoutMs = effectiveTimeout * 1000
-    const maxBuffer = 10 * 1024 * 1024  // 10MB — иначе Node падает с ERR_CHILD_PROCESS_STDOUT_MAXBUFFER до smartTrimOutput
+    const maxBuffer = 50 * 1024 * 1024  // 50MB — большие документы/XML; сверх этого просим писать в файл
 
     let execCmd: string
     let execOpts: ExecOptions
@@ -459,10 +478,14 @@ export async function runCommand(
 
     // #4: Фильтр git LF/CRLF warnings — забивают вывод и вызывают таймауты
     const gitWarnRe = /^warning:.*LF will be replaced by CRLF.*$/gm
-    const stdoutClean = stripClixmlNoise(stdoutNoMarker.replace(gitWarnRe, '')).replace(/\n{3,}/g, '\n\n').trim() || ''
-    const stderrClean = stripClixmlNoise((stderr || '').replace(gitWarnRe, '')).replace(/\n{3,}/g, '\n\n').trim() || ''
-    let out = smartTrimOutput(stdoutClean) || '(no output)'
-    if (stderrClean) out += `\n[stderr]:\n${smartTrimOutput(stderrClean)}`
+    // ВАЖНО: здесь НЕТ необратимого smartTrimOutput(4000). Агент получает полный
+    // очищенный вывод, а уже слой контекста (Agent + ActiveContext) решает, сколько
+    // показать сейчас и что сохранить целиком в recall-архиве.
+    const streamLimit = options?.maxOutputChars === undefined ? STANDALONE_COMMAND_MAX_CHARS : options.maxOutputChars
+    const stdoutClean = capStream(cleanCommandStream(stdoutNoMarker.replace(gitWarnRe, '')), streamLimit)
+    const stderrClean = capStream(cleanCommandStream((stderr || '').replace(gitWarnRe, '')), streamLimit)
+    let out = stdoutClean || '(no output)'
+    if (stderrClean) out += `\n[stderr]:\n${stderrClean}`
 
     // Остановка пользователем: команда убита, но частичный вывод сохраняем —
     // иначе карточка в чате остаётся пустой и непонятно, что успело выполниться.
@@ -481,12 +504,13 @@ export async function runCommand(
       ...(detectedCwd ? { cwd: detectedCwd } : {}),
     }
   } catch (e: any) {
-    const stderrPart = smartTrimOutput(stripClixmlNoise(String(e.stderr ?? '').trim()).trim())
+    const streamLimit = options?.maxOutputChars === undefined ? STANDALONE_COMMAND_MAX_CHARS : options.maxOutputChars
+    const stderrPart = capStream(cleanCommandStream(String(e.stderr ?? '')), streamLimit)
 
     // Пытаемся извлечь cwd-маркер даже из ошибочного вывода — cd мог успеть
     // сработать до того, как команда упала.
     const { stdout, cwd: detectedCwd } = extractCwdMarker(stripClixmlNoise(String(e.stdout ?? '').trim()).trim())
-    const stdoutPart = smartTrimOutput(stdout)
+    const stdoutPart = capStream(cleanCommandStream(stdout), streamLimit)
 
     // Node child_process marks a process killed by timeout: e.killed=true,
     // e.signal='SIGTERM' (sometimes null, but killed=true). execAsync throws
@@ -510,12 +534,12 @@ export async function runCommand(
     // с e.code = 'ERR_CHILD_PROCESS_STDOUT_MAXBUFFER'. Без явной проверки
     // это маскировалось как "Command failed" exit:1.
     if (e.code === 'ERR_CHILD_PROCESS_STDOUT_MAXBUFFER') {
-      let out = `[output exceeded 10MB limit — truncated]\n[stdout (partial)]:\n${stdoutPart}`
+      let out = `[output exceeded 50MB limit — partial output below]\n[stdout (partial)]:\n${stdoutPart}`
       if (stderrPart) out += `\n[stderr]:\n${stderrPart}`
       return {
         success: false,
         output: out,
-        error: 'Command output exceeded the 10MB maxBuffer limit. Pipe to a file or break into smaller steps.',
+        error: 'Command output exceeded the 50MB maxBuffer limit. Redirect output to a file and read it with read_file (offset/limit) or narrow the command.',
         ...(detectedCwd ? { cwd: detectedCwd } : {}),
       }
     }

@@ -1038,6 +1038,9 @@ async function trimTailToolResults(
     // пометки не режутся даже в хвосте мега-хода: раньше эта ветка не
     // смотрела на janitorProtected и могла обрезать диагностику правки.
     if (m.janitorProtected || m.imagePaths?.length || m.synthesizedContent) continue
+    // Уже свёрнутые проекции с [recall:id] не ужимаем до 400 символов — иначе
+    // потеряется ссылка на архив и структура последовательного чтения.
+    if (m.janitorCollapsed) continue
     if (m.content.length > TAIL_TOOL_CAP_CHARS) {
       next[i] = { ...m, content: truncateToolResult(m.content, TAIL_TOOL_CAP_CHARS) }
       trimmed++

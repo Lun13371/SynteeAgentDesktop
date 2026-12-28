@@ -733,7 +733,7 @@ function renderCommandOrLog(item: PreparedItem, allowance: number): string | nul
     const to = lines.length - tail
     const range = from === to ? `строка ${from}` : `строки ${from}–${to}`
     const hint = isCommand
-      ? 'полный вывод в recall или перезапусти run_command с перенаправлением в файл'
+      ? 'полный вывод в recall (recall_context mode="archive") или перезапусти run_command с перенаправлением в файл'
       : 'полный лог в recall'
     return `...[truncated: пропущены ${range} (${omitted}); продолжить: ${hint}]`
   }

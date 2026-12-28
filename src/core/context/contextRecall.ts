@@ -173,7 +173,7 @@ export function readCompactSummary(
   const entry = (summaries ?? []).find(s => s.id === id)
   if (!entry) return null
   const offset = Math.max(0, Math.floor(opts.offset ?? 0))
-  const limit = Math.min(8000, Math.max(200, Math.floor(opts.limit ?? 8000)))
+  const limit = Math.min(120000, Math.max(200, Math.floor(opts.limit ?? 24000)))
   const text = entry.text ?? ''
   const slice = text.slice(offset, offset + limit)
   const nextOffset = offset + slice.length < text.length ? offset + slice.length : null

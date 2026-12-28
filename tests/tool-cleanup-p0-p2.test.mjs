@@ -399,11 +399,25 @@ test('P1-16: пересборка истории применяет тот же 
       { type: 'tool_result', callId: 'c2', toolName: 'read_file', content: big },
     ],
   }
-  const view = buildContextHistory([row], { toolTruncEnabled: true, toolMaxChars: 6000 })
+  // run_command с собственной адаптивной политикой при пересборке истории НЕ режется
+  // слепым потолком (иначе потеряется середина уже сохранённого вывода). Проверяем
+  // на execute_code, который по-прежнему подчиняется toolMaxChars.
+  const rowCmd = {
+    ...row,
+    toolSteps: [
+      { type: 'tool_call', callId: 'c1', toolName: 'execute_code', toolArgs: { code: 'x' } },
+      { type: 'tool_result', callId: 'c1', toolName: 'execute_code', content: big },
+      { type: 'tool_call', callId: 'c2', toolName: 'read_file', toolArgs: { path: 'C:/x.ts' } },
+      { type: 'tool_result', callId: 'c2', toolName: 'read_file', content: big },
+    ],
+  }
+  const view = buildContextHistory([rowCmd], { toolTruncEnabled: true, toolMaxChars: 6000 })
   const command = view.find(m => m.role === 'tool' && m.tool_call_id === 'c1')
   const read = view.find(m => m.role === 'tool' && m.tool_call_id === 'c2')
-  assert.ok(command.content.length < big.length, 'run_command усечён до потолка')
+  assert.ok(command.content.length < big.length, 'execute_code усечён до потолка')
   assert.equal(command.viewTruncated, true)
+  const cmdView = buildContextHistory([row], { toolTruncEnabled: true, toolMaxChars: 6000 })
+  assert.equal(cmdView.find(m => m.tool_call_id === 'c1').content, big, 'run_command не режется общим потолком 6000')
   assert.equal(read.content, big, 'read_file исключён из потолка')
   assert.equal(read.viewTruncated, undefined)
   // Без настроек (как в части стендов) история не меняется.
