@@ -310,22 +310,24 @@ export class McpClient {
         { timeout: timeoutSeconds * 1000, signal },
       )
       const content = result.content ?? []
-      const limit = 8_000
-      let output = ''
-      const append = (text: string): void => {
-        if (output) output += '\n'
-        output += text.slice(0, limit - output.length)
-      }
+      // Не режем JSON/текст на 8000 символах на лету: обрезка посреди структуры
+      // заставляла модель и Code Mode считать рабочий MCP-тул сломанным.
+      // Большие ответы пагинируются целиком через McpResultPages / read_mcp_result.
+      const parts: string[] = []
       for (const block of content) {
-        if (output.length >= limit) break
-        if (block.type === 'text' && block.text) append(block.text)
+        if (block.type === 'text' && block.text) parts.push(block.text)
+        else if (block.type !== 'text') parts.push(`[${block.type}]`)
       }
-      for (const block of content) {
-        if (output.length >= limit) break
-        if (block.type !== 'text') append(`[${block.type}]`)
+      const structured = (result as { structuredContent?: unknown }).structuredContent
+      if (!parts.length && structured !== undefined) parts.push(JSON.stringify(structured))
+      const output = parts.join('\n')
+      // При isError текст ошибки кладём и в output, и в error, чтобы вызывающий
+      // видел конкретную причину от сервера, а не "пустой результат / Error: undefined".
+      if (result.isError) {
+        const msg = output || (structured !== undefined ? JSON.stringify(structured) : '') || 'MCP-сервер вернул ошибку инструмента'
+        return { success: false, output: msg, error: msg }
       }
-      if (result.isError) return { success: false, output: '', error: output || 'MCP-сервер вернул ошибку инструмента' }
-      return { success: true, output: output || '(пустой результат)' }
+      return { success: true, output: output || (structured !== undefined ? JSON.stringify(structured) : '(пустой результат)') }
     } catch (err) {
       if (signal?.aborted) return { success: false, output: '', error: 'MCP-вызов отменён' }
       const code = (err as { code?: ErrorCode } | null)?.code

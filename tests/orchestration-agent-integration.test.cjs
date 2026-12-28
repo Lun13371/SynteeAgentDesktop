@@ -134,8 +134,16 @@ function harness(responses, options = {}) {
     },
     './utils': {
       FALLBACK_SYSTEM_PROMPT: 'system', VERIFICATION_INTERVAL: 5,
-      normalizeToolName: name => name, findMissingRequiredArgs: () => [],
-      formatMissingArgsMessage: () => '', getToolErrorHint: () => '',
+      normalizeToolName: name => name,
+      findMissingRequiredArgs: options.realArgChecks
+        ? (name, args, list) => (list.find(s => s.function.name === name)?.function?.parameters?.required ?? [])
+          .filter(key => args[key] === undefined || args[key] === null || args[key] === '')
+          .map(key => ({ name: key, expectedType: 'string', description: '' }))
+        : () => [],
+      formatMissingArgsMessage: options.realArgChecks
+        ? (name, missing) => `${name}: missing required arguments:\n${missing.map(a => a.name).join(', ')}`
+        : () => '',
+      getToolErrorHint: () => '',
       buildToolFingerprint: (name, args) => ({ toolName: name, argsKey: JSON.stringify(args ?? {}) }),
       dropOldestRoundsIfOverflow: messages => messages,
       extractMcpServerName: () => null, imagePayloadInfos: () => [],
@@ -211,6 +219,7 @@ function harness(responses, options = {}) {
       splitSystemPromptForCache: text => ({ staticPart: text, dynamicPart: '' }),
     },
     '../codeMode': { executeCode: options.executeCode ?? (async () => ({ success: true, output: '' })), EphemeralArtifactStore: class {} },
+    '../codeMode/httpFetch': { fetchHttp: async () => ({ success: false, output: '', error: 'fetch not stubbed' }) },
     '../tools': { runCommand: async () => ({ success: true, output: '' }), TOOL_SCHEMAS: [] },
     '../logger': { log: (...args) => persistedLogs.push(args) },
   })
@@ -313,7 +322,7 @@ test('Code Mode can discover and call permitted hidden MCP with original schema 
   assert.equal(h.calls[1].schemas.length, 2, 'search did not load native tools')
 })
 
-test('Code Mode read-only policy still blocks permitted hidden MCP side effects', async () => {
+test('Code Mode nested MCP calls follow normal run policy without extra read-only restriction', async () => {
   const schemas = mcpSchemas()
   let nested
   const h = harness([toolResponse('code', 'execute_code', { code: 'test' }), 'done'], {
@@ -325,8 +334,83 @@ test('Code Mode read-only policy still blocks permitted hidden MCP side effects'
     },
   })
   await h.run('inspect connected workspace')
-  assert.equal(nested.success, false)
-  assert.deepEqual(h.executedTools, [])
+  assert.equal(nested.success, true)
+  assert.deepEqual(h.executedTools, [schemas[0].function.name])
+})
+
+test('Code Mode nested MCP calls are still bound by read-only orchestration phase', async () => {
+  const schemas = mcpSchemas()
+  let nested
+  const h = harness([
+    toolResponse('code', 'execute_code', { code: 'test' }),
+    '<answer/> done',
+  ], {
+    schemas: [{ type: 'function', function: { name: 'execute_code' } }, ...schemas],
+    executeCode: async ({ callTool }) => {
+      nested = await callTool(schemas[0].function.name, { workspace_id: 'w' }, new AbortController().signal)
+      return { success: true, output: JSON.stringify(nested) }
+    },
+  })
+  await h.run('research only', { orchestration: {
+    planner: { providerId: 'p', model: 'planner' }, executor: { providerId: 'p', model: 'executor' },
+  } })
+  // execute_code itself is blocked in the planning phase by isToolAllowedInPhase.
+  assert.equal(nested, undefined)
+})
+
+test('Code Mode real bridge: source text containing "Permission denied" stays success, bad args fail, request_access MCP works in the same script', async () => {
+  const realCodeMode = require('../src/core/codeMode/index.ts')
+  const schemas = [
+    { type: 'function', function: { name: 'execute_code', parameters: { type: 'object', properties: {} } } },
+    { type: 'function', function: { name: 'read_file', parameters: { type: 'object', required: ['path'], properties: { path: { type: 'string' } } } } },
+    { type: 'function', function: { name: 'request_access', parameters: { type: 'object', properties: {} } } },
+  ]
+  const mcpToolName = 'mcp__fresh__ping'
+  const mcpSchema = { type: 'function', function: { name: mcpToolName, parameters: { type: 'object', properties: {} } } }
+  let capturedResults = []
+  const h = harness([toolResponse('code', 'execute_code', {
+    code: `
+      const readOk = await tools.call('read_file', { path: 'a.ts' });
+      const missingArgs = await tools.call('read_file', {});
+      const grant = await tools.call('request_access', { capability: 'mcp', id: 'global:fresh' });
+      const afterGrant = await tools.call('${mcpToolName}', {});
+      return { readOk: readOk.success, missingArgs: missingArgs.success, afterGrant: afterGrant.success, afterOut: afterGrant.output, grantOk: grant.success };
+    `,
+  }), (messages) => {
+    const toolMsgs = messages.filter(m => m.role === 'tool')
+    capturedResults = toolMsgs.map(m => m.content)
+    return RESPONSE('done')
+  }], {
+    schemas,
+    realArgChecks: true,
+    executeCode: options => realCodeMode.executeCode(options),
+    validateArgs: (_name, args) => ({ fixes: [], errors: [], args }),
+  })
+  const origRun = h.run
+  const origAgent = h.agent
+  origAgent.toolDispatcher.executeTool = async (name) => {
+    if (name === 'read_file') return { success: true, output: 'Action blocked Permission denied is disabled' }
+    if (name === 'request_access') {
+      if (!origAgent.__added) {
+        schemas.push(mcpSchema)
+        origAgent.__added = true
+      }
+      return { success: true, output: 'granted' }
+    }
+    if (name === mcpToolName) return { success: true, output: 'pong-from-mcp' }
+    return { success: true, output: 'ok' }
+  }
+  // Agent.run filters schemas into a copy; capture live activeSchemas via schemas ref (mutate on grant).
+  // The test's `schemas` is the array passed to run — Agent uses toolSchemas reference directly.
+  await origRun('test real bridge')
+  const codeResultMsg = capturedResults.find(c => typeof c === 'string' && (c.includes('readOk') || c.includes('afterGrant')))
+  assert.ok(codeResultMsg, `missing code result in ${JSON.stringify(capturedResults)}`)
+  const parsed = JSON.parse(codeResultMsg.match(/\{.*\}/s)?.[0] ?? '{}')
+  assert.equal(parsed.readOk, true, 'source text containing "Permission denied" is a SUCCESSFUL read')
+  assert.equal(parsed.missingArgs, false, 'missing required arg is a FAILURE (not hidden by output)')
+  assert.equal(parsed.grantOk, true)
+  assert.equal(parsed.afterGrant, true, 'MCP tool added by request_access inside the script must be callable immediately')
+  assert.equal(parsed.afterOut, 'pong-from-mcp')
 })
 
 test('MCP discovery eager fallback and phase restrictions preserve existing capabilities', async () => {

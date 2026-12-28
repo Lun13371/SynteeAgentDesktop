@@ -173,7 +173,6 @@ export const DEFAULT_SETTINGS = {
       askGitPush: true,
       networkPolicy: 'smart',
       askOutsideWorkdir: true,
-      codeModePolicy: 'inherit',
     },
   },
   // Per-project переопределение разрешений: { [projectId]: ProjectPermissionOverride }

@@ -60,6 +60,7 @@ import {
 import type { OrchestrationModel } from '../../shared/orchestration'
 import { sanitizeToolInstructions, splitSystemPromptForCache } from '../prompts/buildSystemPrompt'
 import { executeCode, EphemeralArtifactStore } from '../codeMode'
+import { fetchHttp } from '../codeMode/httpFetch'
 import type { CodeTraceEntry } from '../codeMode'
 import {
   collectRecallRefs, formatCompactSummaryList, formatRecallSearch, Janitor, readCompactSummary, searchContextRecall,
@@ -1699,7 +1700,7 @@ export class Agent {
           if (goalRuntime && !goalRuntime.reserveTool()) {
             if (goalRuntime.active) goalRuntime.stop('limit', 'Goal tool-call or time budget exhausted')
             const content = 'Goal budget exhausted; tool was not executed.'
-            resultMap.set(callId, { contentForAI: content, callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: content, callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content, success: false, callId, hidden: isHiddenTool })
             return
           }
@@ -1709,7 +1710,7 @@ export class Agent {
           // Reject before approval, status, or execution callbacks are reached.
           if (isToolDisabled(fn.name, getToolSettings(this.store))) {
             const blockedMsg = `Tool "${fn.name}" is disabled in your settings and was not executed.`
-            resultMap.set(callId, { contentForAI: blockedMsg, callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: blockedMsg, callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: blockedMsg, success: false, callId, hidden: isHiddenTool })
             return
           }
@@ -1793,6 +1794,7 @@ export class Agent {
                     contentForAI: `Hard loop guard: tool "${fn.name}" is blocked — repeated ${guardHits * maxRepeatedToolCalls} times with the same/similar arguments. The call was NOT executed. Change strategy: use a different tool, different arguments, or ask the user.`,
                     callId,
                     name: fn.name,
+                    success: false,
                   })
                   callbacks.onStep({
                     type: 'tool_result',
@@ -1838,6 +1840,7 @@ export class Agent {
                   contentForAI: `${hardStopMsg}\n\nLast parse error: ${parseError.message}\nYou sent (first 200 chars): ${parseError.snippet}`,
                   callId,
                   name: fn.name,
+                  success: false,
                 })
                 callbacks.onStep({
                   type: 'tool_result',
@@ -1865,6 +1868,7 @@ export class Agent {
                   contentForAI: softMsg,
                   callId,
                   name: fn.name,
+                  success: false,
                 })
                 callbacks.onStep({
                   type: 'tool_result',
@@ -1886,7 +1890,7 @@ export class Agent {
 
             // Phase 1: точное сообщение об ошибке парсинга
             const parseMsg = `${fn.name}: your tool call arguments were not valid JSON. Parse error: ${parseError.message}. You sent (first 200 chars): ${parseError.snippet}. Please retry with valid JSON — make sure all string values are properly quoted (e.g. "mode": "str_replace", not "mode": str_replace").`
-            resultMap.set(callId, { contentForAI: parseMsg, callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: parseMsg, callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: parseMsg, success: false, callId, hidden: isHiddenTool })
             return
           }
@@ -1899,7 +1903,7 @@ export class Agent {
           // возвращаем ошибку модели с конкретным описанием.
           // Code Mode retains its existing access to all permitted tools, with
           // the original schemas and approvals. Native calls must be advertised.
-          const dispatchSchemas = nestedSignal ? schemasForRequest(permittedSchemas).concat(permittedSchemas) : roundSchemas
+          const dispatchSchemas = nestedSignal ? schemasForRequest(activeSchemas).concat(activeSchemas) : roundSchemas
           const validation = validateAndCoerceArgs(fn.name, args, dispatchSchemas)
           if (validation.fixes.length > 0) {
             // Тихо применяем исправленные args
@@ -1909,14 +1913,14 @@ export class Agent {
           }
           if (validation.errors.length > 0) {
             const errMsg = `${fn.name}: argument validation failed:\n  - ${validation.errors.join('\n  - ')}\n\nRepeat the call with valid argument types.`
-            resultMap.set(callId, { contentForAI: errMsg, callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: errMsg, callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: errMsg, success: false, callId, hidden: isHiddenTool })
             return
           }
           const missingArgs = findMissingRequiredArgs(fn.name, args, dispatchSchemas)
           if (missingArgs.length > 0) {
             const missingMsg = formatMissingArgsMessage(fn.name, missingArgs)
-            resultMap.set(callId, { contentForAI: missingMsg, callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: missingMsg, callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: missingMsg, success: false, callId, hidden: isHiddenTool })
             return
           }
@@ -1937,7 +1941,7 @@ export class Agent {
             const phaseMsg = `Tool "${fn.name}" is not available in the ${orchestration.phase.toUpperCase()} phase `
               + '(read-only allowlist: research only, no edits/commands/code execution). '
               + 'The phase switches automatically when this turn ends — do not call it again.'
-            resultMap.set(callId, { contentForAI: phaseMsg, callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: phaseMsg, callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: phaseMsg, success: false, callId, hidden: isHiddenTool })
             return
           }
@@ -1954,7 +1958,7 @@ export class Agent {
               : subagentRoleDef
                 ? `You are a ${subagentRoleDef.nameEn} sub-agent. "${fn.name}" is not available for this role. Allowed tools: ${allowed}. Sub-agents CANNOT spawn nested sub-agents — if the task genuinely needs "${fn.name}", report this to the parent agent. Do not call "${fn.name}" again.`
                 : `Tool "${fn.name}" is unavailable in the current mode (read-only/planning/side-chat). Allowed only: ${allowed}. Do not call it again — use the allowed tools for research.`
-            resultMap.set(callId, { contentForAI: blockedMsg, callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: blockedMsg, callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: blockedMsg, success: false, callId, hidden: isHiddenTool })
             return
           }
@@ -2010,29 +2014,13 @@ export class Agent {
           const autoSettings = resolveAutoModeSettings(agentPerms, projOverride)
           const forbiddenPaths = mergeForbiddenPaths(agentPerms.forbiddenPaths, projOverride)
 
-          // Code Mode does not get a separate execution path: nested calls still
-          // use this exact approval decision. Its optional policy only adds a
-          // stricter boundary in Auto mode; it never weakens normal approvals.
-          const codeModePolicy = autoSettings.codeModePolicy
-          const codeModeInternal = !!nestedSignal
+          // Code Mode uses the exact same approval policy as direct tool calls
+          // (no extra Code Mode-only read-only/confirm restriction).
           const approval = needsApproval(fn.name, args, mode, {
             auto: autoSettings,
             forbiddenPaths,
             workdir: this.workdir,
           })
-          if (codeModeInternal && mode === 'auto' && codeModePolicy === 'ask' && !isHiddenTool
-            && approval.level !== 'blocked' && approval.level !== 'dangerous') {
-            approval.confirm = true
-            if (!approval.reason) approval.reason = 'Внутренний вызов TypeScript Code Mode — требуется подтверждение'
-          }
-          if (codeModeInternal && codeModePolicy === 'read-only'
-            && fn.name !== 'read_file' && fn.name !== 'read_files' && fn.name !== 'find_files'
-            && fn.name !== 'search_code' && fn.name !== 'list_directory'
-            && fn.name !== 'get_diagnostics'
-            && fn.name !== 'recall_memory' && fn.name !== 'recall_context' && fn.name !== READ_MCP_RESULT) {
-            approval.block = true
-            approval.reason = 'Code Mode настроен только для чтения и анализа'
-          }
           // §allowlist — «Всегда разрешать»: пропускаем подтверждение, если
           // действие в allowlist. DANGEROUS-уровень allowlist'ом не покрывается
           // (кнопка в диалоге для dangerous скрыта, но проверим и здесь).
@@ -2098,14 +2086,14 @@ export class Agent {
           if (effectiveApproval.block) {
             goalRuntime?.stop('blocked', `Permission block: ${effectiveApproval.reason}`)
             const blockMsg = `Action blocked (mode ${mode}): ${effectiveApproval.reason}`
-            resultMap.set(callId, { contentForAI: blockMsg, callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: blockMsg, callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: blockMsg, success: false })
             return
           }
 
           if (goalRuntime && effectiveApproval.confirm && !callbacks.onConfirm) {
             goalRuntime.stop('blocked', `Approval unavailable for ${fn.name}`)
-            resultMap.set(callId, { contentForAI: 'Approval required; tool not executed.', callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: 'Approval required; tool not executed.', callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: 'Approval required; tool not executed.', success: false, callId })
             return
           }
@@ -2114,7 +2102,7 @@ export class Agent {
             if (callSignal?.aborted) return
             const approved = typeof decision === 'boolean' ? decision : decision?.approved === true
             if (!approved) {
-              resultMap.set(callId, { contentForAI: 'Действие отклонено пользователем.', callId, name: fn.name })
+              resultMap.set(callId, { contentForAI: 'Действие отклонено пользователем.', callId, name: fn.name, success: false })
               goalRuntime?.stop('blocked', `Approval rejected for ${fn.name}; no automatic retry`)
               callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: 'Rejected by the user', success: false, callId, hidden: isHiddenTool })
               return
@@ -2140,7 +2128,7 @@ export class Agent {
             // исполняется (модель может галлюцинировать имя).
             if (fn.name === 'execute_code' && !roundSchemas.some(s => s.function.name === 'execute_code')) {
               const unavailable = 'Tool "execute_code" is unavailable in the current mode.'
-              resultMap.set(callId, { contentForAI: unavailable, callId, name: fn.name })
+              resultMap.set(callId, { contentForAI: unavailable, callId, name: fn.name, success: false })
               callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: unavailable, success: false, callId })
               return
             }
@@ -2151,6 +2139,11 @@ export class Agent {
               const codeResult = await executeCode({
                 code, chatId: this.chatId, signal: callSignal,
                 artifacts,
+                fetchUrl: (request, childSignal) => fetchHttp(request, childSignal),
+                saveResult: (_toolName, text) => {
+                  const retained = mcpPages.save(text)
+                  return retained ? { resultId: retained, readWith: READ_MCP_RESULT } : undefined
+                },
                 sanitizeTrace: value => this.toolDispatcher.maskSecretValuesInText(JSON.stringify(value ?? null)),
                 // Живой трейс: вложенный тул появляется в карточке сразу
                 // (status 'running'), а не только в финальном tool_result.
@@ -2159,13 +2152,52 @@ export class Agent {
                   try { callbacks?.onCodeTrace?.(entry) } catch { /* ignore */ }
                 },
                 callTool: async (toolName, toolArgs, childSignal) => {
-                  if (childSignal?.aborted || signal?.aborted) return { success: false, output: '', error: 'Execution aborted' }
-                  // §orchestration — вложенный вызов из Code Mode не может
-                  // обойти фазовый allowlist: и схема, и сама фаза проверяются.
-                  if (toolName === 'execute_code' || !schemasForRequest(permittedSchemas).concat(permittedSchemas).some(s => s.function.name === toolName)
-                    || (orchestration && !isToolAllowedInPhase(orchestration.phase, toolName))) {
-                    const reason = `Tool "${toolName}" is unavailable in the current run.`
-                    return { success: false, output: '', error: reason }
+                  if (childSignal?.aborted || signal?.aborted) return { success: false, output: '', error: 'Execution aborted', errorCode: 'ABORTED', executed: false }
+                  // Проверяем ЖИВОЙ activeSchemas, а не снимок начала раунда:
+                  // request_access внутри этого же скрипта может добавить MCP или
+                  // плагинные тулы (ai-worker мутирует runTools === activeSchemas).
+                  // Отложенные deferred MCP и плагинные тулы также доступны скрипту,
+                  // если они есть в разрешённом реестре activeSchemas.
+                  const permittedByName = activeSchemas.find(s => s.function.name === toolName)
+                    ?? schemasForRequest(permittedSchemas).find(s => s.function.name === toolName)
+                  const phaseBlocked = !!(orchestration && !isToolAllowedInPhase(orchestration.phase, toolName))
+                  if (toolName === 'execute_code' || !permittedByName || phaseBlocked) {
+                    const isMcp = toolName.startsWith('mcp__')
+                    let errorCode = toolName === 'execute_code' ? 'RECURSIVE_CODE_MODE' : phaseBlocked ? 'PHASE_FORBIDDEN' : 'TOOL_NOT_AVAILABLE'
+                    let reason: string
+                    let suggestion: string
+                    if (toolName === 'execute_code') {
+                      reason = 'Recursive Code Mode execution is denied (already inside execute_code).'
+                      suggestion = 'Call tools directly inside the current script instead.'
+                    } else if (phaseBlocked) {
+                      reason = `Tool "${toolName}" is not available in the ${orchestration!.phase} phase (read-only allowlist). The phase switches automatically when this turn ends.`
+                      suggestion = 'Use allowed research tools in this turn.'
+                    } else if (isMcp) {
+                      const parts = toolName.slice(5).split('__')
+                      const serverPart = parts[0] ?? ''
+                      const sameServerTools = activeSchemas.map(s => s.function.name).filter(n => n.startsWith(`mcp__${serverPart}__`))
+                      const similar = activeSchemas.map(s => s.function.name).filter(n => n.includes(parts[parts.length - 1] ?? toolName) || toolName.includes(n)).slice(0, 8)
+                      if (sameServerTools.length) {
+                        errorCode = 'MCP_TOOL_NOT_FOUND'
+                        reason = `MCP tool "${toolName}" was not found among enabled tools of server "${serverPart}".`
+                        suggestion = `Did you mean one of: ${sameServerTools.slice(0, 8).join(', ')}? You can list/search tools with tools.call('discover_mcp_tools', { query }) or list_extensions({ scope: 'mcp' }).`
+                      } else if (similar.length) {
+                        reason = `MCP tool "${toolName}" is not registered (check exact server and tool name).`
+                        suggestion = `Similar available tools: ${similar.join(', ')}. To connect an off/disconnected server first, call: await tools.call('request_access', { capability: 'mcp', id: "${serverPart}" }) and then call the tool from its schema.`
+                      } else {
+                        errorCode = 'MCP_SERVER_NOT_AVAILABLE'
+                        reason = `MCP server "${serverPart}" has no enabled tools in this chat/run (disabled, disconnected, restricted by scope, or wrong name). This does NOT mean Code Mode is broken.`
+                        suggestion = `Find the exact server id via await tools.call('list_extensions', { query: '${serverPart}', scope: 'mcp' }), request access if needed via tools.call('request_access', { capability: 'mcp', id: '<serverId>' }), and use the tool names returned from request_access (or discover_mcp_tools).`
+                      }
+                    } else if (toolName === 'edit_file' || toolName === 'write_file' || toolName === 'run_command') {
+                      reason = `Tool "${toolName}" is unavailable in the current chat mode (read-only/planning/role allowlist).`
+                      suggestion = 'Only read/research tools are exposed in this mode. Do not treat this as a broken tool.'
+                    } else {
+                      reason = `Tool "${toolName}" is not exposed in this run.`
+                      const available = activeSchemas.map(s => s.function.name).filter(n => !n.startsWith('mcp__')).join(', ')
+                      suggestion = `Available non-MCP tools: ${available}. For MCP tools use their exact mcp__server__tool name from schemas or discover_mcp_tools.`
+                    }
+                    return { success: false, output: '', error: reason, errorCode, executed: false, ...(suggestion ? { note: suggestion } : {}) }
                   }
                   const internalId = `code-${callId}-${Math.random().toString(36).slice(2, 9)}`
                   const toolArguments = JSON.stringify(toolArgs ?? {})
@@ -2178,18 +2210,59 @@ export class Agent {
                     isHiddenTool: false,
                     pendingCallId: undefined,
                   } as unknown as NormalizedToolCall
-                  await executeCall(internalItem, childSignal)
+                  try {
+                    await executeCall(internalItem, childSignal)
+                  } catch (e) {
+                    resultMap.delete(internalId)
+                    return { success: false, output: '', error: `Tool "${toolName}" execution failed with an internal exception: ${e instanceof Error ? e.message : String(e)}` }
+                  }
                   const internalResult = resultMap.get(internalId)
                   resultMap.delete(internalId)
-                  if (!internalResult) return { success: false, output: '', error: childSignal?.aborted ? 'Execution aborted' : 'Tool was blocked or cancelled.' }
+                  if (!internalResult) {
+                    return {
+                      success: false, output: '',
+                      error: childSignal?.aborted
+                        ? `Tool "${toolName}" was aborted (script timeout or user stop).`
+                        : `Tool "${toolName}" did not return a result (it was cancelled, blocked before completion, or its execution guard stopped it).`,
+                      errorCode: childSignal?.aborted ? 'ABORTED' : 'NO_RESULT',
+                    }
+                  }
                   const text = internalResult.contentForAI
-                  const failed = internalResult.success === false || /(?:Action blocked|Rejected by the user|Действие отклонено пользователем|Approval required; tool not executed|unavailable in the current run|Permission block|Permission denied|blocked by loop guard|Hard loop guard|Loop guard|is disabled|unavailable in the current mode|not available in the current mode)/i.test(text)
+                  // ONLY the tool's own explicit result flag decides success/failure.
+                  // Never regex-match the body: reading source code containing
+                  // "Permission denied" or "is disabled" is a normal successful read.
+                  const failed = internalResult.success === false
+                  let errorCode: string | undefined
+                  let note: string | undefined
+                  if (failed) {
+                    const lower = text.toLowerCase()
+                    if (text.includes('для тула') && lower.includes('не найден')) {
+                      errorCode = 'MCP_TOOL_NOT_FOUND'
+                      note = 'Verify the exact tool name via discover_mcp_tools or the tools array returned by request_access.'
+                    } else if (lower.includes('сервер') && lower.includes('не подключ') || lower.includes('не подключён')) {
+                      errorCode = 'MCP_NOT_CONNECTED'
+                      note = `Call tools.call('request_access', { capability: 'mcp', id: '<serverId from list_extensions({ scope: "mcp" })>' }) so Syntee connects the server for this chat, then retry. The script itself is still healthy.`
+                    } else if (lower.includes('выключен')) {
+                      errorCode = 'MCP_DISABLED'
+                      note = `Server or tool is switched off in settings. Request access via tools.call('request_access', { capability: 'mcp', id: '<serverId>' }) or ask the user to enable it.`
+                    } else if (text.startsWith('Action blocked') || text.includes('Действие отклонено') || text.includes('Approval required')) {
+                      errorCode = 'APPROVAL_DENIED'
+                      note = 'The user or permission policy denied this specific call. Do not retry unchanged; use an alternative approach or ask the user.'
+                    } else if (lower.includes('argument validation failed') || lower.includes('missing required arguments')) {
+                      errorCode = 'INVALID_ARGUMENTS'
+                      note = 'Fix the arguments according to the tool schema and call again.'
+                    } else if (lower.includes('timed out') || lower.includes('timeout')) {
+                      errorCode = 'TOOL_TIMEOUT'
+                    }
+                  }
                   // Failure/отказ НЕ обрывает скрипт: возвращаем его внутрь гостя как
                   // {success:false, error}, чтобы try/catch мог продолжить.
                   return {
                     success: !failed,
                     output: text,
                     ...(failed ? { error: text } : {}),
+                    ...(errorCode ? { errorCode } : {}),
+                    ...(note ? { note } : {}),
                     ...(internalResult.diff ? { diff: internalResult.diff } : {}),
                   }
                 },
@@ -2339,6 +2412,8 @@ export class Agent {
               result.error ? this.toolDispatcher.maskSecretValuesInText(result.error) : undefined)
             : undefined
           let cappedRawContent = mcpPreview ?? rawContent
+          // Keep live execute_code results unbroken inside the script's own bounded
+          // output budget; full text is paged via read_mcp_result when oversized.
           if (!imageUrl && cappedRawContent.length > TOOL_RESULT_HARD_CEILING) {
             cappedRawContent = truncateToolResult(cappedRawContent, TOOL_RESULT_HARD_CEILING)
             log('[Agent] tool %s вернул %d симв — обрезан до %d (TOOL_RESULT_HARD_CEILING)',

@@ -3087,21 +3087,6 @@ const SecuritySection = memo(function SecuritySection({ settings, onSet }: { set
           <Toggle value={autoPerms.askOutsideWorkdir} onChange={v => setAutoPerm({ askOutsideWorkdir: v })} />
         </Field>
 
-        <Field id="autoCodeModePolicy" label="Code Mode: внутренние вызовы" description="Определяет, как спрашивать разрешение для инструментов, вызванных TypeScript-программой">
-          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-            {([
-              { v: 'inherit', l: 'Обычная политика' },
-              { v: 'ask', l: 'Спрашивать' },
-              { v: 'read-only', l: 'Только чтение' },
-            ] as const).map(o => (
-              <button
-                key={o.v}
-                className={`settings-chip-btn ${autoPerms.codeModePolicy === o.v ? 'settings-chip-btn--active' : ''}`}
-                onClick={() => setAutoPerm({ codeModePolicy: o.v })}
-              >{o.l}</button>
-            ))}
-          </div>
-        </Field>
       </Group>
 
       <Group id="security-allowlist" icon="check" title="Всегда разрешать" note="правила из кнопки «Всегда разрешать» в диалоге подтверждения">
