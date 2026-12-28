@@ -280,10 +280,13 @@ export class NotificationManager {
         this.mainWindow.show()
         this.mainWindow.getWindow()?.webContents.send('nav:openMessenger', {})
         break
-      case 'updates':
+      case 'updates': {
+        const win = this.mainWindow.getWindow()
+        if (win?.isMinimized()) win.restore()
         this.mainWindow.show()
-        this.mainWindow.getWindow()?.webContents.send('nav:openSettings', 'updates')
+        win?.webContents.send('nav:open-update')
         break
+      }
       case 'git_sync':
         // Клик по тосту тоже должен приводить в приложение: у Git Sync
         // действия ('apply'/'later'/'open-git') выполняются в UI.

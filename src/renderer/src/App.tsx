@@ -1504,6 +1504,13 @@ export default function App() {
   useEffect(() => {
     useUpdateStore.getState().init()
   }, [])
+  // Клик по уведомлению «Вышло обновление» (системному или overlay) открывает модалку обновления.
+  useEffect(() => {
+    const off = window.syntee.on('nav:open-update', () => {
+      setUpdateModalOpen(true)
+    })
+    return () => { off() }
+  }, [])
 
   // Когда юзер появился (успешный вход через браузер) — переключаемся в app.
   // Сбрасываем loginSkipped — юзер явно вошёл, больше не гость.
