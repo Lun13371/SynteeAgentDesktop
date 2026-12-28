@@ -519,26 +519,31 @@ export default function AISettingsTab() {
       {/* ── НАЗНАЧЕНИЯ МОДЕЛЕЙ ── */}
       {tab === 'models' && (
         <div className="ai-assignments">
-          <p className="ai-assignments-hint">
-            Выбирайте модели вручную или доверьте подбор рекомендациям Syntee Gateway с автоматическим резервом при сбоях.
-          </p>
-          {gatewayConfigured && (
-            <div className="assignment-row" style={{ marginBottom: 12, alignItems: 'flex-start' }}>
-              <div className="assignment-info">
+          {gatewayConfigured ? (
+            <div className="ai-gateway-card">
+              <div className="ai-gateway-card-icon">
                 <AppIcon name="sparkles" size="sm" tone="accent" />
-                <div>
-                  <div className="assignment-label">Управление моделями через Syntee Gateway</div>
-                  <div className="assignment-desc">
-                    В режиме «Автоматически (Gateway)» модель роли выбирается по приоритетам из админки Gateway, с проверкой совместимости и переходом на резерв при сбоях. Если модель недоступна — используется следующая рекомендованная или основная.
-                  </div>
-                </div>
               </div>
-              <div className="assignment-picker">
-                <button type="button" className="subagent-model-reset" onClick={() => { void applyGatewayRecommendationsToAll() }} title="Включить авто-режим Gateway для ролей main, fast, vision, memory, summary, subagent (ручные режимы переключаются тоже)">
-                  ✨ Применить рекомендации Gateway
-                </button>
+              <div className="ai-gateway-card-text">
+                <div className="ai-gateway-card-title">Автоподбор через Syntee Gateway</div>
+                <p className="ai-gateway-card-desc">
+                  В режиме Gateway модели выбираются по приоритетам из админки с автоматическим переходом на резервную или основную модель при сбоях. В режиме «Вручную» выбор модели полностью закреплён за вами.
+                </p>
               </div>
+              <button
+                type="button"
+                className="ai-gateway-apply-btn"
+                onClick={() => { void applyGatewayRecommendationsToAll() }}
+                title="Включить автоматический подбор Gateway для основных ролей (чат, быстрые ответы, зрение, память, сжатие, суб-агенты)"
+              >
+                <AppIcon name="sparkles" size="xs" />
+                <span>Применить ко всем ролям</span>
+              </button>
             </div>
+          ) : (
+            <p className="ai-assignments-hint">
+              Назначьте модели для каждой роли. Модели берутся из настроенных провайдеров.
+            </p>
           )}
           <div className="ai-assignments-grid">
             {(Object.keys(ROLE_META) as BaseModelRole[]).map((role) => {
@@ -557,44 +562,62 @@ export default function AISettingsTab() {
                     </div>
                   </div>
                   <div className="assignment-picker">
-                    <ModelPicker
-                      value={current?.modelId || ''}
-                      providerId={current?.providerId || ''}
-                      onChange={(modelId, pid) => setAssignment(role, modelId, pid)}
-                      filterCaps={meta.filterCaps}
-                      filterRole={
-                        role === 'vision' ||
-                        role === 'video' ||
-                        role === 'audio' ||
-                        role === 'stt' ||
-                        role === 'tts'
-                          ? role
-                          : undefined
-                      }
-                      placeholder={assignmentModes[role]?.mode === 'auto' ? 'Автоматически (Gateway)' : 'Не выбрано'}
-                      sharedModels={allModels}
-                      sharedProviders={providers}
-                    />
-                    {gatewayConfigured && (
-                      <div className="ai-role-mode-bar" style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 5, flexWrap: 'wrap' }}>
-                        <button
-                          type="button"
-                          className={`subagent-model-reset${assignmentModes[role]?.mode === 'auto' ? ' ai-role-mode-btn--active' : ''}`}
-                          style={assignmentModes[role]?.mode === 'auto'
-                            ? { borderColor: 'var(--accent-primary, #6c6cff)', color: 'var(--accent-primary, #6c6cff)', opacity: 1 }
-                            : { opacity: 0.8 }}
-                          onClick={() => { void setRoleAssignmentMode(role, assignmentModes[role]?.mode === 'auto' ? 'manual' : 'auto') }}
-                          title={assignmentModes[role]?.mode === 'auto'
-                            ? 'Роль управляется Gateway: нажмите, чтобы закрепить текущую модель вручную'
-                            : 'Нажмите, чтобы Gateway подбирал модель для этой роли автоматически по своим приоритетам'}
+                    <div className={gatewayConfigured ? 'assignment-picker-line' : undefined}>
+                      {gatewayConfigured && (
+                        <div
+                          className={`ai-mode-seg ${assignmentModes[role]?.mode === 'auto' ? 'ai-mode-seg--auto' : 'ai-mode-seg--manual'}`}
+                          role="group"
+                          aria-label={`Режим выбора модели: ${meta.label}`}
                         >
-                          {assignmentModes[role]?.mode === 'auto' ? '✨ Автоматически (Gateway)' : '🔒 Вручную'}
-                        </button>
-                        {assignmentModes[role]?.mode === 'auto' && current?.modelId && (
-                          <span className="assignment-desc" style={{ fontSize: 11, margin: 0 }}>
-                            · {current.modelId}
-                          </span>
-                        )}
+                          <button
+                            type="button"
+                            className={`ai-mode-seg-btn ${assignmentModes[role]?.mode !== 'auto' ? 'is-active' : ''}`}
+                            onClick={() => {
+                              if (assignmentModes[role]?.mode === 'auto') void setRoleAssignmentMode(role, 'manual')
+                            }}
+                            title="Ручной выбор — модель закреплена за вами и не меняется автоматически"
+                          >
+                            <AppIcon name="lock" size="xs" />
+                            <span>Вручную</span>
+                          </button>
+                          <button
+                            type="button"
+                            className={`ai-mode-seg-btn ${assignmentModes[role]?.mode === 'auto' ? 'is-active' : ''}`}
+                            onClick={() => {
+                              if (assignmentModes[role]?.mode !== 'auto') void setRoleAssignmentMode(role, 'auto')
+                            }}
+                            title="Автоматически — Gateway подбирает модель по приоритетам и переключает на резерв при сбоях"
+                          >
+                            <AppIcon name="sparkles" size="xs" />
+                            <span>Gateway</span>
+                          </button>
+                        </div>
+                      )}
+                      <div className="assignment-picker-model">
+                        <ModelPicker
+                          value={current?.modelId || ''}
+                          providerId={current?.providerId || ''}
+                          onChange={(modelId, pid) => setAssignment(role, modelId, pid)}
+                          filterCaps={meta.filterCaps}
+                          filterRole={
+                            role === 'vision' ||
+                            role === 'video' ||
+                            role === 'audio' ||
+                            role === 'stt' ||
+                            role === 'tts'
+                              ? role
+                              : undefined
+                          }
+                          placeholder={assignmentModes[role]?.mode === 'auto' ? 'Подбирается Gateway…' : 'Не выбрано'}
+                          sharedModels={allModels}
+                          sharedProviders={providers}
+                        />
+                      </div>
+                    </div>
+                    {gatewayConfigured && assignmentModes[role]?.mode === 'auto' && (
+                      <div className="ai-auto-mode-note">
+                        <AppIcon name="refreshCw" size="xs" tone="accent" />
+                        <span>Gateway подбирает модель автоматически · сейчас: {current?.modelId || '—'}</span>
                       </div>
                     )}
                   </div>
