@@ -215,7 +215,9 @@ export class MainWindow {
   }
 
   show(): void {
-    if (!this.win) return
+    if (!this.win || this.win.isDestroyed()) return
+    // На Windows win.show() на свёрнутом окне НЕ снимает minimize — нужен restore().
+    if (this.win.isMinimized()) this.win.restore()
     this.win.show()
     this.win.focus()
   }
@@ -250,7 +252,7 @@ export class MainWindow {
   }
 
   getWindow(): BrowserWindow | null {
-    return this.win
+    return this.win && !this.win.isDestroyed() ? this.win : null
   }
 
   allowCloseOnQuit(): void {

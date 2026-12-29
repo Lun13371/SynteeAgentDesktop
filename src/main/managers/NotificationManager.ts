@@ -245,10 +245,20 @@ export class NotificationManager {
         this.mainWindow.show()
         if (payload.chatId) {
           const win = this.mainWindow.getWindow()
-          // kebab-case: App.tsx слушает 'nav:open-chat' (Spotlight шлёт тот же).
-          // Прежний 'nav:openChat' не слушал никто — кнопка «Открыть чат»
-          // в уведомлениях не работала.
-          win?.webContents.send('nav:open-chat', payload.chatId)
+          if (win) {
+            // kebab-case: App.tsx слушает 'nav:open-chat' (Spotlight шлёт тот же).
+            const chatId = payload.chatId
+            const sendOpenChat = () => {
+              if (!win.isDestroyed()) win.webContents.send('nav:open-chat', chatId)
+            }
+            // Если окно пересоздаётся/перезагружается — иначе send уйдёт до
+            // подписки App.tsx и клик по уведомлению просто потеряется.
+            if (win.webContents.isLoadingMainFrame()) {
+              win.webContents.once('did-finish-load', sendOpenChat)
+            } else {
+              sendOpenChat()
+            }
+          }
         }
         break
       case 'permission': {

@@ -1678,34 +1678,26 @@ const chatId = compactingCurrentChatIdRef.current
     if (veilHideTimerRef.current) clearTimeout(veilHideTimerRef.current)
   }, [])
 
-  const selectChat = useCallback(async (id: string) => {
+  const selectChat = useCallback(async (id: string, opts?: { force?: boolean }) => {
     // Номер попытки: при быстрых кликах A→B→C каждая ветка ниже проверяет,
     // что её не перебили, — иначе поздний await вернул бы UI на уже
     // покинутый чат и снял вуаль поверх чужого контента.
     const seq = ++chatSwitchSeqRef.current
     const st0 = useChatStore.getState()
-    // Клик по уже активному чату — ничего не перерисовываем. Сюда же
-    // попадает возврат в текущий чат, пока предыдущий свич ещё ждал кадр
-    // под вуалью: отменяем его (seq уже сдвинут) и вуаль убираем.
-    if (st0.currentChatId === id) {
+    // Окно messages должно принадлежать текущему чату. После внешнего
+    // setCurrentChat (уведомление/плагин/старый код) окно могло остаться от
+    // прежнего чата — тогда простой return оставлял «селектор один, лента другая».
+    const windowMatches = st0.messages.every(m => m.chatId === id)
+    // Клик по уже активному чату с корректным окном — ничего не перерисовываем.
+    // opts.force (уведомление / Spotlight) — всё равно сверяем хвост с БД,
+    // чтобы сразу показать финальный ответ агента, а не устаревший кэш.
+    if (st0.currentChatId === id && windowMatches && !opts?.force) {
+      markChatRead(id)
       hideVeil()
       return
     }
-    // Был ли уже открыт какой-то чат. При первом открытии (boot, экран пуст)
-    // вуаль не нужна — маскировать нечего, и лишний кадр задержки ни к чему.
     const hadChat = !!st0.currentChatId
-
-    // НЕ прыгаем в низ здесь: лента ещё показывает сообщения старого чата, и
-    // прыжок увёл бы в низ именно её, а новый чат открылся бы с унаследованным
-    // scrollTop. Прыжок делает pinOnCommit + useLayoutEffect эффект — ровно
-    // после коммита сообщений целевого чата.
-    // Сбрасываем unread-бейдж этого чата (пользователь его увидел)
     markChatRead(id)
-
-    // Активный чат переключаем СРАЗУ: подсветка вкладки/строки сайдбара и
-    // верхний кластер должны отреагировать на клик мгновенно. Лента при этом
-    // ещё показывает сообщения старого чата (messages — общее поле стора),
-    // их подменит ветка ниже — уже под вуалью.
     setCurrentChat(id)
 
     const cached = useChatStore.getState().messagesByChat[id]
@@ -1757,9 +1749,15 @@ const chatId = compactingCurrentChatIdRef.current
           // live-пузырём. Не трогаем кэш пока liveByChat[chatId].isTyping.
           if (st.liveByChat[id]?.isTyping) return
           const c = st.messagesByChat[id]
-          const cachedLastId = c?.messages.length ? c.messages[c.messages.length - 1].id : null
-          const freshLastId = r.messages.length ? r.messages[r.messages.length - 1].id : null
-          if (cachedLastId !== freshLastId) {
+          const cachedLast = c?.messages.length ? c.messages[c.messages.length - 1] : undefined
+          const freshLast = r.messages.length ? r.messages[r.messages.length - 1] : undefined
+          // Сверяем не только id хвоста: финальное сообщение приходит с тем же
+          // id, что и checkpoint-partial, но с полным текстом/шагами.
+          const lastChanged = cachedLast?.id !== freshLast?.id
+            || cachedLast?.content !== freshLast?.content
+            || cachedLast?.toolSteps?.length !== freshLast?.toolSteps?.length
+          const windowMismatch = !!c && c.messages.some(m => m.chatId !== id)
+          if (lastChanged || (c?.messages.length ?? 0) !== r.messages.length || windowMismatch) {
             if (isCurrent) pinOnCommit(id, r.messages)
             setMessagesWindow(id, r.messages, r.hasMore)
           } else if (isCurrent && st.hasOlderMessages !== r.hasMore) {
@@ -1811,6 +1809,16 @@ const chatId = compactingCurrentChatIdRef.current
     }
     // Deps: все используемые значения — стабильные store-actions/useCallback'и.
   }, [setCurrentChat, markChatRead, setMessagesWindow, setHasOlderMessages, pinOnCommit, showVeil, hideVeil])
+
+  // Страховка от любых прямых setCurrentChat (плагины, старые пути): если окно
+  // messages осталось от другого чата — догружаем окно для currentChatId.
+  useEffect(() => {
+    if (!currentChatId) return
+    if (messages.every(m => m.chatId === currentChatId)) return
+    void selectChat(currentChatId, { force: true })
+    // Только по смене currentChatId — не на каждое сообщение в ленте.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentChatId])
 
   const createNewChat = useCallback(async (projectId?: string) => {
     let pid = projectId ?? activeProjectId
@@ -1904,7 +1912,7 @@ const chatId = compactingCurrentChatIdRef.current
   // Мост для TitleBar (он рендерится в App и не видит колбэки ChatPage).
   // ChatPage keep-alive (всегда смонтирован) → регистрация живёт всю сессию.
   useEffect(() => {
-    tabActions.selectChat = (id) => { void selectChat(id) }
+    tabActions.selectChat = (id, opts) => { void selectChat(id, opts) }
     tabActions.createInContext = () => {
       // Новый чат в контексте текущего: чат проекта → новый чат в том же
       // проекте; чат без проекта → новый чат без проекта.
@@ -2220,11 +2228,9 @@ const chatId = compactingCurrentChatIdRef.current
         if (result.chatId) {
           const all: Chat[] = await window.syntee.chat.getAll()
           setChats(all)
-          setCurrentChat(result.chatId)
-          // Лента нового чата приедет из БД по смене currentChatId — здесь её
-          // не подменяем. (Раньше тут оставался copy-paste блок от /compact:
-          // он обращался к result.stats/pendingScrollToDividerRef, которых у
-          // форка нет — мёртвая ветка и ошибка типов.)
+          // Полный selectChat: по голому setCurrentChat лента сама из БД
+          // не загружалась и оставалась от чата, от которого форкали.
+          await selectChat(result.chatId, { force: true })
           toast(`Чат форкнут: ${result.title ?? 'новый чат'}`, 'success')
         }
       } catch (e) {
@@ -2700,7 +2706,10 @@ const chatId = compactingCurrentChatIdRef.current
       if (!d) return
       // open — переключить активный чат (chats.open из плагина).
       if (d.action === 'open') {
-        if (d.chatId) setCurrentChat(d.chatId)
+        if (d.chatId) {
+          useNavStore.getState().setMainPage('chat')
+          void selectChat(d.chatId, { force: true })
+        }
         return
       }
       if (typeof d.text !== 'string') return
@@ -2742,7 +2751,7 @@ const chatId = compactingCurrentChatIdRef.current
         .catch(() => {})
     })
     return () => { off?.() }
-  }, [handleSend, handleDraftChange, addMessage, setCurrentChat])
+  }, [handleSend, handleDraftChange, addMessage, selectChat])
 
   // ── plugins:reply-chunk — стриминг ответа плагина в текущий чат ──
   //   begin: сообщение уже создано в БД с пустым контентом → добавляем в store
