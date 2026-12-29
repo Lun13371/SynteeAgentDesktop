@@ -210,7 +210,7 @@ function loadInspectorComponent() {
     react: React,
     './contextDetailUtils': utils,
     '../AppIcon/AppIcon': { __esModule: true, default: ({ name }) => React.createElement('span', { 'data-icon': name }) },
-    '../ContextManager/ContextManager': { __esModule: true, default: () => React.createElement('div', { className: 'mock-context-manager' }) },
+    '../ContextManager/ContextManager': { __esModule: true, default: ({ onClose }) => React.createElement('div', { className: 'mock-context-manager', 'data-has-close': String(Boolean(onClose)) }) },
     '../../../utils/compactThresholds': {
       getCompactThresholds: (limit) => ({ recommendAt: limit * 0.5, repeatAt: limit * 0.8, lightAt: limit * 0.6, autoAt: Math.round(limit * 0.75) }),
     },
@@ -277,8 +277,13 @@ test('RightPanel и ContextRing знают про вкладку «Контек�
   assert.match(rp, /panelKind === 'context' && currentChatId/)
 
   const ring = fs.readFileSync(path.join(root, 'src/renderer/src/components/ui/ContextRing/ContextRing.tsx'), 'utf8')
-  assert.match(ring, /ctx-detail-launch/)
-  assert.match(ring, /Подробный анализ/)
+  // Одна компактная кнопка «Подробнее» в ряду действий вместо отдельной широкой полосы.
+  assert.match(ring, /ctx-act-btn--detail/)
+  assert.match(ring, /Подробнее/)
+  assert.match(ring, /openContextInspector\('overview'\)/)
+  // Отдельной модалки управления в кольце больше нет — только вкладка правой панели.
+  assert.doesNotMatch(ring, /ContextManager/)
+  assert.doesNotMatch(ring, /managerChatId/)
 
   const store = loadTs('src/renderer/src/store/ui.store.ts', {
     zustand: { create: () => () => ({}) },

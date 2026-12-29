@@ -19,14 +19,6 @@
   flex-shrink: 0;
 }
 .ctx-ring-btn:hover { opacity: 0.8; }
-.ctx-detail-launch {
-  width: 100%; display: flex; align-items: center; gap: 7px;
-  padding: 8px 12px; border: none; border-top: 1px solid var(--border);
-  background: transparent; color: var(--text-primary); cursor: pointer;
-  font-size: 11.5px; font-weight: 500; text-align: left; transition: background 0.15s;
-}
-.ctx-detail-launch span { flex: 1; }
-.ctx-detail-launch:hover { background: var(--overlay-2); }
 
 /* Тултип */
 .ctx-tooltip {
@@ -498,7 +490,13 @@
   text-overflow: ellipsis;
 }
 .ctx-panel .ctx-actions .ctx-act-btn { flex: 1 1 auto; min-width: 0; }
-.ctx-panel .ctx-actions .ctx-act-btn--manage { flex: 0 0 auto; }
+/* Кнопка «Подробнее» — переход во вкладку правой панели: компактная, с иконкой. */
+.ctx-panel .ctx-actions .ctx-act-btn--detail {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
 .ctx-act-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 /* Работы нет (чистить нечего): приглушённая кнопка-статус, не призыв. */
 .ctx-act-btn--idle {

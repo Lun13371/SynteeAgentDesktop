@@ -39,7 +39,7 @@ test('billing panel shows incomplete totals even when every accepted request lac
   const React = require('react')
   const { renderToStaticMarkup } = require('react-dom/server')
   let state = 0
-  const states = [true, null, null, { bottom: 0, left: 0 }, null, false]
+  const states = [true, null, { bottom: 0, left: 0 }, null, false]
   const { default: ContextRing } = load('src/renderer/src/components/ui/ContextRing/ContextRing.tsx', {
     react: { useState: initial => [states[state++] ?? initial, () => {}], useRef: current => ({ current }), useEffect: () => {} },
     'react-dom': { createPortal: children => children },
@@ -48,6 +48,7 @@ test('billing panel shows incomplete totals even when every accepted request lac
     '../ContextManager/ContextManager': { default: () => null, __esModule: true },
     '../../../store/auth.store': { useAuthStore: selector => selector({ user: null }) },
     '../../../utils/popupAnchor': {},
+    '../../../utils/contextInspectorActions': { openContextInspector: () => {} },
     // Пороги/настройки сжатия: кольцо читает их для блока рекомендации.
     // Здесь не предмет теста (проверяется биллинг), поэтому — заглушки;
     // пороги 0 отключают блок рекомендации, не влияя на суммы.

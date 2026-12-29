@@ -155,7 +155,7 @@ test('ContextRing показывает профиль, активный бюдж
   const { renderToStaticMarkup } = require('react-dom/server')
   const compactState = load('src/shared/compactState.ts', {})
   let stateIndex = 0
-  const states = [true, null, null, { bottom: 0, left: 0, maxHeight: 320 }, null, false, false, false, true]
+  const states = [true, null, { bottom: 0, left: 0, maxHeight: 320 }, null, false, false, false, true]
   const { default: ContextRing } = load('src/renderer/src/components/ui/ContextRing/ContextRing.tsx', {
     react: {
       useState: initial => [states[stateIndex++] ?? initial, () => {}],
@@ -238,7 +238,7 @@ function renderRingWithContinuity(infoContinuity, extraStates = []) {
   const { renderToStaticMarkup } = require('react-dom/server')
   const compactState = load('src/shared/compactState.ts', {})
   let stateIndex = 0
-  const states = [true, null, null, { bottom: 0, left: 0, maxHeight: 320 }, null, false, false, false, true, ...extraStates]
+  const states = [true, null, { bottom: 0, left: 0, maxHeight: 320 }, null, false, false, false, true, ...extraStates]
   const { default: ContextRing } = load('src/renderer/src/components/ui/ContextRing/ContextRing.tsx', {
     react: {
       useState: initial => [states[stateIndex++] ?? initial, () => {}],

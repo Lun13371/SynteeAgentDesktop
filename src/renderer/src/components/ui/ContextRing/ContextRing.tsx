@@ -3,7 +3,6 @@ import { createPortal } from 'react-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import type { ContextInfo } from '../../../hooks/useContextCounter'
 import AppIcon from '../AppIcon/AppIcon'
-import ContextManager from '../ContextManager/ContextManager'
 import { chatColumnRight } from '../../../utils/popupAnchor'
 import { useSettingsStore } from '../../../store/settings.store'
 import { openContextInspector } from '../../../utils/contextInspectorActions'
@@ -74,7 +73,6 @@ export default function ContextRing({
   onCompactCancel, compactActive, compactPhase, compactTrigger,
 }: ContextRingProps) {
   const [panelOpen, setPanelOpen] = useState(false)
-  const [managerChatId, setManagerChatId] = useState<string | null>(null)
   const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(null)
   const [panelPos, setPanelPos] = useState({ bottom: 0, left: 0, maxHeight: 0 })
   const ringRef = useRef<HTMLButtonElement>(null)
@@ -262,7 +260,7 @@ export default function ContextRing({
         aria-label={info
           ? `Контекст: ${percent.toFixed(1)}%, ${profileLabel}${budgetTarget > 0 ? `, бюджет ${formatNum(budgetTarget)} tok` : ''}${hasCacheTelemetry ? `, кэш ${cacheShare}%` : ''}`
           : 'Контекст'}
-        onClick={() => { setTooltipPos(null); if (!info && chatId) { setManagerChatId(chatId); return }; if (panelOpen) setPanelOpen(false); else openPanel() }}
+        onClick={() => { setTooltipPos(null); if (!info && chatId) { openContextInspector('overview'); return }; if (panelOpen) setPanelOpen(false); else openPanel() }}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
         title=""
@@ -646,37 +644,22 @@ export default function ContextRing({
                             {compactSuggestion.label}
                           </button>
                         ))}
-                    {chatId && (
-                      <button
-                        type="button"
-                        className="context-manager-launch ctx-act-btn ctx-act-btn--manage"
-                        onClick={() => {
-                          setPanelOpen(false)
-                          setManagerChatId(chatId)
-                        }}
-                        title="Управлять контекстом: история, архив инструментов, файлы"
-                      >
-                        Управление
-                      </button>
+                        {chatId && (
+                          <button
+                            type="button"
+                            className="context-manager-launch ctx-act-btn ctx-act-btn--detail"
+                            onClick={() => {
+                              setPanelOpen(false)
+                              openContextInspector('overview')
+                            }}
+                            title="Анализ и управление контекстом — во вкладке правой панели"
+                          >
+                            <AppIcon name="chart" size="xs" tone="muted" />
+                            Подробнее
+                          </button>
+                        )}
+                      </div>
                     )}
-                  </div>
-                )}
-
-                {chatId && (
-                  <button
-                    type="button"
-                    className="ctx-detail-launch"
-                    onClick={() => {
-                      setPanelOpen(false)
-                      openContextInspector()
-                    }}
-                    title="Открыть полный анализ контекста во вкладке правой панели"
-                  >
-                    <AppIcon name="chart" size="xs" tone="muted" />
-                    <span>Подробный анализ</span>
-                    <AppIcon name="chevronRight" size="xs" tone="muted" />
-                  </button>
-                )}
 
                     {compactActive && (
                       // Реальный этап операции, а не выдуманный процент.
@@ -847,14 +830,6 @@ export default function ContextRing({
         </AnimatePresence>,
         document.body
       )}
-      <AnimatePresence onExitComplete={() => ringRef.current?.focus()}>
-        {managerChatId && managerChatId === chatId && <ContextManager
-          key={managerChatId}
-          chatId={managerChatId}
-          onClose={() => setManagerChatId(null)}
-          returnFocus={() => ringRef.current?.focus()}
-        />}
-      </AnimatePresence>
     </>
   )
 }

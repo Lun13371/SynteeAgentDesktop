@@ -104,6 +104,12 @@ export default function ContextInspector({ chatId }: { chatId: string }) {
       setSnapMode('next')
       void loadDetail('next')
     }
+    const onOpenMode = (e: Event) => {
+      const custom = e as CustomEvent<{ mode?: TabMode }>
+      const next = custom.detail?.mode === 'manage' ? 'manage' : 'overview'
+      setMode(next)
+      if (next === 'overview') void loadDetail(snapModeRef.current)
+    }
     const offCompact = window.syntee.chat.onCompactState?.((data) => {
       if (data?.chatId === chatId) {
         setCompactActive(Boolean(data.active))
@@ -112,11 +118,13 @@ export default function ContextInspector({ chatId }: { chatId: string }) {
     })
     window.addEventListener('syntee:context-detail-refresh', onRefresh)
     window.addEventListener('syntee:context-back-overview', onBackToOverview)
+    window.addEventListener('syntee:context-open-mode', onOpenMode)
     return () => {
       offDetail?.()
       offCompact?.()
       window.removeEventListener('syntee:context-detail-refresh', onRefresh)
       window.removeEventListener('syntee:context-back-overview', onBackToOverview)
+      window.removeEventListener('syntee:context-open-mode', onOpenMode)
     }
   }, [chatId, loadDetail])
 
@@ -186,11 +194,6 @@ export default function ContextInspector({ chatId }: { chatId: string }) {
     ? snapshot
     : null
 
-  const cleanView = useCallback(() => {
-    setSnapMode('next')
-    void loadDetail('next')
-  }, [loadDetail])
-
   if (!chatId) return <div className="ci-empty">Откройте чат, чтобы увидеть анализ его контекста.</div>
 
   return (
@@ -222,7 +225,7 @@ export default function ContextInspector({ chatId }: { chatId: string }) {
 
       {mode === 'manage' ? (
         <div className="ci-manage-scroll">
-          <ContextManager chatId={chatId} embedded onClose={() => { setMode('overview'); cleanView() }} />
+          <ContextManager chatId={chatId} />
         </div>
       ) : (
         <div className="ci-scroll">
@@ -252,10 +255,6 @@ export default function ContextInspector({ chatId }: { chatId: string }) {
 
       {mode === 'overview' && (
         <div className="ci-footer">
-          <button type="button" className="ci-footer-manage" onClick={() => setMode('manage')}>
-            <AppIcon name="settings" size="xs" tone="muted" />
-            Управление
-          </button>
           <button type="button" className="ci-footer-compact" disabled={compactActive} onClick={handleCompact}>
             {compactActive ? 'Сжатие…' : (viewSnapshot?.insights.cleanup?.available ? 'Очистить контекст' : 'Сжать контекст')}
           </button>
