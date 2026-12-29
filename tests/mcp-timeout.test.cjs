@@ -64,7 +64,9 @@ test('MCP applies configured SDK timeouts and propagates both timeout and user c
   abort.abort()
   assert.match((await pending).error, /отменён/)
   assert.equal((await client.callTool('stats', {})).output, '2')
-  assert.deepEqual(await client.callTool('failure', {}), { success: false, output: '', error: 'fixture failure' })
+  // isError: текст ошибки сервера кладётся и в output, и в error — вызывающий
+  // (агент, Code Mode) видит конкретную причину, а не пустой результат.
+  assert.deepEqual(await client.callTool('failure', {}), { success: false, output: 'fixture failure', error: 'fixture failure' })
 
   const code = await executeCode({
     code: "const analysis = await tools.call('mcp__fixture__slow', { ms: 700 }); return analysis.output.toUpperCase();",

@@ -71,7 +71,11 @@ test('static prefix and dynamic tail stay inside their budgets', () => {
   // (правила + секция Extensions), т.е. тест был красным ДО правок каталога
   // расширений. Сейчас ~8454. Порог по-прежнему ловит откат к раздутому виду,
   // а не мелочи в несколько строк.
-  assert.ok(parts.staticPart.length < 8700, `static prefix is ${parts.staticPart.length} chars`)
+  // Порог поднят 29.12.2026 (1.1.8): секция Code mode описывает fetch(),
+  // живой доступ к MCP/плагинам, формат ошибок и пагинацию read_mcp_result —
+  // это +1024 символа осознанно (статика 9862). Порог держит тот же смысл:
+  // ловит возврат вырезанных справок, а не рабочие инструкции инструмента.
+  assert.ok(parts.staticPart.length < 10000, `static prefix is ${parts.staticPart.length} chars`)
   assert.ok(parts.dynamicPart.length < 2500, `dynamic tail is ${parts.dynamicPart.length} chars`)
   // Статика не должна вернуть вырезанную справку по установке расширений.
   assert.ok(!parts.staticPart.includes('"mcpServers"'), 'MCP record format is loaded on demand, not on every chat')
