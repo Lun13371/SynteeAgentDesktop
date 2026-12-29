@@ -59,6 +59,8 @@ export interface ContextCountedInfo {
     toolResults?: number
     protocol?: number
   }
+  /** Детальная разбивка этого запроса (считается по реальному массиву перед HTTP-вызовом). */
+  detail?: import('../../shared/types/contextDetail').ContextDetailSnapshot
 }
 
 export interface AgentCallbacks {
@@ -91,6 +93,7 @@ export interface AgentCallbacks {
    *  (system[0] + history с tool_calls + current user + любые инъекции).
    *  breakdown консистентен с computeContextSnapshot. */
   onContextUpdate?: (info: ContextCountedInfo) => void
+  onSmartReview?: (info: import('../../shared/compactPreview').SmartStatus) => void
   onUsage?: (promptTokens: number, completionTokens: number, cacheReadTokens?: number, cacheWriteTokens?: number) => void
   /**
    * Подтверждение действия. Возвращает boolean (одноразовое решение) или
@@ -312,12 +315,12 @@ export interface AgentCallbacks {
     amount?: number
     tabId?: string
     reason?: string
-    /** request_access: браузер/картинки — тумблеры чата; skill/mcp — доступ к расширению. */
-    capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp'
-    /** request_access для skill/mcp: id из list_extensions. */
+    /** request_access: браузер/картинки — тумблеры чата; skill/mcp/plugin — доступ к расширению. */
+    capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp' | 'plugin'
+    /** request_access для skill/mcp/plugin: id из list_extensions. */
     extensionId?: string
     ms?: number
-  }) => Promise<{ success: boolean; output?: string; error?: string; enabled?: boolean; capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp'; imageBase64?: string; tools?: Array<Record<string, unknown>> }>
+  }) => Promise<{ success: boolean; output?: string; error?: string; enabled?: boolean; capability?: 'browser_control' | 'image_generation' | 'skill' | 'mcp' | 'plugin'; imageBase64?: string; tools?: Array<Record<string, unknown>> }>
 }
 
 export interface AgentSummaryDetails {
@@ -347,6 +350,8 @@ export type AgentMessage = {
   name?: string
   /** Internal compaction metadata; never part of a provider message. */
   janitorProtected?: boolean
+  /** Сообщение уже заменено проекцией со ссылкой на recall-архив (оригинал в архиве). */
+  janitorCollapsed?: boolean
   // Anthropic extended thinking blocks. When the model returns thinking
   // followed by tool_use, the thinking blocks MUST be echoed back in the
   // next round alongside the assistant's tool_use — otherwise Anthropic

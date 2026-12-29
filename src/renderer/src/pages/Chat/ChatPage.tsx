@@ -545,6 +545,14 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   }, [currentChatId])
 
   const [reasoningValue, setReasoningValue] = useState('')
+  // false, пока per-chat уровень текущего чата не загружен из БД: до этого
+  // нельзя валидировать его шкалой модели и подставлять в запрос как свой.
+  const [reasoningLoaded, setReasoningLoadedState] = useState(false)
+  const reasoningLoadedRef = useRef(false)
+  const setReasoningLoaded = useCallback((ready: boolean) => {
+    reasoningLoadedRef.current = ready
+    setReasoningLoadedState(ready)
+  }, [])
   // Глобальный reasoning (дефолт для чатов без своего значения) и ref текущего
   // значения — для наследования при создании нового чата.
   const globalReasoningRef = useRef<string>('')
@@ -576,6 +584,8 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   // было целиком (раньше фильтр по currentChatId терял начало стрима).
   // В state — текст только для текущего чата (для рендера).
   const [compactingSummary, setCompactingSummary] = useState('')
+  const [compactingModel, setCompactingModel] = useState<{ modelId: string; isFallback?: boolean } | null>(null)
+  const compactingModelsRef = useRef<Map<string, { modelId: string; isFallback?: boolean }>>(new Map())
   const compactingSummariesRef = useRef<Map<string, string>>(new Map())
   useEffect(() => {
     const api = window.syntee?.chat as unknown as {
@@ -638,15 +648,17 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   const handleReasoningChange = useCallback((value: string) => {
     setReasoningValue(value)
     reasoningRef.current = value
+    setReasoningLoaded(true)
     // Per-chat: уровень мышления пишется в чат. Глобальная настройка тоже
     // обновляется — она дефолт для новых чатов и чатов без своего значения.
+    globalReasoningRef.current = value
     const cid = currentChatIdRef.current
     if (cid) {
       lastUserPickRef.current = { chatId: cid, ts: Date.now() }
       window.syntee.chat.setReasoning(cid, value).catch(() => {})
     }
     window.syntee.settings.set('reasoningValue', value).catch(() => {})
-  }, [])
+  }, [setReasoningLoaded])
 
   const handleMainModelChange = useCallback(async (modelId: string, providerId: string) => {
     setMainModelId(modelId)
@@ -687,6 +699,7 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
           if (cid) {
             try { chatModel = await window.syntee.chat.getModel(cid) } catch { /* ok */ }
           }
+          if (currentChatIdRef.current !== cid) return
           const resolved = chatModel
             ? { modelId: chatModel.modelId, providerId: chatModel.modelProvider }
             : globalMainModelRef.current
@@ -700,14 +713,22 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
     window.syntee.settings.get('reasoningValue').then(async (v: unknown) => {
       if (typeof v === 'string') globalReasoningRef.current = v
       // Ре-резолв для уже открытого чата: если у него нет своего значения —
-      // применяем глобальное (как с моделью выше).
+      // применяем глобальное. Обязательно перепроверяем currentChatIdRef ПОСЛЕ
+      // await: за время IPC пользователь мог переключиться в другой чат, и
+      // подставлять значение чата, для которого запрашивали, нельзя.
       const cid = currentChatIdRef.current
+      const restoreStartedAt = Date.now()
       let chatReasoning: string | null = null
       if (cid) {
         try { chatReasoning = await window.syntee.chat.getReasoning(cid) } catch { /* ok */ }
       }
+      if (currentChatIdRef.current !== cid) return
+      const pick = lastUserPickRef.current
+      if (pick && pick.chatId === cid && pick.ts >= restoreStartedAt) return
       const resolved = chatReasoning ?? globalReasoningRef.current
-      if (resolved && reasoningRef.current !== resolved) setReasoningValue(resolved)
+      reasoningRef.current = resolved
+      setReasoningValue(resolved)
+      if (cid) setReasoningLoaded(true)
     }).catch(() => {})
   }, [])
 
@@ -901,12 +922,17 @@ const chatId = compactingCurrentChatIdRef.current
       setCompactingSummary(chatId ? compactingSummariesRef.current.get(chatId) ?? '' : '')
     }
     const off = window.syntee.on('chat:compact-stream', (data: unknown) => {
-      const d = data as { chatId: string; chunk?: string; start?: boolean }
-      // Без фильтра по currentChatId: стрим может идти в чат, который
-      // пользователь сейчас не открыл — копим в Map, чтобы при возврате
-      // резюме показалось целиком.
+      const d = data as { chatId: string; chunk?: string; start?: boolean; modelId?: string; isFallback?: boolean }
       if (d.start) {
         compactingSummariesRef.current.delete(d.chatId)
+        if (d.modelId) {
+          const m = { modelId: d.modelId, isFallback: d.isFallback }
+          compactingModelsRef.current.set(d.chatId, m)
+          if (d.chatId === currentChatId) setCompactingModel(m)
+        } else {
+          compactingModelsRef.current.delete(d.chatId)
+          if (d.chatId === currentChatId) setCompactingModel(null)
+        }
         if (d.chatId === currentChatId) {
           if (frame) cancelAnimationFrame(frame)
           frame = 0
@@ -926,6 +952,7 @@ const chatId = compactingCurrentChatIdRef.current
   // Смена чата — показываем накопленное резюме сжимаемого чата (если
   // вернулись в него), иначе пусто. Сама Map чистится по завершении /compact.
   useEffect(() => {     setCompactingSummary(currentChatId ? compactingSummariesRef.current.get(currentChatId) ?? '' : '') }, [currentChatId])
+  useEffect(() => { setCompactingModel(currentChatId ? compactingModelsRef.current.get(currentChatId) ?? null : null) }, [currentChatId])
 
   // Смена чата — очищаем множество анимированных id, чтобы сообщения нового
   // чата анимировались при появлении (как при полном перемонте раньше).
@@ -1170,7 +1197,9 @@ const chatId = compactingCurrentChatIdRef.current
         setMainModelId(globalMainModelRef.current.modelId)
         setMainModelProviderId(globalMainModelRef.current.providerId)
       }
+      reasoningRef.current = globalReasoningRef.current
       setReasoningValue(globalReasoningRef.current)
+      setReasoningLoaded(false)
       return
     }
     // Отменяем pending-debounce от прежнего чата
@@ -1191,9 +1220,18 @@ const chatId = compactingCurrentChatIdRef.current
         setMainModelId(globalMainModelRef.current.modelId)
         setMainModelProviderId(globalMainModelRef.current.providerId)
       }
+      reasoningRef.current = globalReasoningRef.current
       setReasoningValue(globalReasoningRef.current)
+      setReasoningLoaded(true)
       return
     }
+
+    // Сразу уходим с уровня предыдущего чата на глобальный дефолт (синхронно
+    // в ref, чтобы отправка не унесла уровень прошлого чата), а реальное
+    // per-chat значение подставится после чтения из БД ниже.
+    setReasoningLoaded(false)
+    reasoningRef.current = globalReasoningRef.current
+    setReasoningValue(globalReasoningRef.current)
 
     // ── Восстановление модели + уровня мышления ────────────────────────────
     // ОТДЕЛЬНАЯ цепочка от modes/draft-загрузки: раньше модель сидела в общем
@@ -1211,9 +1249,13 @@ const chatId = compactingCurrentChatIdRef.current
       ]).then(([chatModel, chatReasoning]) => {
         // Guard: пользователь мог уйти на другой чат, пока грузилось.
         if (targetChatId !== prevChatIdRef.current) return
-        // Pick-guard: свежий ручной выбор в этом чате важнее restore.
+        // Pick-guard: свежий ручной выбор в этом чате важнее restore (reasoning
+        // при этом всё равно помечаем загруженным, чтобы включить валидацию).
         const pick = lastUserPickRef.current
-        if (pick && pick.chatId === targetChatId && pick.ts > restoreStartedAt) return
+        if (pick && pick.chatId === targetChatId && pick.ts >= restoreStartedAt) {
+          setReasoningLoaded(true)
+          return
+        }
         const cm = chatModel as { modelId: string; modelProvider: string } | null
         const resolvedModel = cm
           ? { modelId: cm.modelId, providerId: cm.modelProvider }
@@ -1223,7 +1265,9 @@ const chatId = compactingCurrentChatIdRef.current
           setMainModelProviderId(resolvedModel.providerId)
         }
         const resolvedReasoning = (chatReasoning as string | null) ?? globalReasoningRef.current
+        reasoningRef.current = resolvedReasoning
         setReasoningValue(resolvedReasoning)
+        setReasoningLoaded(true)
       }).catch(() => { /* оба промиса уже имеют catch — сюда не попадём */ })
     }
 
@@ -1634,34 +1678,26 @@ const chatId = compactingCurrentChatIdRef.current
     if (veilHideTimerRef.current) clearTimeout(veilHideTimerRef.current)
   }, [])
 
-  const selectChat = useCallback(async (id: string) => {
+  const selectChat = useCallback(async (id: string, opts?: { force?: boolean }) => {
     // Номер попытки: при быстрых кликах A→B→C каждая ветка ниже проверяет,
     // что её не перебили, — иначе поздний await вернул бы UI на уже
     // покинутый чат и снял вуаль поверх чужого контента.
     const seq = ++chatSwitchSeqRef.current
     const st0 = useChatStore.getState()
-    // Клик по уже активному чату — ничего не перерисовываем. Сюда же
-    // попадает возврат в текущий чат, пока предыдущий свич ещё ждал кадр
-    // под вуалью: отменяем его (seq уже сдвинут) и вуаль убираем.
-    if (st0.currentChatId === id) {
+    // Окно messages должно принадлежать текущему чату. После внешнего
+    // setCurrentChat (уведомление/плагин/старый код) окно могло остаться от
+    // прежнего чата — тогда простой return оставлял «селектор один, лента другая».
+    const windowMatches = st0.messages.every(m => m.chatId === id)
+    // Клик по уже активному чату с корректным окном — ничего не перерисовываем.
+    // opts.force (уведомление / Spotlight) — всё равно сверяем хвост с БД,
+    // чтобы сразу показать финальный ответ агента, а не устаревший кэш.
+    if (st0.currentChatId === id && windowMatches && !opts?.force) {
+      markChatRead(id)
       hideVeil()
       return
     }
-    // Был ли уже открыт какой-то чат. При первом открытии (boot, экран пуст)
-    // вуаль не нужна — маскировать нечего, и лишний кадр задержки ни к чему.
     const hadChat = !!st0.currentChatId
-
-    // НЕ прыгаем в низ здесь: лента ещё показывает сообщения старого чата, и
-    // прыжок увёл бы в низ именно её, а новый чат открылся бы с унаследованным
-    // scrollTop. Прыжок делает pinOnCommit + useLayoutEffect эффект — ровно
-    // после коммита сообщений целевого чата.
-    // Сбрасываем unread-бейдж этого чата (пользователь его увидел)
     markChatRead(id)
-
-    // Активный чат переключаем СРАЗУ: подсветка вкладки/строки сайдбара и
-    // верхний кластер должны отреагировать на клик мгновенно. Лента при этом
-    // ещё показывает сообщения старого чата (messages — общее поле стора),
-    // их подменит ветка ниже — уже под вуалью.
     setCurrentChat(id)
 
     const cached = useChatStore.getState().messagesByChat[id]
@@ -1713,9 +1749,15 @@ const chatId = compactingCurrentChatIdRef.current
           // live-пузырём. Не трогаем кэш пока liveByChat[chatId].isTyping.
           if (st.liveByChat[id]?.isTyping) return
           const c = st.messagesByChat[id]
-          const cachedLastId = c?.messages.length ? c.messages[c.messages.length - 1].id : null
-          const freshLastId = r.messages.length ? r.messages[r.messages.length - 1].id : null
-          if (cachedLastId !== freshLastId) {
+          const cachedLast = c?.messages.length ? c.messages[c.messages.length - 1] : undefined
+          const freshLast = r.messages.length ? r.messages[r.messages.length - 1] : undefined
+          // Сверяем не только id хвоста: финальное сообщение приходит с тем же
+          // id, что и checkpoint-partial, но с полным текстом/шагами.
+          const lastChanged = cachedLast?.id !== freshLast?.id
+            || cachedLast?.content !== freshLast?.content
+            || cachedLast?.toolSteps?.length !== freshLast?.toolSteps?.length
+          const windowMismatch = !!c && c.messages.some(m => m.chatId !== id)
+          if (lastChanged || (c?.messages.length ?? 0) !== r.messages.length || windowMismatch) {
             if (isCurrent) pinOnCommit(id, r.messages)
             setMessagesWindow(id, r.messages, r.hasMore)
           } else if (isCurrent && st.hasOlderMessages !== r.hasMore) {
@@ -1767,6 +1809,16 @@ const chatId = compactingCurrentChatIdRef.current
     }
     // Deps: все используемые значения — стабильные store-actions/useCallback'и.
   }, [setCurrentChat, markChatRead, setMessagesWindow, setHasOlderMessages, pinOnCommit, showVeil, hideVeil])
+
+  // Страховка от любых прямых setCurrentChat (плагины, старые пути): если окно
+  // messages осталось от другого чата — догружаем окно для currentChatId.
+  useEffect(() => {
+    if (!currentChatId) return
+    if (messages.every(m => m.chatId === currentChatId)) return
+    void selectChat(currentChatId, { force: true })
+    // Только по смене currentChatId — не на каждое сообщение в ленте.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentChatId])
 
   const createNewChat = useCallback(async (projectId?: string) => {
     let pid = projectId ?? activeProjectId
@@ -1860,7 +1912,7 @@ const chatId = compactingCurrentChatIdRef.current
   // Мост для TitleBar (он рендерится в App и не видит колбэки ChatPage).
   // ChatPage keep-alive (всегда смонтирован) → регистрация живёт всю сессию.
   useEffect(() => {
-    tabActions.selectChat = (id) => { void selectChat(id) }
+    tabActions.selectChat = (id, opts) => { void selectChat(id, opts) }
     tabActions.createInContext = () => {
       // Новый чат в контексте текущего: чат проекта → новый чат в том же
       // проекте; чат без проекта → новый чат без проекта.
@@ -2131,6 +2183,11 @@ const chatId = compactingCurrentChatIdRef.current
       return
     }
 
+    if (slash?.command.name === 'context') {
+      const { openContextInspector } = await import('../../utils/contextInspectorActions')
+      openContextInspector()
+      return
+    }
     if (slash?.command.name === 'clear') {
       if (currentChatId) {
         // Как в [CC]: `/clear` начинает разговор заново и снимает активную цель.
@@ -2176,11 +2233,9 @@ const chatId = compactingCurrentChatIdRef.current
         if (result.chatId) {
           const all: Chat[] = await window.syntee.chat.getAll()
           setChats(all)
-          setCurrentChat(result.chatId)
-          // Лента нового чата приедет из БД по смене currentChatId — здесь её
-          // не подменяем. (Раньше тут оставался copy-paste блок от /compact:
-          // он обращался к result.stats/pendingScrollToDividerRef, которых у
-          // форка нет — мёртвая ветка и ошибка типов.)
+          // Полный selectChat: по голому setCurrentChat лента сама из БД
+          // не загружалась и оставалась от чата, от которого форкали.
+          await selectChat(result.chatId, { force: true })
           toast(`Чат форкнут: ${result.title ?? 'новый чат'}`, 'success')
         }
       } catch (e) {
@@ -2479,9 +2534,10 @@ const chatId = compactingCurrentChatIdRef.current
       oneShotAllowedTools,
       oneShotMode,
       // Уровень мышления из UI на момент клика (source of truth). Гарантирует:
-      // что видно в селекторе — то и уходит в запрос, независимо от гонок
-      // restore-цепочки и записи chat:setReasoning в БД.
-      reasoningValue: reasoningRef.current,
+      // что видно в селекторе — то и уходит в запрос. Если per-chat уровень
+      // ещё не загружен (reasoningLoaded=false) — передаём undefined, чтобы
+      // main взял значение именно этого чата из БД, а не предыдущего чата.
+      reasoningValue: reasoningLoadedRef.current ? (reasoningRef.current || undefined) : undefined,
       // Прикреплённые файлы/изображения. main-процесс инлайнит текстовые
       // файлы в content, картинки передаёт как путь (vision — Phase 2).
       // Включая вложения реплайнутых сообщений (source:'reply').
@@ -2655,7 +2711,10 @@ const chatId = compactingCurrentChatIdRef.current
       if (!d) return
       // open — переключить активный чат (chats.open из плагина).
       if (d.action === 'open') {
-        if (d.chatId) setCurrentChat(d.chatId)
+        if (d.chatId) {
+          useNavStore.getState().setMainPage('chat')
+          void selectChat(d.chatId, { force: true })
+        }
         return
       }
       if (typeof d.text !== 'string') return
@@ -2697,7 +2756,7 @@ const chatId = compactingCurrentChatIdRef.current
         .catch(() => {})
     })
     return () => { off?.() }
-  }, [handleSend, handleDraftChange, addMessage, setCurrentChat])
+  }, [handleSend, handleDraftChange, addMessage, selectChat])
 
   // ── plugins:reply-chunk — стриминг ответа плагина в текущий чат ──
   //   begin: сообщение уже создано в БД с пустым контентом → добавляем в store
@@ -3060,11 +3119,12 @@ const chatId = compactingCurrentChatIdRef.current
         isPinned: 0,
         slashCommand: { name: 'compact', args: 'pending' },
         compactLiveSummary: compactingSummary,
+        ...(compactingModel ? { compactLiveModel: compactingModel } : {}),
       } as Message & { compactLiveSummary?: string }]
     }
     return result
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages, showLiveBubble, liveMsgId, isManualCompactingHere, planningMode, compactingSummary])
+  }, [messages, showLiveBubble, liveMsgId, isManualCompactingHere, planningMode, compactingSummary, compactingModel])
 
   // getItemKey: привязываем кэш высот к message.id (не к индексу позиции) —
   // иначе при замене массива (compact вставляет divider, окно сдвигается на 1)
@@ -3152,7 +3212,7 @@ const chatId = compactingCurrentChatIdRef.current
     return virtualizer.measureElement(el)
   }, [virtualizer])
 
-  // ── Переход к сообщению из навигатора (миникарта/поиск) ───────────────────
+  // ── Переход к сообщению из навигатора (миникарта/поиск/инспектор контекста) ──
   // Раньше клик по карте делал unpin() + scrollToIndex, и якорь-гард автоскролла
   // мгновенно возвращал ленту на старое место. useMessageJump проводит прыжок
   // через режим подавления гарда, доводит позицию по фактическому ряду и
@@ -3178,6 +3238,53 @@ const chatId = compactingCurrentChatIdRef.current
     () => chats.find(c => c.id === currentChatId)?.messageCount,
     [chats, currentChatId]
   )
+
+  // События из вкладки «Контекст» правой панели:
+  //  • syntee:context-compact-request — та же умная кнопка сжатия, что и в кольце;
+  //  • syntee:jump-to-message — прыжок к сообщению с догрузкой старых страниц.
+  useEffect(() => {
+    const onCompactReq = (e: Event) => {
+      const detail = (e as CustomEvent<{ chatId?: string; suggested?: boolean }>).detail
+      if (!detail?.chatId || detail.chatId !== currentChatIdRef.current) return
+      void runCompact(undefined, { suggested: true })
+    }
+    const onJump = async (e: Event) => {
+      const detail = (e as CustomEvent<{ chatId?: string; messageId?: string }>).detail
+      if (!detail?.messageId || detail.chatId !== useChatStore.getState().currentChatId) return
+      const targetId = detail.messageId
+      const tryJump = (): boolean => {
+        const list = useChatStore.getState().messages
+        const idx = list.findIndex(m => m.id === targetId)
+        if (idx >= 0) { jumpToMessageIndex(idx); return true }
+        return false
+      }
+      if (tryJump()) return
+      // Сообщение за пределами текущего окна истории — подгружаем старые страницы.
+      let guard = 0
+      while (guard++ < 24) {
+        const st = useChatStore.getState()
+        const oldest = st.messages[0]
+        if (!oldest || !st.hasOlderMessages || st.currentChatId !== detail.chatId) break
+        const res = await window.syntee.chat.getMessagesPage(st.currentChatId, 80, oldest.createdAt, oldest.id) as { messages: Message[]; hasMore: boolean }
+        if (useChatStore.getState().currentChatId !== detail.chatId) return
+        prependOlderMessages(st.currentChatId, res.messages, res.hasMore)
+        await new Promise(r => setTimeout(r, 50))
+        const list = useChatStore.getState().messages
+        const idx = list.findIndex(m => m.id === targetId)
+        if (idx >= 0) {
+          requestAnimationFrame(() => { jumpToMessageIndex(idx) })
+          return
+        }
+      }
+      toast('Сообщение находится в архиве или за границей контекста и не попало в ленту', 'info')
+    }
+    window.addEventListener('syntee:context-compact-request', onCompactReq)
+    window.addEventListener('syntee:jump-to-message', onJump)
+    return () => {
+      window.removeEventListener('syntee:context-compact-request', onCompactReq)
+      window.removeEventListener('syntee:jump-to-message', onJump)
+    }
+  }, [runCompact, jumpToMessageIndex, prependOlderMessages, toast])
 
   // Принудительный перемер смонтированных рядов: дёргает virtualizer.resizeItem
   // с реальной высотой DOM для каждого видимого ряда. Лечит устаревший кэш высот
@@ -3567,6 +3674,7 @@ const chatId = compactingCurrentChatIdRef.current
               mainModelProviderId={mainModelProviderId}
               onMainModelChange={handleMainModelChange}
               reasoningValue={reasoningValue}
+              reasoningLoaded={reasoningLoaded}
               onReasoningChange={handleReasoningChange}
               planningMode={planningMode}
               onPlanningModeChange={handlePlanningModeChange}

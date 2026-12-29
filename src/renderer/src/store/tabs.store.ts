@@ -129,11 +129,28 @@ export function openInSplit(chat: Chat): boolean {
 // монтировании; ChatPage keep-alive → регистрация живёт всю сессию.
 // Не в Zustand — функции не данные, подписки на них не нужны.
 export const tabActions: {
-  selectChat: ((id: string) => void) | null
+  selectChat: ((id: string, opts?: { force?: boolean }) => void) | null
   /** Создать чат в контексте текущего: чат проекта → новый чат в том же
    *  проекте; чат без проекта → новый чат без проекта. */
   createInContext: (() => void) | null
 } = {
   selectChat: null,
   createInContext: null,
+}
+
+/**
+ * Полноценное открытие чата извне ChatPage (уведомление Windows, Spotlight,
+ * Git Sync, quick-ask). В отличие от «голого» setCurrentChat загружает историю
+ * сообщений и live-состояние через selectChat — иначе селектор/вкладка
+ * показывают новый чат, а лента остаётся от прежнего.
+ */
+export function openChatExternally(id: string, opts?: { force?: boolean }): void {
+  if (!id) return
+  useTabsStore.getState().openTab(id)
+  if (tabActions.selectChat) {
+    tabActions.selectChat(id, opts)
+  } else {
+    // Fallback на случай, если эффект ChatPage ещё не отработал.
+    useChatStore.getState().setCurrentChat(id)
+  }
 }

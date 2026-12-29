@@ -22,6 +22,7 @@ import { setAIUsageSink, setDefaultAIUsageContext } from '../../core/ai/requestU
 import { initModelCatalog } from '../../core/tokens/modelCatalog'
 import { setGatewayModelsCache } from '../../core/tokens/gatewayModelsCache'
 import { getToolSchemas } from '../../core/tools/index'
+import { rescaleContextDetail } from '../../core/tokens/contextDetail'
 import { requestBrowserOperation } from '../../core/agent/browserWorkerBroker'
 import { requestMcpTool } from '../../core/mcp/mcpWorkerBroker'
 import { requestMainReply } from './requestMainReply'
@@ -376,6 +377,7 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
     requestEstimate = info
     emitContextUsage({ estimated: info.promptTokens, limit: measureWindow(info), breakdown: info.breakdown }, 'estimate', {
       scope: 'request', calibrationBaseTokens: info.calibrationBaseTokens, modelId: info.modelId, providerId: info.providerId,
+      detail: info.detail ? rescaleContextDetail(info.detail, { promptTokens: info.promptTokens, limit: measureWindow(info) }) : undefined,
     })
   }
 
@@ -537,11 +539,8 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
         for (const schema of additions) runTools.push(schema)
         if (capability === 'browser_control') runBrowserMode = true
         else runImageMode = true
-        const stillNeedsAccess = !runBrowserMode || !runImageMode
-        if (!stillNeedsAccess) {
-          const idx = runTools.findIndex(t => t.function.name === 'request_access')
-          if (idx >= 0) runTools.splice(idx, 1)
-        }
+        // request_access остаётся в тулсете всегда: он нужен и для выключенных
+        // skill/mcp/plugin, а не только для браузера и генерации картинок.
         console.log('[ai-worker] %s access granted mid-run: added %d tools (total=%d)', capability, additions.length, runTools.length)
         return additions.length
       }
@@ -580,6 +579,42 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
           added += 1
         }
         if (added) console.log('[ai-worker] mcp access granted mid-run: added %d tools (total=%d)', added, runTools.length)
+        return added
+      }
+
+      // §extensions-access: плагин с политикой 'ask' запускается посреди рана.
+      // Схемы его тулов добавляются в runTools, флаги requiresApproval — в
+      // отдельную мутабельную карту (у плагинов default=false, в отличие от MCP).
+      const runPluginApprovalMap: Record<string, boolean> = {
+        ...(((workerData as Record<string, unknown>).pluginApprovalMap as Record<string, boolean> | undefined) ?? {}),
+      }
+      const appendPluginToolsMidRun = (tools: unknown): number => {
+        if (!Array.isArray(tools)) return 0
+        const names = new Set(runTools.map(t => t.function.name))
+        let added = 0
+        for (const raw of tools as Array<Record<string, unknown>>) {
+          const name = typeof raw.name === 'string' ? raw.name : ''
+          if (!name.startsWith('plugin__') || names.has(name)) continue
+          const inputSchema = raw.inputSchema && typeof raw.inputSchema === 'object' && !Array.isArray(raw.inputSchema)
+            ? raw.inputSchema as Record<string, unknown> : undefined
+          const schema = {
+            type: 'function',
+            function: {
+              name,
+              description: typeof raw.description === 'string' && raw.description
+                ? raw.description
+                : `Plugin tool ${String(raw.shortName ?? name)}`,
+              parameters: inputSchema && Object.keys(inputSchema).length > 0
+                ? inputSchema
+                : { type: 'object', properties: {} },
+            },
+          }
+          runTools.push(schema as unknown as (typeof runTools)[number])
+          runPluginApprovalMap[name] = raw.requiresApproval === true
+          names.add(name)
+          added += 1
+        }
+        if (added) console.log('[ai-worker] plugin access granted mid-run: added %d tools (total=%d)', added, runTools.length)
         return added
       }
 
@@ -866,6 +901,7 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
             })
             void teardownSidecar()
           },
+          onSmartReview: review => send({ type: 'smart_review', review }),
           onContextUpdate: (info) => {
             emitContextUsage(
               { estimated: info.promptTokens, limit: measureWindow(info), breakdown: info.breakdown },
@@ -891,6 +927,10 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
               scope: 'request',
               pricing: getModelPriceInfo(providerId ?? '', modelId ?? ''),
               estimatedCostCents: estimateCost(promptTokens, completionTokens, providerId ?? '', modelId ?? ''),
+              detail: measured?.detail ? rescaleContextDetail(measured.detail, {
+                promptTokens, limit: measureWindow(measured), cacheReadTokens, cacheWriteTokens,
+                lastRequestCostCents: estimateCost(promptTokens, completionTokens, providerId ?? '', modelId ?? ''),
+              }) : undefined,
               providerId,
               modelId,
               // Сырые накопленные токены turn'а — main аккумулирует их в
@@ -1106,6 +1146,25 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
                   output: `MCP server access ENABLED. Added ${added} MCP tools to the current run. Use them immediately.`,
                 }
               }
+              if (capability === 'plugin') {
+                const added = appendPluginToolsMidRun(result.tools)
+                if (added === 0) {
+                  // Плагин без AI-тулов (только UI/команды) — не считаем ошибкой,
+                  // если main уже отдал осмысленный output.
+                  if (result.output) return { ...result, capability }
+                  return {
+                    success: false,
+                    enabled: false,
+                    capability,
+                    error: 'Plugin access was confirmed, but no new plugin tools could be added to this run. Start a normal chat (not a restricted side chat/one-shot run) and try again.',
+                  }
+                }
+                return {
+                  ...result,
+                  capability,
+                  output: `Plugin ENABLED and started. Added ${added} plugin tools to the current run. Use them immediately.`,
+                }
+              }
               const added = enableCapabilityMidRun(capability)
               if (added === 0) {
                 return {
@@ -1163,11 +1222,10 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
             return runMcpApprovalMap[fullToolName] ?? true
           },
           onPluginRequiresApproval: (fullToolName) => {
-            // Аналогично MCP: { [toolFullName]: boolean } из main. По умолчанию
-            // false — тулы плагинов исторически выполняются без подтверждения
-            // (backward compat), спрашивают только явно помеченные.
-            const map = ((workerData as Record<string, unknown>).pluginApprovalMap as Record<string, boolean> | undefined) ?? {}
-            return map[fullToolName] ?? false
+            // Аналогично MCP: { [toolFullName]: boolean } из main + тулы, добавленные
+            // посреди рана через request_access. По умолчанию false — спрашивают
+            // только явно помеченные requiresApproval:true.
+            return runPluginApprovalMap[fullToolName] ?? false
           },
           onPluginCall: (fullToolName, args) => {
             return new Promise((resolve) => {
@@ -1338,6 +1396,10 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
             const snapshot = buildSnapshotFromReal(u, measureWindow(measured), measured?.breakdown)
             emitContextUsage(snapshot, 'real', {
               scope: 'request',
+              detail: measured?.detail ? rescaleContextDetail(measured.detail, {
+                promptTokens: u.promptTokens, limit: measureWindow(measured), cacheReadTokens: u.cacheReadTokens, cacheWriteTokens: u.cacheWriteTokens,
+                lastRequestCostCents: estimateCost(u.promptTokens, u.completionTokens, providerId ?? '', modelId ?? ''),
+              }) : undefined,
               pricing: getModelPriceInfo(providerId ?? '', modelId ?? ''),
               estimatedCostCents: estimateCost(u.promptTokens, u.completionTokens, providerId ?? '', modelId ?? ''),
               providerId,

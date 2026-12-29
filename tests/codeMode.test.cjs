@@ -32,9 +32,9 @@ test('abort is honored', async () => {
   const r = await executeCode({ code: "await tools.wait({}); return 'done';", callTool: async () => new Promise(resolve => setTimeout(() => resolve({success:true, output:'ok'}), 300)), signal: controller.signal, timeoutMs: 3000 })
   assert.equal(r.success, false); assert.match(r.error, /abort/i)
 })
-test('host globals unavailable', async () => {
+test('Node host globals stay unavailable while fetch is provided', async () => {
   const r = await executeCode({ code: "return [typeof process, typeof require, typeof fetch, typeof Buffer];", callTool: call })
-  assert.equal(r.success, true); assert.match(r.output, /undefined/)
+  assert.equal(r.success, true); assert.deepEqual(JSON.parse(r.output.trim()), ['undefined', 'undefined', 'function', 'undefined'])
 })
 test('artifacts are scoped by chat and require chatId', () => {
   const store = new EphemeralArtifactStore()
@@ -131,12 +131,15 @@ test('denied nested call is returned to the guest instead of aborting the progra
   })
   assert.equal(r.success, true); assert.match(r.output, /false,true,true/)
 })
-test('Agent blocks execute_code recursion and unknown tools at the bridge', () => {
+test('Agent blocks execute_code recursion and checks availability against the live schema registry', () => {
   const source = readFileSync('src/core/agent/Agent.ts', 'utf8')
-  // Ре-энтри execute_code и тулы вне схем раунда блокируются на мосту.
-  assert.match(source, /toolName === 'execute_code' \|\| !schemasForRequest\(permittedSchemas\)\.concat\(permittedSchemas\)\.some\(s => s\.function\.name === toolName\)/)
-  // §orchestration — фазовый allowlist проверяется и для вложенных вызовов:
-  // read-only фаза не даёт «убежать» через Code Mode.
+  assert.match(source, /toolName === 'execute_code' \|\| !permittedByName \|\| phaseBlocked/)
+  // Живой activeSchemas, а не устаревший снимок раунда (иначе request_access внутри скрипта не работает).
+  assert.match(source, /activeSchemas\.find\(s => s\.function\.name === toolName\)/)
+  // Выполненный тул определяется строго по internalResult.success === false, без regex по тексту файла.
+  assert.match(source, /const failed = internalResult\.success === false/)
+  assert.ok(!source.includes('internalResult.success === false || /(?:Action blocked'))
+  // §orchestration — фазовый allowlist проверяется и для вложенных вызовов.
   assert.match(source, /orchestration && !isToolAllowedInPhase\(orchestration\.phase, toolName\)/)
 })
 test('ToolChain shows execute_code calls in the collapsed card and arguments/results after opening', () => {
@@ -194,4 +197,90 @@ test('Agent does not abort the script when a nested call is blocked', () => {
   const source = readFileSync('src/core/agent/Agent.ts', 'utf8')
   assert.ok(!source.includes('if (blocked) codeAbort.abort()'), 'blocked nested call must not kill the script')
   assert.ok(!source.includes("codeModeEnabled"), 'execute_code must not be gated by a global setting')
+})
+
+test('parallel tool bursts are queued without failing any call', async () => {
+  let active = 0, peak = 0
+  const r = await executeCode({
+    code: 'const out = await Promise.all(Array.from({ length: 45 }, (_, i) => tools.first({ n: i }))); return out.map(x => Number(x.output)).reduce((a, b) => a + b, 0);',
+    callTool: async () => {
+      active++
+      peak = Math.max(peak, active)
+      await new Promise(resolve => setTimeout(resolve, 8))
+      active--
+      return { success: true, output: '1' }
+    },
+  })
+  assert.equal(r.success, true)
+  assert.equal(r.output.trim(), '45')
+  assert.ok(peak <= 32, `peak concurrency ${peak} exceeded queue capacity`)
+})
+
+test('long run_command-style waits extend wall budget like MCP instead of killing the script', async () => {
+  const r = await executeCode({
+    code: "await tools.call('run_command', { command: 'slow' }); return 'survived';",
+    callTool: async () => { await new Promise(resolve => setTimeout(resolve, 160)); return { success: true, output: 'ok' } },
+    wallTimeoutMs: 80,
+    mcpWaitBudgetMs: 2000,
+  })
+  assert.equal(r.success, true)
+  assert.equal(r.output.trim(), 'survived')
+})
+
+test('oversized tool output is retained via saveResult with a working result_id instead of an error', async () => {
+  const saved = new Map()
+  const r = await executeCode({
+    code: "const res = await tools.big({}); return [res.success, !!res.result_id, res.truncated, res.output.length];",
+    callTool: async () => ({ success: true, output: 'X'.repeat(450_000) }),
+    saveResult: (_name, text) => {
+      const resultId = `r_${saved.size}`
+      saved.set(resultId, text)
+      return { resultId, readWith: 'read_mcp_result' }
+    },
+  })
+  assert.equal(r.success, true)
+  assert.match(r.output.trim(), /true,true,true,/)
+  assert.equal([...saved.values()][0].length, 450_000)
+})
+
+test('fetch() works inside the guest via fetchUrl and parses JSON responses', async () => {
+  const r = await executeCode({
+    code: "const res = await fetch('https://api.example.test/items', { method: 'POST', body: '{\"x\":2}' }); const data = await res.json(); return [res.status, res.ok, data.value];",
+    callTool: call,
+    fetchUrl: async req => ({
+      success: true,
+      output: JSON.stringify({ ok: true, status: 200, statusText: 'OK', url: req.url, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ value: req.method === 'POST' ? 42 : 0 }), bytes: 12, truncated: false }),
+    }),
+  })
+  assert.equal(r.success, true)
+  assert.match(r.output, /200,true,42/)
+})
+
+test('fetchHttp performs real HTTP requests, returns non-2xx with ok:false and rejects invalid schemes', async () => {
+  const http = require('node:http')
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', chunk => { body += chunk })
+    req.on('end', () => {
+      if (req.url === '/missing') { res.writeHead(404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'not found' })); return }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ method: req.method, body }))
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  try {
+    const { fetchHttp } = require('../src/core/codeMode/httpFetch.ts')
+    const okRes = await fetchHttp({ url: `http://127.0.0.1:${port}/api`, method: 'POST', body: 'hello' })
+    assert.equal(okRes.success, true)
+    assert.deepEqual(JSON.parse(okRes.output).body ? JSON.parse(JSON.parse(okRes.output).body) : null, { method: 'POST', body: 'hello' })
+    const nfRes = await fetchHttp({ url: `http://127.0.0.1:${port}/missing` })
+    assert.equal(nfRes.success, true, 'HTTP 404 is a completed response, not a broken fetch')
+    assert.equal(JSON.parse(nfRes.output).status, 404)
+    const badScheme = await fetchHttp({ url: 'file:///etc/passwd' })
+    assert.equal(badScheme.success, false)
+    assert.equal(badScheme.errorCode, 'INVALID_URL')
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+  }
 })

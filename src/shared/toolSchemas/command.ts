@@ -5,7 +5,10 @@ export const COMMAND_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'run_command',
-      description: 'Run a terminal command. PowerShell by default on Windows (cmd via shell:"cmd"), bash on Linux/macOS. Pass cwd for projects; the default timeout is 900s, so long builds and installs are fine.',
+      description: 'Run a terminal command. PowerShell by default on Windows (cmd via shell:"cmd"), bash on Linux/macOS. Pass cwd for projects; timeout default is 900s. '
+        + 'Output budget is adaptive: full documents, JSON and code are returned whole when the context budget allows. '
+        + 'If a result carries a [recall:id] with a continuation offset, read the saved original with recall_context(archive_id, offset, limit) — do NOT re-run extraction commands just to see the rest. '
+        + 'For multi-megabyte logs, redirect output to a file and read it with read_file(offset/limit).',
       parameters: {
         type: 'object',
         properties: {

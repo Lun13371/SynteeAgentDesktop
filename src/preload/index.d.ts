@@ -99,6 +99,10 @@ declare const synteeAPI: {
     gateway: {
         fetchModels: () => Promise<any>;
         fetchModelStatus: () => Promise<any>;
+        getAssignmentModes: () => Promise<any>;
+        setRoleAssignmentMode: (role: string, mode: 'auto' | 'manual', assignment?: unknown) => Promise<any>;
+        applyRecommendationsToAll: (includeManual?: boolean) => Promise<any>;
+        getEffectiveAssignment: (role: string) => Promise<any>;
         fetchProviderStatus: () => Promise<any>;
         isAvailable: () => Promise<boolean>;
     };
@@ -643,6 +647,8 @@ declare const synteeAPI: {
         compact: (chatId: string, args?: string) => Promise<any>;
         compactSuggested: (chatId: string) => Promise<any>;
         compactPreview: (chatId: string) => Promise<any>;
+        smartReview: (chatId: string) => Promise<import("../shared/compactPreview").SmartStatus | undefined>;
+        onSmartReview: (cb: (chatId: string, value: import("../shared/compactPreview").SmartStatus) => void) => () => void;
         compactCancel: (chatId: string) => Promise<any>;
         compactCanRestore: (chatId: string, dividerMessageId: string) => Promise<boolean>;
         compactRestore: (chatId: string, dividerMessageId?: string) => Promise<any>;
@@ -860,6 +866,8 @@ declare const synteeAPI: {
             done: boolean;
         }>;
         getLast: (chatId: string) => Promise<import("../shared/contextUsage").ContextUsagePayload | null>;
+        getDetail: (chatId: string, mode?: 'last' | 'next') => Promise<import("../shared/types/contextDetail").ContextDetailSnapshot>;
+        onDetail: (cb: (data: { chatId: string; detail: import("../shared/types/contextDetail").ContextDetailSnapshot }) => void) => () => void;
     };
     models: {
         getAll: () => Promise<any>;
@@ -867,6 +875,8 @@ declare const synteeAPI: {
         deleteCustom: (modelId: string, providerId: string) => Promise<any>;
         getAssignments: () => Promise<any>;
         setAssignment: (assignment: unknown) => Promise<any>;
+        setAssignmentsBatch: (assignments: unknown[]) => Promise<any>;
+        onAssignmentsChanged: (cb: () => void) => () => Electron.IpcRenderer;
         getParams: () => Promise<any>;
         setParams: (params: unknown) => Promise<any>;
         getRecent: () => Promise<any>;

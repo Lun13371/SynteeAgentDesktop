@@ -301,6 +301,22 @@ test('AIClient SDK boundary counts complete, plugin tools, empty-stream fallback
     './toolImageMessages': { routeToolImagesToUser: messages => messages, summarizeImagePayload: () => ({ images: 0 }) },
     './toolCallHistory': { repairToolCallHistory: messages => messages },
     '../tokens/usageTracker': usage, './mediaSupport': {}, './requestUsage': observer,
+    '../context/contextManager': { getModelContextWindow: () => 128000, getCompactThresholds: () => ({ recommendAt: 60000, repeatAt: 80000, lightAt: 90000, autoAt: 100000 }) },
+    '../tokens/contextDetail': { buildContextDetailSnapshot: () => ({ total: 0, categories: [], groups: [] }) },
+    './roleModelResolver': {
+      buildRoleCandidateChainInStoreData: () => [],
+      // Заглушка повторяет контракт резолвера: ручное назначение роли из store.
+      resolveRoleInStoreData: (storeData, role) => {
+        const assignment = (storeData.modelAssignments ?? []).find(a => a.role === role)
+        return assignment?.modelId && assignment?.providerId
+          ? { modelId: assignment.modelId, providerId: assignment.providerId, source: 'manual', isFallback: false }
+          : { modelId: '', providerId: '', source: 'empty', isFallback: false }
+      },
+    },
+    './modelCooldown': {
+      isGatewayModelCoolingDown: () => false, isModelFailoverEligible: () => false,
+      markGatewayModelFailure: () => {}, markGatewayModelSuccess: () => {},
+    },
   })
   const values = {
     providers: [{ id: 'fixture', enabled: true, baseUrl: 'http://fixture.invalid' }],

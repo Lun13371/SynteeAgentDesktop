@@ -193,6 +193,25 @@ export function contextBudget(
   return { prepare, light, auto, pressure, target, tail, hard }
 }
 
+/** Local reviews, never a mandate to summarize. Collapse a jump across several
+ * checkpoints into a single review of the most recent snapshot. */
+export function smartCheckpoint(tokens: number, budget: ContextBudget): { reached: number; next: number | null } {
+  const { auto, pressure, hard } = budget
+  if (tokens < auto) return { reached: 0, next: auto }
+  if (pressure <= auto) return { reached: auto, next: null } // legacy shadow
+  if (tokens >= hard) return { reached: hard, next: null }
+  const span = pressure - auto
+  const first = auto + Math.floor(span / 4)
+  const second = auto + Math.floor(span * 5 / 8)
+  if (tokens < first) return { reached: auto, next: first }
+  if (tokens < second) return { reached: first, next: second }
+  if (tokens < pressure) return { reached: second, next: pressure }
+  // A manual auto just below pressure must not cause a review every token.
+  const step = Math.max(1, Math.round(span * 3 / 8), Math.floor(budget.tail / 4))
+  const reached = pressure + Math.floor((tokens - pressure) / step) * step
+  return { reached, next: Math.min(hard, reached + step) }
+}
+
 export interface CleanupDecisionInput {
   /** Текущий объём контекста, токены. */
   tokens: number

@@ -60,6 +60,7 @@ import {
 import type { OrchestrationModel } from '../../shared/orchestration'
 import { sanitizeToolInstructions, splitSystemPromptForCache } from '../prompts/buildSystemPrompt'
 import { executeCode, EphemeralArtifactStore } from '../codeMode'
+import { fetchHttp } from '../codeMode/httpFetch'
 import type { CodeTraceEntry } from '../codeMode'
 import {
   collectRecallRefs, formatCompactSummaryList, formatRecallSearch, Janitor, readCompactSummary, searchContextRecall,
@@ -70,6 +71,7 @@ import { runWithSubagentBatches } from './subagentBatches'
 import { DeferredMcpTools } from './deferredMcpTools'
 import { McpResultPages, MCP_INLINE_CHARS, READ_MCP_RESULT, readMcpResultSchema } from './mcpResultPages'
 import { loadAssistantState, saveAssistantState, mergeCompactSummaries, ASSISTANT_STATE_VERSION, type CompactSummaryEntry } from '../context/assistantState'
+import { MAX_RECALL_PAGE_CHARS, computeRecallPageMaxChars } from '../context/commandOutputPolicy'
 
 import { Constitution } from '../context/constitution'
 import { consumeHintBudget, MAX_PENDING_HINTS } from '../context/hintBudget'
@@ -109,6 +111,47 @@ const TOOL_RESULT_HARD_CEILING = 200_000
 // §steer — реплики пользователя, внедрённые в контекст посреди рана: маркер
 // живёт в shared/steer.ts (он же используется при пересборке истории в
 // chatContextHelpers, чтобы следующий ход видел правку пользователя).
+
+const RECALL_CONTEXT_TOOL_SCHEMA = {
+  type: 'function' as const,
+  function: {
+    name: 'recall_context',
+    description: 'Recover context that is no longer in the message history. '
+      + 'mode="archive" (default, needs archive_id) reads the original tool result (including large run_command output) behind a [recall:id] summary, paginated by char offset/limit. '
+      + 'mode="search" (needs query) searches archived tool originals AND summaries of previous compactions — use it to recover an old requirement, decision or reason after compaction. '
+      + 'mode="summary" without compact_id lists previous compaction summaries; with compact_id reads one (paginated).',
+    parameters: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: ['archive', 'search', 'summary'] },
+        archive_id: { type: 'string' },
+        compact_id: { type: 'string' },
+        query: { type: 'string' },
+        offset: { type: 'integer', minimum: 0 },
+        limit: { type: 'integer', minimum: 1, maximum: 120000, description: 'Characters per page (default 24000, up to 120000 depending on context window).' },
+      },
+    },
+  },
+}
+
+type RecallToolSchemaList = Array<{
+  type: 'function'
+  function: {
+    name: string
+    description?: string
+    parameters?: {
+      type?: string
+      required?: string[]
+      properties?: Record<string, unknown>
+    }
+  }
+}>
+
+/** Гарантирует наличие схемы recall_context (например, когда команда дала первую архивную запись). */
+function ensureRecallContextSchema(schemas: RecallToolSchemaList): void {
+  if (schemas.some(schema => schema.function.name === 'recall_context')) return
+  schemas.push(RECALL_CONTEXT_TOOL_SCHEMA as RecallToolSchemaList[number])
+}
 
 export class Agent {
   private store: Store
@@ -639,6 +682,9 @@ export class Agent {
       },
     ]
 
+    // Keep an identity boundary outside provider messages. Session hints, plans
+    // and steering inserted later are part of this task, not new exchanges.
+    const taskStart = messages[messages.length - 1]
     if (goalRuntime) messages.push({ role: 'system', content: goalRuntime.instruction() })
 
     // Персист мини-агентов: восстанавливаем конституцию и recall-архив
@@ -743,9 +789,7 @@ export class Agent {
         if (profile.length) ctxSettings.deferredBuiltins = profile
       } catch { /* Fresh/headless session: keep the complete permitted tool set. */ }
     }
-    const activeSchemas = (toolSchemas ?? [...TOOL_SCHEMAS]) as unknown as Array<{
-      type: 'function'; function: { name: string; description?: string; parameters?: { type?: string; required?: string[]; properties?: Record<string, unknown> } }
-    }>
+    const activeSchemas: RecallToolSchemaList = (toolSchemas ?? [...TOOL_SCHEMAS]) as unknown as RecallToolSchemaList
     // Keep the worker's array identity: request_access appends permitted browser
     // schemas mid-run. Never mutate the global registry when no override is supplied.
     const filteredSchemas = filterToolSchemas(activeSchemas, toolSettings)
@@ -753,27 +797,7 @@ export class Agent {
     if (!activeSchemas.some(schema => schema.function.name === 'recall_context')
       && (this.janitor.getArchiveSize() > 0 || this.compactSummaries.length > 0
         || (this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled))) {
-      activeSchemas.push({
-        type: 'function',
-        function: {
-          name: 'recall_context',
-          description: 'Recover context that is no longer in the message history. '
-            + 'mode="archive" (default, needs archive_id) reads the original tool result behind a [recall:id] summary, paginated. '
-            + 'mode="search" (needs query) searches archived tool originals AND summaries of previous compactions — use it to recover an old requirement, decision or reason after compaction. '
-            + 'mode="summary" without compact_id lists previous compaction summaries; with compact_id reads one (paginated).',
-          parameters: {
-            type: 'object',
-            properties: {
-              mode: { type: 'string', enum: ['archive', 'search', 'summary'] },
-              archive_id: { type: 'string' },
-              compact_id: { type: 'string' },
-              query: { type: 'string' },
-              offset: { type: 'integer', minimum: 0 },
-              limit: { type: 'integer', minimum: 1, maximum: 8000 },
-            },
-          },
-        },
-      })
+      ensureRecallContextSchema(activeSchemas)
     }
     const mcpDiscovery = new DeferredMcpTools(activeSchemas, options?.deferredMcpTools !== false && ctxSettings.deferredMcpTools !== false, ctxSettings.deferredBuiltins)
     mcpDiscovery.restoreSelections(messages, activeSchemas)
@@ -901,7 +925,7 @@ export class Agent {
     const runCallbacks = callbacks
     const planProgress = new PlanProgress()
     const injectedAdvice = new Set<AgentMessage>()
-    const activeContext = new ActiveContext(ctxSettings, this.janitor)
+    const activeContext = new ActiveContext(ctxSettings, this.janitor, taskStart)
     callbacks = {
       ...runCallbacks,
       onTodoUpdate: items => {
@@ -1082,8 +1106,22 @@ export class Agent {
         ? getHardLimitTargetTokens(realContextWindow) : requestBudget.target
       let requestContext = computeRequestContextSnapshot(messages, realContextWindow, roundSchemas, contextCalibration)
       let calibratedTokens = requestContext.estimated
+      // Большие выводы run_command из БД, ещё не попавшие в архив, проецируем ДО
+      // первого запроса — контекст не «раздувается» обратно после переключения чата.
+      if (!ctxSettings.contextShadow && typeof activeContext.hydrateLargeCommandHistory === 'function') {
+        const hydrated = activeContext.hydrateLargeCommandHistory(messages, realContextWindow, requestContext.estimated)
+        if (hydrated.changed) {
+          ensureRecallContextSchema(activeSchemas)
+          roundSchemas = schemasForRequest(permittedSchemas)
+          this.persistStateNow(messages)
+          requestContext = computeRequestContextSnapshot(messages, realContextWindow, roundSchemas, contextCalibration)
+          calibratedTokens = requestContext.estimated
+        }
+      }
       const requestKey = `${requestModel?.providerId ?? ''}:${requestModel?.modelId ?? ''}:${roundSchemas.length}`
       const contextRound = activeContext.bind(messages, requestContext, roundSchemas, requestKey, requestModel, EFFECTIVE_MAX_STEPS - step)
+      const review = activeContext.reviewRound?.(contextRound, planProgress.items
+        .filter(t => t.status === 'pending' || t.status === 'in_progress').map(t => '[ ] ' + t.text).join('\n'))
       const activeArchive = this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled
       if (activeArchive && !ctxSettings.contextShadow
         && activeContext.compact(contextRound, this.assistantsSettings.janitorMinSavingsTokens ?? 0)) {
@@ -1093,6 +1131,11 @@ export class Agent {
         callbacks.onStep({ type: 'janitor', content: 'Контекст оптимизирован · история доступна через recall_context.' })
         requestContext = computeRequestContextSnapshot(messages, realContextWindow, roundSchemas, contextCalibration)
         calibratedTokens = requestContext.estimated
+      }
+      if (review) {
+        const saved = Math.max(0, contextRound.snapshot.estimated - calibratedTokens)
+        callbacks.onSmartReview?.({ tokens: contextRound.snapshot.estimated, risk: review.risk,
+          action: saved ? 'clean' : 'keep', reason: review.reason, saved, at: Date.now() })
       }
       const ecoFrac = realContextWindow >= 1_000_000 ? 0.3 : realContextWindow >= 500_000 ? 0.6 : realContextWindow >= 256_000 ? 0.7 : 0.8
       const ecoThreshold = ctxSettings.contextShadow ? realContextWindow * ecoFrac : requestBudget.pressure
@@ -1137,7 +1180,8 @@ export class Agent {
         && this.janitor.shouldScan(this.janitorRoundCounter, messages as ChatMessage[], scanMode, tailOverride, forcedJanitorScan)
       this.forceJanitorMode = null
       if (this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled && janitorDue) {
-        const report = this.janitor.scan(messages as ChatMessage[], this.janitorRoundCounter, scanMode, tailOverride, contextCalibration)
+        const scanView = activeContext.scanView?.(messages as ChatMessage[]) ?? messages as ChatMessage[]
+        const report = this.janitor.scan(scanView, this.janitorRoundCounter, scanMode, tailOverride, contextCalibration)
         log('[Agent] janitor scan round=%s mode=%s actions=%d saved=%d enabled=%s', this.janitorRoundCounter, scanMode, report.actions.length, report.totalTokensSaved, this.assistantsSettings.enabled)
         const firstJanitorIndex = report.actions.reduce((min, action) =>
           Math.min(min, ...action.messageIndices), messages.length)
@@ -1540,7 +1584,7 @@ export class Agent {
         })
         console.log('[Agent] tool_calls=%d, executing...', response.tool_calls.length)
 
-        const resultMap = new Map<string, { contentForAI: string; callId: string; name: string; imageParts?: ContentPart[]; success?: boolean; diff?: string; janitorProtected?: boolean }>()
+        const resultMap = new Map<string, { contentForAI: string; callId: string; name: string; imageParts?: ContentPart[]; success?: boolean; diff?: string; janitorProtected?: boolean; commandOriginal?: string; commandProjected?: boolean; commandSuffix?: string }>()
 
         const normalizedCalls: NormalizedToolCall[] = response.tool_calls.map((call, callIndex) => {
           const fn = (call as { function: { name: string; arguments: string } }).function
@@ -1667,7 +1711,7 @@ export class Agent {
           if (goalRuntime && !goalRuntime.reserveTool()) {
             if (goalRuntime.active) goalRuntime.stop('limit', 'Goal tool-call or time budget exhausted')
             const content = 'Goal budget exhausted; tool was not executed.'
-            resultMap.set(callId, { contentForAI: content, callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: content, callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content, success: false, callId, hidden: isHiddenTool })
             return
           }
@@ -1677,7 +1721,7 @@ export class Agent {
           // Reject before approval, status, or execution callbacks are reached.
           if (isToolDisabled(fn.name, getToolSettings(this.store))) {
             const blockedMsg = `Tool "${fn.name}" is disabled in your settings and was not executed.`
-            resultMap.set(callId, { contentForAI: blockedMsg, callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: blockedMsg, callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: blockedMsg, success: false, callId, hidden: isHiddenTool })
             return
           }
@@ -1761,6 +1805,7 @@ export class Agent {
                     contentForAI: `Hard loop guard: tool "${fn.name}" is blocked — repeated ${guardHits * maxRepeatedToolCalls} times with the same/similar arguments. The call was NOT executed. Change strategy: use a different tool, different arguments, or ask the user.`,
                     callId,
                     name: fn.name,
+                    success: false,
                   })
                   callbacks.onStep({
                     type: 'tool_result',
@@ -1806,6 +1851,7 @@ export class Agent {
                   contentForAI: `${hardStopMsg}\n\nLast parse error: ${parseError.message}\nYou sent (first 200 chars): ${parseError.snippet}`,
                   callId,
                   name: fn.name,
+                  success: false,
                 })
                 callbacks.onStep({
                   type: 'tool_result',
@@ -1833,6 +1879,7 @@ export class Agent {
                   contentForAI: softMsg,
                   callId,
                   name: fn.name,
+                  success: false,
                 })
                 callbacks.onStep({
                   type: 'tool_result',
@@ -1854,7 +1901,7 @@ export class Agent {
 
             // Phase 1: точное сообщение об ошибке парсинга
             const parseMsg = `${fn.name}: your tool call arguments were not valid JSON. Parse error: ${parseError.message}. You sent (first 200 chars): ${parseError.snippet}. Please retry with valid JSON — make sure all string values are properly quoted (e.g. "mode": "str_replace", not "mode": str_replace").`
-            resultMap.set(callId, { contentForAI: parseMsg, callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: parseMsg, callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: parseMsg, success: false, callId, hidden: isHiddenTool })
             return
           }
@@ -1867,7 +1914,7 @@ export class Agent {
           // возвращаем ошибку модели с конкретным описанием.
           // Code Mode retains its existing access to all permitted tools, with
           // the original schemas and approvals. Native calls must be advertised.
-          const dispatchSchemas = nestedSignal ? schemasForRequest(permittedSchemas).concat(permittedSchemas) : roundSchemas
+          const dispatchSchemas = nestedSignal ? schemasForRequest(activeSchemas).concat(activeSchemas) : roundSchemas
           const validation = validateAndCoerceArgs(fn.name, args, dispatchSchemas)
           if (validation.fixes.length > 0) {
             // Тихо применяем исправленные args
@@ -1877,14 +1924,14 @@ export class Agent {
           }
           if (validation.errors.length > 0) {
             const errMsg = `${fn.name}: argument validation failed:\n  - ${validation.errors.join('\n  - ')}\n\nRepeat the call with valid argument types.`
-            resultMap.set(callId, { contentForAI: errMsg, callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: errMsg, callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: errMsg, success: false, callId, hidden: isHiddenTool })
             return
           }
           const missingArgs = findMissingRequiredArgs(fn.name, args, dispatchSchemas)
           if (missingArgs.length > 0) {
             const missingMsg = formatMissingArgsMessage(fn.name, missingArgs)
-            resultMap.set(callId, { contentForAI: missingMsg, callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: missingMsg, callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: missingMsg, success: false, callId, hidden: isHiddenTool })
             return
           }
@@ -1905,7 +1952,7 @@ export class Agent {
             const phaseMsg = `Tool "${fn.name}" is not available in the ${orchestration.phase.toUpperCase()} phase `
               + '(read-only allowlist: research only, no edits/commands/code execution). '
               + 'The phase switches automatically when this turn ends — do not call it again.'
-            resultMap.set(callId, { contentForAI: phaseMsg, callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: phaseMsg, callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: phaseMsg, success: false, callId, hidden: isHiddenTool })
             return
           }
@@ -1922,7 +1969,7 @@ export class Agent {
               : subagentRoleDef
                 ? `You are a ${subagentRoleDef.nameEn} sub-agent. "${fn.name}" is not available for this role. Allowed tools: ${allowed}. Sub-agents CANNOT spawn nested sub-agents — if the task genuinely needs "${fn.name}", report this to the parent agent. Do not call "${fn.name}" again.`
                 : `Tool "${fn.name}" is unavailable in the current mode (read-only/planning/side-chat). Allowed only: ${allowed}. Do not call it again — use the allowed tools for research.`
-            resultMap.set(callId, { contentForAI: blockedMsg, callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: blockedMsg, callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: blockedMsg, success: false, callId, hidden: isHiddenTool })
             return
           }
@@ -1978,29 +2025,13 @@ export class Agent {
           const autoSettings = resolveAutoModeSettings(agentPerms, projOverride)
           const forbiddenPaths = mergeForbiddenPaths(agentPerms.forbiddenPaths, projOverride)
 
-          // Code Mode does not get a separate execution path: nested calls still
-          // use this exact approval decision. Its optional policy only adds a
-          // stricter boundary in Auto mode; it never weakens normal approvals.
-          const codeModePolicy = autoSettings.codeModePolicy
-          const codeModeInternal = !!nestedSignal
+          // Code Mode uses the exact same approval policy as direct tool calls
+          // (no extra Code Mode-only read-only/confirm restriction).
           const approval = needsApproval(fn.name, args, mode, {
             auto: autoSettings,
             forbiddenPaths,
             workdir: this.workdir,
           })
-          if (codeModeInternal && mode === 'auto' && codeModePolicy === 'ask' && !isHiddenTool
-            && approval.level !== 'blocked' && approval.level !== 'dangerous') {
-            approval.confirm = true
-            if (!approval.reason) approval.reason = 'Внутренний вызов TypeScript Code Mode — требуется подтверждение'
-          }
-          if (codeModeInternal && codeModePolicy === 'read-only'
-            && fn.name !== 'read_file' && fn.name !== 'read_files' && fn.name !== 'find_files'
-            && fn.name !== 'search_code' && fn.name !== 'list_directory'
-            && fn.name !== 'get_diagnostics'
-            && fn.name !== 'recall_memory' && fn.name !== 'recall_context' && fn.name !== READ_MCP_RESULT) {
-            approval.block = true
-            approval.reason = 'Code Mode настроен только для чтения и анализа'
-          }
           // §allowlist — «Всегда разрешать»: пропускаем подтверждение, если
           // действие в allowlist. DANGEROUS-уровень allowlist'ом не покрывается
           // (кнопка в диалоге для dangerous скрыта, но проверим и здесь).
@@ -2066,14 +2097,14 @@ export class Agent {
           if (effectiveApproval.block) {
             goalRuntime?.stop('blocked', `Permission block: ${effectiveApproval.reason}`)
             const blockMsg = `Action blocked (mode ${mode}): ${effectiveApproval.reason}`
-            resultMap.set(callId, { contentForAI: blockMsg, callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: blockMsg, callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: blockMsg, success: false })
             return
           }
 
           if (goalRuntime && effectiveApproval.confirm && !callbacks.onConfirm) {
             goalRuntime.stop('blocked', `Approval unavailable for ${fn.name}`)
-            resultMap.set(callId, { contentForAI: 'Approval required; tool not executed.', callId, name: fn.name })
+            resultMap.set(callId, { contentForAI: 'Approval required; tool not executed.', callId, name: fn.name, success: false })
             callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: 'Approval required; tool not executed.', success: false, callId })
             return
           }
@@ -2082,7 +2113,7 @@ export class Agent {
             if (callSignal?.aborted) return
             const approved = typeof decision === 'boolean' ? decision : decision?.approved === true
             if (!approved) {
-              resultMap.set(callId, { contentForAI: 'Действие отклонено пользователем.', callId, name: fn.name })
+              resultMap.set(callId, { contentForAI: 'Действие отклонено пользователем.', callId, name: fn.name, success: false })
               goalRuntime?.stop('blocked', `Approval rejected for ${fn.name}; no automatic retry`)
               callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: 'Rejected by the user', success: false, callId, hidden: isHiddenTool })
               return
@@ -2108,7 +2139,7 @@ export class Agent {
             // исполняется (модель может галлюцинировать имя).
             if (fn.name === 'execute_code' && !roundSchemas.some(s => s.function.name === 'execute_code')) {
               const unavailable = 'Tool "execute_code" is unavailable in the current mode.'
-              resultMap.set(callId, { contentForAI: unavailable, callId, name: fn.name })
+              resultMap.set(callId, { contentForAI: unavailable, callId, name: fn.name, success: false })
               callbacks.onStep({ type: 'tool_result', toolName: fn.name, content: unavailable, success: false, callId })
               return
             }
@@ -2119,6 +2150,11 @@ export class Agent {
               const codeResult = await executeCode({
                 code, chatId: this.chatId, signal: callSignal,
                 artifacts,
+                fetchUrl: (request, childSignal) => fetchHttp(request, childSignal),
+                saveResult: (_toolName, text) => {
+                  const retained = mcpPages.save(text)
+                  return retained ? { resultId: retained, readWith: READ_MCP_RESULT } : undefined
+                },
                 sanitizeTrace: value => this.toolDispatcher.maskSecretValuesInText(JSON.stringify(value ?? null)),
                 // Живой трейс: вложенный тул появляется в карточке сразу
                 // (status 'running'), а не только в финальном tool_result.
@@ -2127,13 +2163,52 @@ export class Agent {
                   try { callbacks?.onCodeTrace?.(entry) } catch { /* ignore */ }
                 },
                 callTool: async (toolName, toolArgs, childSignal) => {
-                  if (childSignal?.aborted || signal?.aborted) return { success: false, output: '', error: 'Execution aborted' }
-                  // §orchestration — вложенный вызов из Code Mode не может
-                  // обойти фазовый allowlist: и схема, и сама фаза проверяются.
-                  if (toolName === 'execute_code' || !schemasForRequest(permittedSchemas).concat(permittedSchemas).some(s => s.function.name === toolName)
-                    || (orchestration && !isToolAllowedInPhase(orchestration.phase, toolName))) {
-                    const reason = `Tool "${toolName}" is unavailable in the current run.`
-                    return { success: false, output: '', error: reason }
+                  if (childSignal?.aborted || signal?.aborted) return { success: false, output: '', error: 'Execution aborted', errorCode: 'ABORTED', executed: false }
+                  // Проверяем ЖИВОЙ activeSchemas, а не снимок начала раунда:
+                  // request_access внутри этого же скрипта может добавить MCP или
+                  // плагинные тулы (ai-worker мутирует runTools === activeSchemas).
+                  // Отложенные deferred MCP и плагинные тулы также доступны скрипту,
+                  // если они есть в разрешённом реестре activeSchemas.
+                  const permittedByName = activeSchemas.find(s => s.function.name === toolName)
+                    ?? schemasForRequest(permittedSchemas).find(s => s.function.name === toolName)
+                  const phaseBlocked = !!(orchestration && !isToolAllowedInPhase(orchestration.phase, toolName))
+                  if (toolName === 'execute_code' || !permittedByName || phaseBlocked) {
+                    const isMcp = toolName.startsWith('mcp__')
+                    let errorCode = toolName === 'execute_code' ? 'RECURSIVE_CODE_MODE' : phaseBlocked ? 'PHASE_FORBIDDEN' : 'TOOL_NOT_AVAILABLE'
+                    let reason: string
+                    let suggestion: string
+                    if (toolName === 'execute_code') {
+                      reason = 'Recursive Code Mode execution is denied (already inside execute_code).'
+                      suggestion = 'Call tools directly inside the current script instead.'
+                    } else if (phaseBlocked) {
+                      reason = `Tool "${toolName}" is not available in the ${orchestration!.phase} phase (read-only allowlist). The phase switches automatically when this turn ends.`
+                      suggestion = 'Use allowed research tools in this turn.'
+                    } else if (isMcp) {
+                      const parts = toolName.slice(5).split('__')
+                      const serverPart = parts[0] ?? ''
+                      const sameServerTools = activeSchemas.map(s => s.function.name).filter(n => n.startsWith(`mcp__${serverPart}__`))
+                      const similar = activeSchemas.map(s => s.function.name).filter(n => n.includes(parts[parts.length - 1] ?? toolName) || toolName.includes(n)).slice(0, 8)
+                      if (sameServerTools.length) {
+                        errorCode = 'MCP_TOOL_NOT_FOUND'
+                        reason = `MCP tool "${toolName}" was not found among enabled tools of server "${serverPart}".`
+                        suggestion = `Did you mean one of: ${sameServerTools.slice(0, 8).join(', ')}? You can list/search tools with tools.call('discover_mcp_tools', { query }) or list_extensions({ scope: 'mcp' }).`
+                      } else if (similar.length) {
+                        reason = `MCP tool "${toolName}" is not registered (check exact server and tool name).`
+                        suggestion = `Similar available tools: ${similar.join(', ')}. To connect an off/disconnected server first, call: await tools.call('request_access', { capability: 'mcp', id: "${serverPart}" }) and then call the tool from its schema.`
+                      } else {
+                        errorCode = 'MCP_SERVER_NOT_AVAILABLE'
+                        reason = `MCP server "${serverPart}" has no enabled tools in this chat/run (disabled, disconnected, restricted by scope, or wrong name). This does NOT mean Code Mode is broken.`
+                        suggestion = `Find the exact server id via await tools.call('list_extensions', { query: '${serverPart}', scope: 'mcp' }), request access if needed via tools.call('request_access', { capability: 'mcp', id: '<serverId>' }), and use the tool names returned from request_access (or discover_mcp_tools).`
+                      }
+                    } else if (toolName === 'edit_file' || toolName === 'write_file' || toolName === 'run_command') {
+                      reason = `Tool "${toolName}" is unavailable in the current chat mode (read-only/planning/role allowlist).`
+                      suggestion = 'Only read/research tools are exposed in this mode. Do not treat this as a broken tool.'
+                    } else {
+                      reason = `Tool "${toolName}" is not exposed in this run.`
+                      const available = activeSchemas.map(s => s.function.name).filter(n => !n.startsWith('mcp__')).join(', ')
+                      suggestion = `Available non-MCP tools: ${available}. For MCP tools use their exact mcp__server__tool name from schemas or discover_mcp_tools.`
+                    }
+                    return { success: false, output: '', error: reason, errorCode, executed: false, ...(suggestion ? { note: suggestion } : {}) }
                   }
                   const internalId = `code-${callId}-${Math.random().toString(36).slice(2, 9)}`
                   const toolArguments = JSON.stringify(toolArgs ?? {})
@@ -2146,18 +2221,59 @@ export class Agent {
                     isHiddenTool: false,
                     pendingCallId: undefined,
                   } as unknown as NormalizedToolCall
-                  await executeCall(internalItem, childSignal)
+                  try {
+                    await executeCall(internalItem, childSignal)
+                  } catch (e) {
+                    resultMap.delete(internalId)
+                    return { success: false, output: '', error: `Tool "${toolName}" execution failed with an internal exception: ${e instanceof Error ? e.message : String(e)}` }
+                  }
                   const internalResult = resultMap.get(internalId)
                   resultMap.delete(internalId)
-                  if (!internalResult) return { success: false, output: '', error: childSignal?.aborted ? 'Execution aborted' : 'Tool was blocked or cancelled.' }
+                  if (!internalResult) {
+                    return {
+                      success: false, output: '',
+                      error: childSignal?.aborted
+                        ? `Tool "${toolName}" was aborted (script timeout or user stop).`
+                        : `Tool "${toolName}" did not return a result (it was cancelled, blocked before completion, or its execution guard stopped it).`,
+                      errorCode: childSignal?.aborted ? 'ABORTED' : 'NO_RESULT',
+                    }
+                  }
                   const text = internalResult.contentForAI
-                  const failed = internalResult.success === false || /(?:Action blocked|Rejected by the user|Действие отклонено пользователем|Approval required; tool not executed|unavailable in the current run|Permission block|Permission denied|blocked by loop guard|Hard loop guard|Loop guard|is disabled|unavailable in the current mode|not available in the current mode)/i.test(text)
+                  // ONLY the tool's own explicit result flag decides success/failure.
+                  // Never regex-match the body: reading source code containing
+                  // "Permission denied" or "is disabled" is a normal successful read.
+                  const failed = internalResult.success === false
+                  let errorCode: string | undefined
+                  let note: string | undefined
+                  if (failed) {
+                    const lower = text.toLowerCase()
+                    if (text.includes('для тула') && lower.includes('не найден')) {
+                      errorCode = 'MCP_TOOL_NOT_FOUND'
+                      note = 'Verify the exact tool name via discover_mcp_tools or the tools array returned by request_access.'
+                    } else if (lower.includes('сервер') && lower.includes('не подключ') || lower.includes('не подключён')) {
+                      errorCode = 'MCP_NOT_CONNECTED'
+                      note = `Call tools.call('request_access', { capability: 'mcp', id: '<serverId from list_extensions({ scope: "mcp" })>' }) so Syntee connects the server for this chat, then retry. The script itself is still healthy.`
+                    } else if (lower.includes('выключен')) {
+                      errorCode = 'MCP_DISABLED'
+                      note = `Server or tool is switched off in settings. Request access via tools.call('request_access', { capability: 'mcp', id: '<serverId>' }) or ask the user to enable it.`
+                    } else if (text.startsWith('Action blocked') || text.includes('Действие отклонено') || text.includes('Approval required')) {
+                      errorCode = 'APPROVAL_DENIED'
+                      note = 'The user or permission policy denied this specific call. Do not retry unchanged; use an alternative approach or ask the user.'
+                    } else if (lower.includes('argument validation failed') || lower.includes('missing required arguments')) {
+                      errorCode = 'INVALID_ARGUMENTS'
+                      note = 'Fix the arguments according to the tool schema and call again.'
+                    } else if (lower.includes('timed out') || lower.includes('timeout')) {
+                      errorCode = 'TOOL_TIMEOUT'
+                    }
+                  }
                   // Failure/отказ НЕ обрывает скрипт: возвращаем его внутрь гостя как
                   // {success:false, error}, чтобы try/catch мог продолжить.
                   return {
                     success: !failed,
                     output: text,
                     ...(failed ? { error: text } : {}),
+                    ...(errorCode ? { errorCode } : {}),
+                    ...(note ? { note } : {}),
                     ...(internalResult.diff ? { diff: internalResult.diff } : {}),
                   }
                 },
@@ -2307,6 +2423,8 @@ export class Agent {
               result.error ? this.toolDispatcher.maskSecretValuesInText(result.error) : undefined)
             : undefined
           let cappedRawContent = mcpPreview ?? rawContent
+          // Keep live execute_code results unbroken inside the script's own bounded
+          // output budget; full text is paged via read_mcp_result when oversized.
           if (!imageUrl && cappedRawContent.length > TOOL_RESULT_HARD_CEILING) {
             cappedRawContent = truncateToolResult(cappedRawContent, TOOL_RESULT_HARD_CEILING)
             log('[Agent] tool %s вернул %d симв — обрезан до %d (TOOL_RESULT_HARD_CEILING)',
@@ -2394,12 +2512,18 @@ export class Agent {
             || fn.name.startsWith('mcp__')
           // Список синхронизирован с core/context/toolResultPolicy (его
           // применяет пересборка истории из БД — P1-16).
+          // run_command НЕ проходит через старый слепой потолок toolMaxChars (6000):
+          // либо его подготовил адаптивный бюджет ActiveContext (оригинал уже в
+          // recall-архиве), либо проекция выключена — тогда слепое удаление
+          // середины снова потеряло бы документ/вывод.
           const perToolMax = (fn.name === 'search_code' || fn.name === 'get_file_outline')
             ? Math.max(ctxSettings.toolMaxChars, 20000)
             : ctxSettings.toolMaxChars
-          const contentForAI = (!imageUrl && ctxSettings.toolTruncEnabled && !noTruncTool)
-            ? truncateToolResult(finalContent, perToolMax)
-            : finalContent
+          const contentForAI = fn.name === 'run_command'
+            ? this.toolDispatcher.maskSecretValuesInText((result.output || (result.success ? '' : `Error: ${result.error}`)) || result.error || '')
+            : (!imageUrl && ctxSettings.toolTruncEnabled && !noTruncTool
+              ? truncateToolResult(finalContent, perToolMax)
+              : finalContent)
 
           if (!result.success && !isHiddenTool) {
             // Fingerprint ошибки включает args (через buildToolFingerprint —
@@ -2461,11 +2585,18 @@ export class Agent {
           // следующих ходах разворачивает toolSteps из БД целиком, сырой
           // гигант здесь вернулся бы в контекст (см. TOOL_RESULT_HARD_CEILING).
           const maskedVisible = mcpPreview ?? this.toolDispatcher.maskSecretValuesInText(result.output || result.error || '')
+          // TOOL_RESULT_HARD_CEILING для run_command поднят до адаптивного
+          // максимума архива: при больших документах (150–200k симв) нельзя
+          // уничтожать середину ДО того, как ActiveContext сохранит оригинал.
+          // UI-карточка команды получает полный оригинал, который отображается
+          // только при раскрытии карточки.
           const visibleToolContent = imageUrl
             ? 'Изображение сгенерировано'
-            : (maskedVisible.length > TOOL_RESULT_HARD_CEILING
-              ? truncateToolResult(maskedVisible, TOOL_RESULT_HARD_CEILING)
-              : maskedVisible)
+            : (fn.name === 'run_command'
+              ? maskedVisible
+              : (maskedVisible.length > TOOL_RESULT_HARD_CEILING
+                ? truncateToolResult(maskedVisible, TOOL_RESULT_HARD_CEILING)
+                : maskedVisible))
           if (nativeVisualHandoff) nativeImageAnalysis.add(callId, visibleToolContent, result.imagePaths)
           callbacks.onStep({
             type: 'tool_result',
@@ -2491,11 +2622,19 @@ export class Agent {
           // для vision-способной основной модели) — прокидываем их в
           // tool-сообщение ниже.
           const toolDiff = (result as { diff?: string }).diff
+          // Для run_command «оригиналом» в БД и recall является visibleToolContent
+          // (то, что onStep сохраняет в tool_steps). Тогда на следующем сообщении
+          // restoreSummaries находит его в истории один в один. errorHint идёт
+          // отдельным суффиксом после ссылки на архив.
+          const baseForArchive = fn.name === 'run_command' ? visibleToolContent : contentForAI
           resultMap.set(callId, {
             contentForAI: imageBudgetNote ? `${contentForAI}${imageBudgetNote}` : contentForAI,
             callId,
             name: fn.name,
             success: result.success,
+            ...(fn.name === 'run_command'
+              ? { commandOriginal: baseForArchive, commandSuffix: errorHint || '' }
+              : {}),
             ...(toolDiff ? { diff: toolDiff } : {}),
             janitorProtected: !result.success || !!(toolDiff || imageUrl || result.imagePaths?.length || nativeVisualHandoff),
             ...(acceptedImageParts?.length ? { imageParts: acceptedImageParts } : {}),
@@ -2526,22 +2665,48 @@ export class Agent {
         // into messages; mutating resultMap afterwards cannot change a sent tool result.
         const readHint = !goalRuntime && !signal?.aborted && activeArchive
           ? activeContext.readCycle(normalizedCalls, resultMap) : null
-        const projected = activeArchive && activeContext.project(normalizedCalls, resultMap, requestContext, messages)
+        // Полный оригинал run_command ДО сокращения попадает в архив Janitor —
+        // работает независимо от переключателя janitorEnabled (но требует
+        // включённого toolTruncEnabled и не-shadow профиля).
+        const cmdProjection = (!goalRuntime && !signal?.aborted && typeof activeContext.projectCommandOutputs === 'function')
+          ? activeContext.projectCommandOutputs(normalizedCalls, resultMap, requestContext, {
+            enabled: ctxSettings.toolTruncEnabled !== false,
+          }) : { archivedCallIds: [] as string[], projectedCallIds: [] as string[] }
+        const projectedBatch = activeArchive && activeContext.project(normalizedCalls, resultMap, requestContext, messages)
+        const projected = projectedBatch || cmdProjection.projectedCallIds.length > 0
+
+        if (cmdProjection.projectedCallIds.length > 0 || cmdProjection.archivedCallIds.length > 0) {
+          this.janitor.restoreSummaries(messages as ChatMessage[])
+          // Ссылка на архив должна быть вызываемой прямо в следующем раунде,
+          // даже если до этого чат не содержал ни одной архивной записи.
+          ensureRecallContextSchema(activeSchemas)
+        }
+
+        const projectedByCallId = new Set(cmdProjection.projectedCallIds)
         for (const item of normalizedCalls) {
           const r = resultMap.get(item.callId)
+          // Сообщение с `[recall:id]` НЕ помечаем janitorProtected: иначе
+          // restoreSummaries (через isProtectedResult) пропустит его при
+          // пересборке истории на следующем ходе. Сам контент уже свёрнут и
+          // защищён от повторного сжатия правилом `includes('[recall:')`.
+          const keepProtected = (r?.success !== true || r?.janitorProtected)
+            && !projectedByCallId.has(item.callId)
+          const toolText = (r?.contentForAI ?? (signal?.aborted ? 'Tool call cancelled.' : 'Tool call did not produce a result.'))
+            + (r?.commandSuffix && !projectedByCallId.has(item.callId) ? r.commandSuffix : '')
           messages.push({
             role: 'tool',
             tool_call_id: item.callId,
             name: item.fn.name,
-            ...((r?.success !== true || r?.janitorProtected) ? { janitorProtected: true } : {}),
+            ...(keepProtected ? { janitorProtected: true } : {}),
+            ...(projectedByCallId.has(item.callId) ? { janitorCollapsed: true } : {}),
             // analyze_image прямой пас: если тул вернул imageParts (основная
             // модель vision-capable) — отдаём картинку прямо в tool-сообщении
             // как multipart content. AIClient сохраняет эти блоки для
             // Anthropic, а для OpenAI/Responses переносит пиксели в user
             // ПОСЛЕ всех парных tool-результатов раунда.
             content: r?.imageParts?.length
-              ? [...r.imageParts, { type: 'text' as const, text: r.contentForAI }]
-              : r?.contentForAI ?? (signal?.aborted ? 'Tool call cancelled.' : 'Tool call did not produce a result.'),
+              ? [...r.imageParts, { type: 'text' as const, text: toolText }]
+              : toolText,
           })
         }
 
@@ -2574,7 +2739,7 @@ export class Agent {
           successfulEditCount - lastVerifiedEditCount >= VERIFICATION_INTERVAL
         ) {
           lastVerifiedEditCount = successfulEditCount
-          const verifyResult = await runCommand(this.verificationCommand, this.workdir)
+          const verifyResult = await runCommand(this.verificationCommand, this.workdir, undefined, undefined, { maxOutputChars: 20_000 })
           const verifyContent = `[Auto-verification after ${VERIFICATION_INTERVAL}+ file edits]\nCommand: ${this.verificationCommand}\n\n${verifyResult.output}`
           messages.push({ role: 'user', content: verifyContent })
           callbacks.onStep({
@@ -2753,12 +2918,24 @@ export class Agent {
       if (mode === 'summary') {
         const compactId = String(args.compact_id ?? '')
         if (!compactId) return { success: true, output: formatCompactSummaryList(this.compactSummaries) }
-        const page = readCompactSummary(this.compactSummaries, compactId, { offset: Number(args.offset ?? 0), limit: Number(args.limit ?? 8000) })
+        const page = readCompactSummary(this.compactSummaries, compactId, { offset: Number(args.offset ?? 0), limit: Number(args.limit ?? 24000) })
         return page === null
           ? { success: false, output: '', error: `Compaction summary ${compactId} not found. Call recall_context({ mode: "summary" }) to list available ones.` }
           : { success: true, output: page }
       }
-      const output = this.janitor.recallPage(String(args.archive_id ?? ''), Number(args.offset ?? 0), Number(args.limit ?? 4000))
+      // Размер страницы ограничен адаптивным лимитом окна модели (до 120k симв).
+      let storeData: Record<string, unknown> = {}
+      try {
+        const all = (this.store as unknown as { get?: (key?: string) => unknown }).get
+        if (typeof all === 'function') storeData = (all.call(this.store) as Record<string, unknown>) ?? {}
+      } catch { /* store недоступен */ }
+      const window = getModelContextWindow(storeData ?? {}, this.role)
+      const ctxSettings = getContextSettings(this.store.get('contextSettings') as Partial<import('../context/contextManager').ContextSettings> ?? {})
+      const pageCap = Math.min(MAX_RECALL_PAGE_CHARS, computeRecallPageMaxChars({
+        contextWindow: window,
+        contextProfile: ctxSettings.contextProfile,
+      }))
+      const output = this.janitor.recallPage(String(args.archive_id ?? ''), Number(args.offset ?? 0), Number(args.limit ?? 24000), pageCap)
       return output === null
         ? { success: false, output: '', error: 'Context archive entry not found. Repeat the original read/search if available, or use recall_context({ mode: "search", query }).' }
         : { success: true, output }

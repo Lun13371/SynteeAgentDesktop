@@ -129,6 +129,12 @@ const synteeAPI = {
     fetchProviderStatus: () => ipcRenderer.invoke('gateway:fetchProviderStatus'),
     // Доступен ли gateway (залогинен ли юзер).
     isAvailable: () => ipcRenderer.invoke('gateway:isAvailable') as Promise<boolean>,
+    getAssignmentModes: () => ipcRenderer.invoke('gateway:getAssignmentModes'),
+    setRoleAssignmentMode: (role: string, mode: 'auto' | 'manual', assignment?: unknown) =>
+      ipcRenderer.invoke('gateway:setRoleAssignmentMode', role, mode, assignment),
+    applyRecommendationsToAll: (includeManual = false) =>
+      ipcRenderer.invoke('gateway:applyRecommendationsToAll', includeManual),
+    getEffectiveAssignment: (role: string) => ipcRenderer.invoke('gateway:getEffectiveAssignment', role),
   },
 
   // Биллинг и лимиты (фаза 3)
@@ -695,6 +701,12 @@ const synteeAPI = {
     // токенов, разбивка по видам и итог последней очистки. Кнопка кольца
     // показывает по нему подпись и статус «Инструменты очищены».
     compactPreview: (chatId: string) => ipcRenderer.invoke('chat:compactPreview', chatId),
+    smartReview: (chatId: string) => ipcRenderer.invoke('chat:smart-review', chatId) as Promise<import('../shared/compactPreview').SmartStatus | undefined>,
+    onSmartReview: (cb: (chatId: string, value: import('../shared/compactPreview').SmartStatus) => void) => {
+      const listener = (_: unknown, id: string, value: import('../shared/compactPreview').SmartStatus) => cb(id, value)
+      ipcRenderer.on('chat:smart-review', listener)
+      return () => { ipcRenderer.removeListener('chat:smart-review', listener) }
+    },
     // Отмена идущего сжатия (Stop, карточка-напоминание, индикатор). Прерывает
     // LLM-стрим резюме БЕЗ применения частичного результата (summary/divider не
     // пишутся). Возвращает { cancelled, runId?, reason? }: reason='saving' —
@@ -975,6 +987,14 @@ const synteeAPI = {
     // Последний замер контекста этого чата (real или estimate) или null.
     getLast: (chatId: string) =>
       ipcRenderer.invoke('context:getLast', chatId) as Promise<import('../shared/contextUsage').ContextUsagePayload | null>,
+    // Детальная разбивка для вкладки «Контекст» правой панели.
+    getDetail: (chatId: string, mode?: 'last' | 'next') =>
+      ipcRenderer.invoke('context:getDetail', chatId, mode) as Promise<import('../shared/types/contextDetail').ContextDetailSnapshot>,
+    onDetail: (cb: (data: { chatId: string; detail: import('../shared/types/contextDetail').ContextDetailSnapshot }) => void) => {
+      const handler = (_: unknown, data: { chatId: string; detail: import('../shared/types/contextDetail').ContextDetailSnapshot }) => cb(data)
+      ipcRenderer.on('context:detail', handler)
+      return () => { ipcRenderer.removeListener('context:detail', handler) }
+    },
   },
 
   models: {
@@ -983,6 +1003,12 @@ const synteeAPI = {
     deleteCustom: (modelId: string, providerId: string) => ipcRenderer.invoke('models:deleteCustom', modelId, providerId),
     getAssignments: () => ipcRenderer.invoke('models:getAssignments'),
     setAssignment: (assignment: unknown) => ipcRenderer.invoke('models:setAssignment', assignment),
+    setAssignmentsBatch: (assignments: unknown[]) => ipcRenderer.invoke('models:setAssignmentsBatch', assignments),
+    onAssignmentsChanged: (cb: () => void) => {
+      const handler = () => cb()
+      ipcRenderer.on('models:assignmentsChanged', handler)
+      return () => { ipcRenderer.removeListener('models:assignmentsChanged', handler) }
+    },
     getParams: () => ipcRenderer.invoke('models:getParams'),
     setParams: (params: unknown) => ipcRenderer.invoke('models:setParams', params),
     getRecent: () => ipcRenderer.invoke('models:getRecent'),

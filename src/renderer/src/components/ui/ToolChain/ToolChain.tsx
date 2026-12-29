@@ -211,29 +211,53 @@ type ChainEntry =
  * в Iteration (call+result), а карточки внедрённых реплик остаются отдельными
  * записями. Без этого steer-шаг (у него нет пары call/result) просто выпадал
  * бы из ленты: buildIterations фильтрует только tool_call/tool_result.
+ *
+ * ВАЖНО: buildIterations зовётся ОДИН раз на всю секцию, а не на куски между
+ * steer/hint/janitor. Реплика пользователя, вставленная пока тул выполнялся,
+ * попадает между tool_call и tool_result — при нарезке на сегменты вызов
+ * сверху оставался «пустышкой» со спиннером, а результат снизу рисовался
+ * второй (синтетической) карточкой с выводом. Карточка итерации стоит по
+ * якорю исходного вызова (или orphan-результата), реплика — на своём месте.
  */
-function buildSectionItems(
+export function buildSectionItems(
   steps: ToolStep[],
 ): Array<{ kind: 'iter'; iter: Iteration } | { kind: 'steer'; step: ToolStep } | { kind: 'assistant'; step: ToolStep }> {
-  const out: Array<{ kind: 'iter'; iter: Iteration } | { kind: 'steer'; step: ToolStep } | { kind: 'assistant'; step: ToolStep }> = []
-  let segment: ToolStep[] = []
-  const flush = () => {
-    if (segment.length === 0) return
-    for (const iter of buildIterations(segment)) out.push({ kind: 'iter', iter })
-    segment = []
+  type Item =
+    | { kind: 'iter'; iter: Iteration }
+    | { kind: 'steer'; step: ToolStep }
+    | { kind: 'assistant'; step: ToolStep }
+
+  const stepIds = new Set(steps.map(s => s.id))
+  const iterByAnchorId = new Map<string, Iteration>()
+  for (const iter of buildIterations(steps)) {
+    // Обычная итерация — по id вызова; синтетический call для orphan-результата
+    // в steps отсутствует (id = `${result.id}-synth`) — якорим по id результата.
+    const anchorId = stepIds.has(iter.call.id) ? iter.call.id : (iter.result?.id ?? iter.call.id)
+    iterByAnchorId.set(anchorId, iter)
   }
+
+  const out: Item[] = []
+  const emitted = new Set<string>()
   for (const step of steps) {
     if (step.type === 'steer') {
-      flush()
       out.push({ kind: 'steer', step })
     } else if (step.type === 'hint' || step.type === 'janitor') {
-      flush()
       out.push({ kind: 'assistant', step })
     } else {
-      segment.push(step)
+      const iter = iterByAnchorId.get(step.id)
+      if (iter && !emitted.has(iter.id)) {
+        emitted.add(iter.id)
+        out.push({ kind: 'iter', iter })
+      }
     }
   }
-  flush()
+  // Подстраховка: ни одна итерация не должна потеряться из-за якоря.
+  for (const iter of iterByAnchorId.values()) {
+    if (!emitted.has(iter.id)) {
+      emitted.add(iter.id)
+      out.push({ kind: 'iter', iter })
+    }
+  }
   return out
 }
 

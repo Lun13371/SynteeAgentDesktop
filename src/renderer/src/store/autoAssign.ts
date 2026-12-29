@@ -14,6 +14,7 @@
 import type { ModelRole } from '../../../shared/types'
 import {
   GATEWAY_PROVIDER_ID,
+  gatewaySupportsRecommendations,
   useGatewayModelsStore,
   type GatewayModel,
 } from './gatewayModels.store'
@@ -49,6 +50,13 @@ const ROLE_PREFERRED_ID: Partial<Record<ModelRole, string[]>> = {
  * Возвращает true если что-то поменялось.
  */
 export async function autoAssignGatewayModels(): Promise<boolean> {
+  // Новый Gateway присылает рекомендации ролей — их применяет main-процесс
+  // (syncAutoAssignmentsWithGateway: доступность, совместимость, резервы, cooldown).
+  // Legacy-подбор по подстрокам названий запускаем ТОЛЬКО если рекомендаций нет.
+  if (gatewaySupportsRecommendations()) {
+    markAutoAssignDone()
+    return false
+  }
   const gatewayModels = useGatewayModelsStore.getState().models
   if (gatewayModels.length === 0) return false
 

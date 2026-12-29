@@ -49,6 +49,7 @@ function makeWindow({ visible = true, focused = false, minimized = false } = {})
     isVisible: () => visible,
     isFocused: () => focused,
     isMinimized: () => minimized,
+    isDestroyed: () => false,
     webContents: { send: (channel, payload) => sent.push({ channel, payload }) },
     sent,
   }
@@ -238,4 +239,86 @@ test('основное действие тоста: permission → open, git_syn
   assert.equal(primaryActionId({ type: 'agent_done', actions: [{ id: 'open', label: 'Открыть' }] }), 'open')
   assert.equal(primaryActionId({ type: 'system', actions: [{ id: 'plugin:p:cmd', label: 'Cmd' }] }), 'open')
   assert.equal(primaryActionId({ type: 'updates', actions: [] }), 'open')
+})
+
+test('клик по «Задача выполнена» шлёт nav:open-chat именно с chatId завершившего чата', () => {
+  const { manager, calls, win } = loadNotificationManager({
+    stored: { notifications: { enabled: true, mode: 'native', types: {} } },
+  })
+  let onLoaded = null
+  win.webContents.isLoadingMainFrame = () => false
+  win.webContents.once = (event, cb) => { if (event === 'did-finish-load') onLoaded = cb }
+
+  manager.handleAction({ id: 'n1', actionId: 'open', type: 'agent_done', chatId: 'chat-finished' })
+  assert.deepEqual(win.sent.filter(s => s.channel === 'nav:open-chat'), [
+    { channel: 'nav:open-chat', payload: 'chat-finished' },
+  ])
+
+  // Если renderer перезагружается — событие уходит после did-finish-load, а не теряется.
+  win.webContents.isLoadingMainFrame = () => true
+  win.sent.length = 0
+  manager.handleAction({ id: 'n2', actionId: 'open', type: 'ai_response', chatId: 'chat-reload' })
+  assert.equal(win.sent.length, 0)
+  assert.ok(onLoaded, 'подписан did-finish-load')
+  win.webContents.isLoadingMainFrame = () => false
+  onLoaded()
+  assert.deepEqual(win.sent, [{ channel: 'nav:open-chat', payload: 'chat-reload' }])
+  assert.equal(calls.mainWindowShown, true)
+})
+
+test('MainWindow.show разворачивает свёрнутое окно через restore()', () => {
+  const MainWindowSrc = read('src', 'main', 'windows', 'MainWindow.ts')
+  assert.match(MainWindowSrc, /if \(this\.win\.isMinimized\(\)\) this\.win\.restore\(\)/)
+})
+
+test('открытие чата из уведомления идёт через selectChat (лента сообщений + вкладка), не голый setCurrentChat', () => {
+  const appSource = read('src', 'renderer', 'src', 'App.tsx')
+  const openChatBlock = appSource.match(/window\.syntee\.on\('nav:open-chat',[\s\S]*?\n    return \(\) => \{ off\(\) \}/)
+  assert.ok(openChatBlock, 'обработчик nav:open-chat не найден')
+  assert.match(openChatBlock[0], /setMainPage\('chat'\)/)
+  assert.doesNotMatch(openChatBlock[0], /\.toggleMainPage\(/)
+  assert.match(openChatBlock[0], /openChatExternally\(id, \{ force: true \}\)/)
+  assert.doesNotMatch(openChatBlock[0], /st\.setCurrentChat\(id\)/)
+
+  // Проверяем реальную функцию openChatExternally из tabs.store.
+  const selected = []
+  const opened = []
+  const currentIds = []
+  const tabsStoreModule = { exports: {} }
+  const tabsJs = ts.transpileModule(read('src', 'renderer', 'src', 'store', 'tabs.store.ts'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+  }).outputText
+  const fakeChatStore = () => ({ currentChatId: null, setCurrentChat: id => currentIds.push(id), splitChatId: null })
+  const chatStoreHook = require('zustand').create(fakeChatStore)
+  new Function('exports', 'require', 'module', tabsJs)(
+    tabsStoreModule.exports,
+    (spec) => {
+      if (spec === './chat.store') return { useChatStore: chatStoreHook }
+      if (spec === '../components/ui/Toast/Toast') return { useToast: { getState: () => ({ add() {} }) } }
+      return require(spec)
+    },
+    tabsStoreModule,
+  )
+  const tabs = tabsStoreModule.exports
+  tabs.tabActions.selectChat = (id, opts) => selected.push({ id, opts })
+
+  // С реальным selectChat: открывается вкладка и вызывается selectChat(id, {force}).
+  tabs.openChatExternally('chat-b', { force: true })
+  assert.deepEqual(tabs.useTabsStore.getState().openTabIds, ['chat-b'])
+  assert.deepEqual(selected, [{ id: 'chat-b', opts: { force: true } }])
+  assert.deepEqual(currentIds, [])
+
+  // Fallback до монтирования ChatPage: вкладка + setCurrentChat, чтобы id не потерялся.
+  tabs.tabActions.selectChat = null
+  tabs.openChatExternally('chat-c')
+  assert.deepEqual(tabs.useTabsStore.getState().openTabIds, ['chat-b', 'chat-c'])
+  assert.deepEqual(currentIds, ['chat-c'])
+  void opened
+})
+
+test('selectChat проверяет принадлежность ленты чату и переключается через openChatExternally', () => {
+  const chatPage = read('src', 'renderer', 'src', 'pages', 'Chat', 'ChatPage.tsx')
+  assert.match(chatPage, /const windowMatches = st0\.messages\.every\(m => m\.chatId === id\)/)
+  assert.match(chatPage, /st0\.currentChatId === id && windowMatches && !opts\?\.force/)
+  assert.match(chatPage, /tabActions\.selectChat = \(id, opts\) => \{ void selectChat\(id, opts\) \}/)
 })

@@ -82,10 +82,16 @@ export interface UseVoiceInputResult {
   cancel: () => void
 }
 
-/** Сколько ждём запуска сессии и микрофона, прежде чем сдаться. */
+/** Сколько ждём открытия самого микрофона (без учёта скачивания модели). */
 const START_TIMEOUT_MS = 20_000
-/** Страховка: индикатор загрузки модели не может гореть дольше. */
-const MODEL_LOADING_TIMEOUT_MS = 20_000
+/**
+ * Запуск сессии может включать скачивание модели (150–300 МБ) и её загрузку
+ * в память — даём до 10 минут вместо прежних 20 с, иначе скачивание обрывалось
+ * по таймауту сразу после начала.
+ */
+const SESSION_START_TIMEOUT_MS = 10 * 60_000
+/** Страховка: индикатор загрузки модели гаснет, только если 60 с нет ни прогресса, ни событий. */
+const MODEL_LOADING_TIMEOUT_MS = 60_000
 /** Страховка: сообщение прогресса гаснет само. */
 const PROGRESS_TIMEOUT_MS = 8_000
 /** Сколько держится сообщение об ошибке, не сломавшее запись. */
@@ -255,6 +261,9 @@ export function useVoiceInput(opts: VoiceInputOptions = {}): UseVoiceInputResult
     })
 
     const unsubProgress = voice.onProgress((p) => {
+      // Игнорируем фоновые скачивания, запущенные в настройках или другим окном,
+      // когда этот экземпляр хука сейчас не готовит запись и не записывает.
+      if (stateRef.current !== 'requesting' && stateRef.current !== 'recording') return
       if (progressClearRef.current) { clearTimeout(progressClearRef.current); progressClearRef.current = null }
       setProgress({ stage: p.stage, progress: p.progress, message: p.message })
       // Правило «прогресс → индикатор» — чистая функция describeVoiceProgress:
@@ -376,8 +385,8 @@ export function useVoiceInput(opts: VoiceInputOptions = {}): UseVoiceInputResult
       try {
         started = await withTimeout(
           pendingStart,
-          START_TIMEOUT_MS,
-          'Движок распознавания не отвечает — попробуйте ещё раз',
+          SESSION_START_TIMEOUT_MS,
+          'Загрузка модели заняла больше 10 минут — проверьте интернет и попробуйте ещё раз',
         )
       } catch (e) {
         void pendingStart

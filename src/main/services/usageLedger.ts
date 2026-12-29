@@ -108,6 +108,7 @@ export function deleteChatCosts(chatId: string): void {
   db.transaction(() => {
     db.prepare('DELETE FROM ai_usage_requests WHERE chat_id = ?').run(chatId)
     db.prepare('DELETE FROM ai_usage_totals WHERE chat_id = ?').run(chatId)
+    try { db.prepare('DELETE FROM context_history_points WHERE chat_id = ?').run(chatId) } catch { /* до миграции */ }
   })()
 }
 

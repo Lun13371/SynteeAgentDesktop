@@ -17,11 +17,15 @@ import { chatWithToolsAnthropic } from './anthropicNative'
 import { routeToolImagesToUser, summarizeImagePayload } from './toolImageMessages'
 import { repairToolCallHistory } from './toolCallHistory'
 import { calibrationKey, computeContextSnapshot, getModelPriceInfo } from '../tokens/usageTracker'
+import { getModelContextWindow as getModelContextWindowFromStore } from '../context/contextManager'
+import { buildContextDetailSnapshot } from '../tokens/contextDetail'
 import type { ContextCountedInfo } from '../agent/types'
 import { resolveMediaTransport, requestMediaAnalysis, type AuxiliaryMediaInput, type MediaKind, type MediaTransport } from './mediaSupport'
 import { observeAIRequest, cacheReadTokensOf, cacheWriteTokensOf, type AIUsageContext } from './requestUsage'
 import type { RealUsage } from '../tokens/usageTracker'
 import { randomUUID } from 'node:crypto'
+import { buildRoleCandidateChainInStoreData, resolveRoleInStoreData } from './roleModelResolver'
+import { isGatewayModelCoolingDown, isModelFailoverEligible, markGatewayModelFailure, markGatewayModelSuccess } from './modelCooldown'
 
 // ── Gateway token holder + refresher (ретрай на 401) ────────────────────────
 // Worker thread не может импортировать gatewayClient/tokenStore (electron-store
@@ -409,15 +413,70 @@ export class AIClient {
    * catch-ветках 401-ретрая, где лишняя ротация нежелательна.
    */
   private isGatewayRole(type: string): boolean {
+    const providers = this.store.get('providers') as Provider[] | undefined
     const assignments = this.store.get('modelAssignments') as Array<{ role: string; modelId: string; providerId: string }> | undefined
     const assignment = assignments?.find(a => a.role === type)
-    if (!assignment?.providerId) return false
-    const providers = this.store.get('providers') as Provider[] | undefined
-    const provider = providers?.find(p => p.id === assignment.providerId && p.enabled)
+    const pid = this.resolvedRoleProviders.get(type) || assignment?.providerId
+    const provider = providers?.find(p => p.id === pid && p.enabled)
     return provider?.id === 'syntee-gateway' || provider?.type === 'syntee-gateway'
   }
 
+  private getStoreDataSnapshot(): Record<string, unknown> {
+    return {
+      modelAssignments: this.store.get('modelAssignments'),
+      modelAssignmentModes: this.store.get('modelAssignmentModes'),
+      gatewayRecommendations: this.store.get('gatewayRecommendations'),
+      providers: this.store.get('providers'),
+    }
+  }
+
+  private resolvedRoleProviders = new Map<string, string>()
+
+  private resolveRoleTarget(role: string): { modelId: string; providerId: string } | null {
+    const resolved = resolveRoleInStoreData(
+      this.getStoreDataSnapshot(),
+      role,
+      (modelId, providerId) => providerId === GATEWAY_PROVIDER_ID && isGatewayModelCoolingDown(modelId),
+    )
+    if (resolved.modelId && resolved.providerId) {
+      this.resolvedRoleProviders.set(role, resolved.providerId)
+      return { modelId: resolved.modelId, providerId: resolved.providerId }
+    }
+    return null
+  }
+
+  private isRoleAuto(role: string): boolean {
+    const modes = this.store.get('modelAssignmentModes') as Record<string, { mode?: string }> | undefined
+    return modes?.[role]?.mode === 'auto'
+  }
+
+  private lastAttemptedModel = new Map<string, string>()
+  private lastUsedByRole = new Map<string, { modelId: string; providerId: string }>()
+
+  /** Модель, фактически выполнившая последний запрос роли (с учётом резерва). */
+  getLastUsedModelForRole(role: string): { modelId: string; providerId: string } | undefined {
+    return this.lastUsedByRole.get(role)
+  }
+
+  private noteRoleSuccess(role: string, modelId: string, isFallback = false): void {
+    this.lastUsedByRole.set(role, { modelId, providerId: this.resolvedRoleProviders.get(role) || '' })
+    this.lastFallbackByRole.set(role, isFallback)
+  }
+
+  wasLastRoleModelFallback(role: string): boolean {
+    return this.lastFallbackByRole.get(role) ?? false
+  }
+
+  private lastFallbackByRole = new Map<string, boolean>()
+
   private getModel(type: 'main' | 'fast' | 'memory' | 'vision' | 'summary' | 'router' | 'emotion' | 'subagent'): string {
+    // 1. Per-chat / фазовый override роли (runChatSend подменяет modelAssignments
+    //    под ручную модель чата и ставит mode='manual').
+    const target = this.resolveRoleTarget(type)
+    if (target?.modelId) {
+      this.lastAttemptedModel.set(type, target.modelId)
+      return target.modelId
+    }
     const defaults: Record<string, string> = {
       main: 'claude-sonnet-4-6', fast: 'mimo-v2.5-free',
       memory: 'inclusionai/ling-3.0-flash:free',
@@ -449,9 +508,11 @@ export class AIClient {
   private getProviderInfoForRole(type: string): { provider: Provider; apiKey: string } | null {
     const assignments = this.store.get('modelAssignments') as Array<{ role: string; modelId: string; providerId: string }> | undefined
     const assignment = assignments?.find(a => a.role === type)
-    if (!assignment?.providerId) return null
+    const resolvedPid = this.resolvedRoleProviders.get(type)
+    const providerId = resolvedPid || assignment?.providerId
+    if (!providerId) return null
     const providers = this.store.get('providers') as Provider[] | undefined
-    const provider = providers?.find(p => p.id === assignment.providerId && p.enabled)
+    const provider = providers?.find(p => p.id === providerId && p.enabled)
     if (!provider?.baseUrl) return null
 
     // Syntee-Gateway: авторизация через JWT, не через статический apiKey.
@@ -467,7 +528,7 @@ export class AIClient {
     }
 
     // Round-robin: выбираем следующий ключ из списка
-    const { key, updatedProviders } = getNextApiKey(providers || [], assignment.providerId)
+    const { key, updatedProviders } = getNextApiKey(providers || [], providerId)
     if (!key) return null
 
     // Сохраняем обновлённый индекс в store
@@ -623,9 +684,10 @@ export class AIClient {
   private isCodexRole(type: string): boolean {
     const assignments = this.store.get('modelAssignments') as Array<{ role: string; providerId: string }> | undefined
     const assignment = assignments?.find(a => a.role === type)
-    if (!assignment?.providerId) return false
+    const pid = this.resolvedRoleProviders.get(type) || assignment?.providerId
+    if (!pid) return false
     const providers = this.store.get('providers') as Provider[] | undefined
-    return providers?.find(p => p.id === assignment.providerId)?.type === 'openai-codex'
+    return providers?.find(p => p.id === pid)?.type === 'openai-codex'
   }
 
   /**
@@ -635,7 +697,7 @@ export class AIClient {
   private isOpencodeRole(type: string): boolean {
     const assignments = this.store.get('modelAssignments') as Array<{ role: string; providerId: string }> | undefined
     const assignment = assignments?.find(a => a.role === type)
-    return isOpencodeProvider(assignment?.providerId)
+    return isOpencodeProvider(this.resolvedRoleProviders.get(type) || assignment?.providerId)
   }
 
   /**
@@ -765,7 +827,64 @@ export class AIClient {
     signal?: AbortSignal,
     temperatureOverride?: number,
   ): Promise<void> {
-    const model = this.getModel(modelType)
+    if (this.isRoleAuto(modelType)) {
+      const chain = buildRoleCandidateChainInStoreData(
+        this.getStoreDataSnapshot(), modelType,
+        (m, p) => p === GATEWAY_PROVIDER_ID && isGatewayModelCoolingDown(m),
+      )
+      if (chain.length > 1) {
+        const failures: string[] = []
+        for (let i = 0; i < chain.length; i++) {
+          const candidate = chain[i]
+          this.resolvedRoleProviders.set(modelType, candidate.providerId)
+          this.lastAttemptedModel.set(modelType, candidate.modelId)
+          const captured: { error: Error | null } = { error: null }
+          let produced = ''
+          await this.runStreamChatOnce(messages, {
+            ...callbacks,
+            onToken: (t) => { produced += t; callbacks.onToken(t) },
+            onError: (e) => { captured.error = e },
+          }, modelType, systemPrompt, signal, temperatureOverride, candidate.modelId)
+          if (signal?.aborted) {
+            callbacks.onDone('')
+            return
+          }
+          if (!captured.error) {
+            markGatewayModelSuccess(candidate.modelId)
+            this.noteRoleSuccess(modelType, candidate.modelId, candidate.modelId !== chain[0]?.modelId)
+            callbacks.onDone(produced)
+            return
+          }
+          const err: Error = captured.error
+          if (produced.length > 0 || !err || !isModelFailoverEligible(err)) {
+            if (err) callbacks.onError(err)
+            return
+          }
+          markGatewayModelFailure(candidate.modelId, err)
+          failures.push(`${candidate.modelId}: ${err.message}`)
+          log('[AIClient] auto-fallback streamChat role=%s failed (%s), trying next (%d/%d)', modelType, err.message, i + 1, chain.length)
+        }
+        if (failures.length) {
+          callbacks.onError(new Error(failures[failures.length - 1]))
+          return
+        }
+      }
+    }
+    await this.runStreamChatOnce(messages, callbacks, modelType, systemPrompt, signal, temperatureOverride)
+  }
+
+  private async runStreamChatOnce(
+    messages: ChatMessage[],
+    callbacks: StreamCallbacks,
+    modelType: 'main' | 'fast' | 'memory' | 'summary' = 'main',
+    systemPrompt?: string,
+    signal?: AbortSignal,
+    temperatureOverride?: number,
+    explicitModelId?: string,
+  ): Promise<void> {
+    const model = explicitModelId || this.getModel(modelType)
+    this.lastAttemptedModel.set(modelType, model)
+    this.lastUsedByRole.set(modelType, { modelId: model, providerId: this.resolvedRoleProviders.get(modelType) || '' })
     let client = await this.getClientForRoleAsync(modelType)
 
     const allMessages: OpenAI.Chat.ChatCompletionMessageParam[] = []
@@ -784,12 +903,25 @@ export class AIClient {
           includeToolSchemas: false,
           calibrationKey: calibrationKey(providerId, model),
         })
+        const contextWindow = (() => {
+          try {
+            const data: Record<string, unknown> = {}
+            for (const k of ['modelAssignments', 'customModels', 'mainModel']) data[k] = (this.store as unknown as { get: (k: string) => unknown }).get(k)
+            return getModelContextWindowFromStore(data, 'main', { modelId: model, providerId })
+          } catch { return 200_000 }
+        })()
+        const detail = modelType === 'main'
+          ? buildContextDetailSnapshot(allMessages as unknown as Parameters<typeof buildContextDetailSnapshot>[0], {
+              limit: contextWindow, calibrationKey: calibrationKey(providerId, model), scope: 'request', modelId: model, providerId,
+            })
+          : undefined
         callbacks.onContextCounted({
           promptTokens: snap.estimated,
           calibrationBaseTokens: snap.calibrationBaseTokens,
           breakdown: snap.breakdown,
           modelId: model,
           providerId,
+          detail,
         })
       } catch { /* ok — tiktoken не критичен */ }
     }
@@ -1101,7 +1233,42 @@ export class AIClient {
     systemPrompt?: string,
     opts?: { model?: string; maxTokens?: number },
   ): Promise<string> {
+    if (!opts?.model && this.isRoleAuto(modelType)) {
+      const chain = buildRoleCandidateChainInStoreData(
+        this.getStoreDataSnapshot(), modelType,
+        (m, p) => p === GATEWAY_PROVIDER_ID && isGatewayModelCoolingDown(m),
+      )
+      if (chain.length > 1) {
+        let lastErr: unknown
+        for (const candidate of chain) {
+          this.resolvedRoleProviders.set(modelType, candidate.providerId)
+          try {
+            const out = await this.runCompleteOnce(messages, modelType, systemPrompt, { ...opts, model: candidate.modelId })
+            markGatewayModelSuccess(candidate.modelId)
+            this.noteRoleSuccess(modelType, candidate.modelId, candidate.modelId !== chain[0]?.modelId)
+            return out
+          } catch (err) {
+            lastErr = err
+            if (!isModelFailoverEligible(err)) throw err
+            markGatewayModelFailure(candidate.modelId, err as { status?: number })
+            log('[AIClient] auto-fallback complete role=%s failed (%s), trying next', modelType, (err as Error)?.message)
+          }
+        }
+        throw lastErr
+      }
+    }
+    return this.runCompleteOnce(messages, modelType, systemPrompt, opts)
+  }
+
+  private async runCompleteOnce(
+    messages: ChatMessage[],
+    modelType: 'main' | 'fast' | 'memory' | 'summary' | 'router' | 'emotion' = 'fast',
+    systemPrompt?: string,
+    opts?: { model?: string; maxTokens?: number },
+  ): Promise<string> {
     const model = opts?.model || this.getModel(modelType)
+    this.lastAttemptedModel.set(modelType, model)
+    this.lastUsedByRole.set(modelType, { modelId: model, providerId: this.resolvedRoleProviders.get(modelType) || '' })
     let client = await this.getClientForRoleAsync(modelType)
     const allMessages: OpenAI.Chat.ChatCompletionMessageParam[] = []
     if (systemPrompt) allMessages.push({ role: 'system', content: systemPrompt })
@@ -1451,14 +1618,65 @@ export class AIClient {
     onUsage?: (promptTokens: number, completionTokens: number, cacheReadTokens?: number, cacheWriteTokens?: number) => void,
     onThinkingToken?: (token: string) => void,
     onThinkingDone?: (ms: number) => void,
-    // Вызывается один раз на каждый tool_call, как только известно его имя —
-    // ЕЩЁ ДО того, как модель полностью догенерирует JSON аргументов (который
-    // может быть большим для edit_file/write_file и занимать заметное время).
-    // index стабилен в рамках раунда (см. tc.index у провайдера) — по нему
-    // Agent.ts матчит этот ранний сигнал с финальным tool_call.
     onToolCallStarted?: (index: number, toolName: string) => void,
-    // §orchestration — явная модель фазы (provider/model/effort). undefined =
-    // прежнее поведение: модель и провайдер берутся из назначений роли.
+    override?: ModelOverride,
+  ): Promise<{ content: string; tool_calls?: unknown[]; reasoning?: string; hadStreamedTokens?: boolean; thinking_blocks?: Array<{ thinking: string; signature: string }> }> {
+    const roleKey = role === 'subagent' ? 'subagent' : 'main'
+    // Автопереключение на резервную модель для ролей с включённым авто-режимом.
+    // Ручной режим и фазовый override неизменны: если модель упала — ошибка уходит наверх.
+    if (!override && this.isRoleAuto(roleKey)) {
+      const chain = buildRoleCandidateChainInStoreData(
+        this.getStoreDataSnapshot(), roleKey,
+        (m, p) => p === GATEWAY_PROVIDER_ID && isGatewayModelCoolingDown(m),
+      )
+      if (chain.length > 1) {
+        let lastErr: unknown
+        for (const candidate of chain) {
+          this.resolvedRoleProviders.set(roleKey, candidate.providerId)
+          this.lastAttemptedModel.set(roleKey, candidate.modelId)
+          let emittedOutput = false
+          try {
+            const out = await this.chatWithToolsOnce(
+              messages, tools, signal, role,
+              (tok) => { emittedOutput = true; onToken?.(tok) },
+              onContextCounted, onRateLimit, onRetry, onUsage, onThinkingToken, onThinkingDone,
+              (idx, name) => { emittedOutput = true; onToolCallStarted?.(idx, name) },
+              { ...(override ?? {}), modelId: candidate.modelId, providerId: candidate.providerId },
+            )
+            if (out.tool_calls?.length) emittedOutput = true
+            markGatewayModelSuccess(candidate.modelId)
+            this.noteRoleSuccess(roleKey, candidate.modelId)
+            return out
+          } catch (err) {
+            lastErr = err
+            if (signal?.aborted || emittedOutput || !isModelFailoverEligible(err)) throw err
+            markGatewayModelFailure(candidate.modelId, err as { status?: number })
+            log('[AIClient] auto-fallback chatWithTools role=%s model=%s failed (%s), trying next',
+              roleKey, candidate.modelId, (err as Error)?.message)
+          }
+        }
+        throw lastErr
+      }
+    }
+    return this.chatWithToolsOnce(
+      messages, tools, signal, role, onToken, onContextCounted, onRateLimit, onRetry,
+      onUsage, onThinkingToken, onThinkingDone, onToolCallStarted, override,
+    )
+  }
+
+  private async chatWithToolsOnce(
+    messages: Array<{ role: string; content: string | Array<{ type: string; text?: string; image_url?: { url: string; detail?: string } }>; tool_calls?: unknown[]; tool_call_id?: string; name?: string }>,
+    tools: unknown[],
+    signal?: AbortSignal,
+    role: 'main' | 'subagent' = 'main',
+    onToken?: (token: string) => void,
+    onContextCounted?: (info: ContextCountedInfo) => void,
+    onRateLimit?: (waitSec: number) => void,
+    onRetry?: (attempt: number, reason: string, waitSec?: number, maxAttempts?: number) => void,
+    onUsage?: (promptTokens: number, completionTokens: number, cacheReadTokens?: number, cacheWriteTokens?: number) => void,
+    onThinkingToken?: (token: string) => void,
+    onThinkingDone?: (ms: number) => void,
+    onToolCallStarted?: (index: number, toolName: string) => void,
     override?: ModelOverride,
   ): Promise<{ content: string; tool_calls?: unknown[]; reasoning?: string; hadStreamedTokens?: boolean; thinking_blocks?: Array<{ thinking: string; signature: string }> }> {
     // Slicing inherited history/compaction may leave orphan tool outputs.
@@ -1557,12 +1775,25 @@ export class AIClient {
           toolSchemas: tools,
           calibrationKey: calibrationKey(providerId, model),
         })
+        const contextWindow = (() => {
+          try {
+            const data: Record<string, unknown> = {}
+            for (const k of ['modelAssignments', 'customModels', 'mainModel']) data[k] = (this.store as unknown as { get: (k: string) => unknown }).get(k)
+            return getModelContextWindowFromStore(data, 'main', { modelId: model, providerId })
+          } catch { return 200_000 }
+        })()
+        const detail = resolvedRole === 'main'
+          ? buildContextDetailSnapshot(messages as unknown as Parameters<typeof buildContextDetailSnapshot>[0], {
+              limit: contextWindow, toolSchemas: tools, calibrationKey: calibrationKey(providerId, model), scope: 'request', modelId: model, providerId,
+            })
+          : undefined
         onContextCounted({
           promptTokens: snap.estimated,
           calibrationBaseTokens: snap.calibrationBaseTokens,
           breakdown: snap.breakdown,
           modelId: model,
           providerId,
+          detail,
         })
       } catch { /* ok */ }
     }

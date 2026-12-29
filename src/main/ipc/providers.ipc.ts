@@ -6,6 +6,7 @@ import { getCatalogModel, inferSpeed, getCatalogStatus, type CatalogModelInfo } 
 import { getGatewayModelsCache } from '../../core/tokens/gatewayModelsCache'
 import { getOpencodeZenHeaders, isOpencodeProvider } from '../../shared/constants'
 import { fetchCodexModels } from '../services/codexAuth'
+import { resolveEffectiveRoleModel } from '../services/modelRecommendationSync'
 
 // ── Кэш моделей Syntee-Gateway ─────────────────────────────────────────────
 // Переехал в core/tokens/gatewayModelsCache.ts: его теперь читает и core-код
@@ -555,7 +556,21 @@ export function registerProviderIPC(store: Store): void {
   // ── Assignments ────────────────────────────────────────────────────────────
 
   ipcMain.handle('models:getAssignments', () => {
-    return store.get('modelAssignments', DEFAULT_ASSIGNMENTS) as ModelAssignment[]
+    const list = [...(store.get('modelAssignments', DEFAULT_ASSIGNMENTS) as ModelAssignment[])]
+    // Для ролей в авто-режиме Gateway отдаём актуально разрешённую модель
+    // (учитывает переключение на резерв/main из-за cooldown).
+    const modes = (store.get('modelAssignmentModes') as Record<string, { mode?: string }> | undefined) ?? {}
+    for (const [role, cfg] of Object.entries(modes)) {
+      if (cfg?.mode !== 'auto') continue
+      const r = resolveEffectiveRoleModel(store, role)
+      if (r.modelId && r.providerId) {
+        const idx = list.findIndex(a => a.role === role)
+        const next = { role: role as ModelAssignment['role'], modelId: r.modelId, providerId: r.providerId }
+        if (idx >= 0) list[idx] = next
+        else list.push(next)
+      }
+    }
+    return list
   })
 
   ipcMain.handle('models:setAssignment', (_e, assignment: ModelAssignment) => {
@@ -563,6 +578,26 @@ export function registerProviderIPC(store: Store): void {
     const idx = list.findIndex(a => a.role === assignment.role)
     if (idx >= 0) list[idx] = assignment
     else list.push(assignment)
+    store.set('modelAssignments', list)
+    // Ручной выбор через UI/селектор фиксирует за пользователем выбранную модель:
+    // авто-синхронизация Gateway больше не перезаписывает эту роль. При очистке
+    // (modelId='') авто-режим сохраняется, если он был включён.
+    if (assignment.modelId) {
+      const modes = { ...((store.get('modelAssignmentModes') as Record<string, { mode: 'auto' | 'manual' }>) ?? {}) }
+      modes[assignment.role] = { mode: 'manual' }
+      store.set('modelAssignmentModes', modes)
+    }
+  })
+
+  ipcMain.handle('models:setAssignmentsBatch', (_e, updates: ModelAssignment[]) => {
+    if (!Array.isArray(updates)) return
+    const list = [...(store.get('modelAssignments', DEFAULT_ASSIGNMENTS) as ModelAssignment[])]
+    for (const u of updates) {
+      if (!u?.role) continue
+      const idx = list.findIndex(a => a.role === u.role)
+      if (idx >= 0) list[idx] = u
+      else list.push(u)
+    }
     store.set('modelAssignments', list)
   })
 

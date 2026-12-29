@@ -17,6 +17,20 @@ interface ReasoningSelectorProps {
   modelId: string
   value: string
   onChange: (value: string) => void
+  /**
+   * Подменять ли value памятью модели из localStorage при смене modelId.
+   * В чате (per-chat reasoning) должен быть false: уровень принадлежит чату,
+   * а modelId меняется и при простом переключении между чатами — иначе
+   * память модели затирала сохранённый уровень чата и писалась в его БД.
+   */
+  rememberByModel?: boolean
+  /**
+   * Сбрасывать ли невалидное для шкалы модели значение на дефолт через onChange.
+   * В чате передаётся false, пока уровень текущего чата не загружен из БД:
+   * иначе уровень прошлого чата, не входящий в шкалу новой модели, перезаписал
+   * бы сохранённый уровень нового чата дефолтом.
+   */
+  validateValue?: boolean
 }
 
 const PANEL_WIDTH = 268
@@ -176,7 +190,7 @@ function rememberReasoning(modelId: string, value: string) {
   }
 }
 
-export default function ReasoningSelector({ modelId, value, onChange }: ReasoningSelectorProps) {
+export default function ReasoningSelector({ modelId, value, onChange, rememberByModel = true, validateValue = true }: ReasoningSelectorProps) {
   const [open, setOpen] = useState(false)
   const [panelPos, setPanelPos] = useState({ bottom: 0, left: 0 })
   const btnRef = useRef<HTMLButtonElement>(null)
@@ -228,19 +242,22 @@ export default function ReasoningSelector({ modelId, value, onChange }: Reasonin
   // сбрасываем на дефолт, иначе UI показывает одно, а в API уходит другое
   // (раньше это приводило к 400 "Invalid reasoning_effort" на gateway).
   useEffect(() => {
-    if (!config || config.paramType === 'always_on') return
+    if (!validateValue || !config || config.paramType === 'always_on') return
     const eff = value || config.default
     if (!config.options.some(o => o.value === eff)) onChange(config.default || '')
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config])
+  }, [config, validateValue, value])
 
   // Восстановление уровня при смене модели: запоминаем выбор уходящей модели и
   // применяем запомненный у новой (если он поддерживается её шкалой). На первом
   // маунте не трогаем value — источник истины там состояние чата.
+  // При rememberByModel=false (селектор чата) не применяемся вообще: смена
+  // modelId здесь может быть просто переходом в другой чат с другой моделью.
   const prevModelRef = useRef(modelId)
   useEffect(() => {
     const prev = prevModelRef.current
     if (prev === modelId) return
+    if (!rememberByModel) { prevModelRef.current = modelId; return }
     prevModelRef.current = modelId
     if (prev) rememberReasoning(prev, value)
     if (!config || config.paramType === 'always_on') return
@@ -250,7 +267,7 @@ export default function ReasoningSelector({ modelId, value, onChange }: Reasonin
     if (remembered === (value || config.default)) return
     onChange(remembered)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [modelId, config])
+  }, [modelId, config, rememberByModel])
 
   useEffect(() => {
     if (!open) return

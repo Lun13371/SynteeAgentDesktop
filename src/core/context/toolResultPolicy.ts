@@ -24,6 +24,9 @@ import { estimateTokens } from '../tokens/usageTracker'
 /** Тулы, чей вывод НЕ режется общим потолком: у них своя граница/пагинация. */
 export const AI_TRUNC_EXEMPT_TOOLS = new Set<string>([
   'search_code',       // своя обрезка по границам файлов (20k)
+  // run_command проходит адаптивный бюджет контекста в Agent/ActiveContext
+  // (оригинал сохраняется в recall-архиве), а не общий потолок 6000.
+  'run_command',
   'get_file_outline',
   'read_file',         // своя обрезка по строкам + offset/limit
   'read_files',
@@ -89,6 +92,9 @@ export function compactToolResultForHistory(
   options: ToolResultCompactOptions = {},
 ): { text: string; truncated: boolean } {
   const original = typeof content === 'string' ? content : ''
+  // run_command уже прошёл адаптивную проекцию (или отдаётся полным) — слепое
+  // повторное сокращение при пересборке истории разрушило бы его структуру.
+  if (toolName === 'run_command') return { text: original, truncated: false }
   if (options.toolTruncEnabled === false) return { text: original, truncated: false }
   if (options.recallAvailable !== true) return { text: original, truncated: false }
   if (options.protected === true) return { text: original, truncated: false }

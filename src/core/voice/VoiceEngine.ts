@@ -47,6 +47,7 @@ export interface VoiceEngineDeps {
 
 interface LocalRuntime {
   modelId: VoiceModelId
+  warmup: () => Promise<void>
   transcribe: (pcm: Float32Array, language: ResolvedVoiceSettings['language']) => Promise<string>
   dispose: () => Promise<void>
   idleTimer: NodeJS.Timeout | null
@@ -203,10 +204,7 @@ export class VoiceEngine {
 
   // ── Локальные провайдеры ──────────────────────────────────────────────
 
-  private async getLocalRuntime(
-    modelId: VoiceModelId,
-    opts: { silent?: boolean } = {},
-  ): Promise<LocalRuntime> {
+  private async getLocalRuntime(modelId: VoiceModelId): Promise<LocalRuntime> {
     const existing = this.runtimes.get(modelId)
     if (existing) return existing
     const spec = VOICE_MODELS[modelId]
@@ -214,7 +212,7 @@ export class VoiceEngine {
     if (!(await isModelInstalled(spec, this.deps.paths))) {
       const message = `Модель ${spec.label} не установлена — скачиваю (${spec.sizeLabel})`
       console.log('[voice-engine]', message)
-      if (!opts.silent) this.progress({ stage: 'download', modelId, progress: 0, message })
+      this.progress({ stage: 'download', modelId, progress: 0, message })
       await this.downloadModel(modelId)
     }
 
@@ -229,6 +227,7 @@ export class VoiceEngine {
       })
       runtime = {
         modelId,
+        warmup: () => provider.warmup(),
         transcribe: pcm => provider.transcribe(pcm),
         dispose: () => provider.dispose(),
         idleTimer: null,
@@ -243,6 +242,7 @@ export class VoiceEngine {
       })
       runtime = {
         modelId,
+        warmup: () => provider.ensureLoaded(),
         transcribe: async (pcm, language) => {
           const { text, durationSec } = await provider.transcribe(pcm, language)
           const guarded = guardHallucination(text, durationSec)
@@ -312,7 +312,7 @@ export class VoiceEngine {
       return { text, provider: settings.provider, model: modelName, ms: Date.now() - t0 }
     }
 
-    const runtime = await this.getLocalRuntime(settings.modelId, { silent: opts.silent })
+    const runtime = await this.getLocalRuntime(settings.modelId)
     if (!opts.silent) this.progress({ stage: 'transcribe', message: 'Распознавание…' })
     const chunks = splitLongAudio(pcm)
     const parts: string[] = []
@@ -338,32 +338,48 @@ export class VoiceEngine {
    */
   async createStream(emit: (e: VoiceStreamEvent) => void): Promise<VoiceStreamSession> {
     const settings = this.resolveSettings()
-    let vad: VadClient | null = null
-    if (settings.vadEnabled) {
-      try {
-        vad = await this.ensureVad()
-        await vad.reset()
-      } catch (e) {
-        // VAD не обязателен: без него сессия распознает запись одним куском.
-        console.warn('[voice-engine] VAD недоступен:', e instanceof Error ? e.message : String(e))
-        vad = null
+    try {
+      // До открытия микрофона ставим и прогреваем ТОЛЬКО выбранную модель.
+      // Пока она не готова, живая сессия и её partial-запросы не запускаются.
+      if (settings.provider === 'local') {
+        const runtime = await this.getLocalRuntime(settings.modelId)
+        await runtime.warmup()
+        this.touchIdle(runtime)
       }
+
+      let vad: VadClient | null = null
+      if (settings.vadEnabled) {
+        try {
+          vad = await this.ensureVad()
+          await vad.reset()
+        } catch (e) {
+          // VAD не обязателен: без него сессия распознает запись одним куском.
+          console.warn('[voice-engine] VAD недоступен:', e instanceof Error ? e.message : String(e))
+          vad = null
+        }
+      }
+      return new VoiceStreamSession({
+        vad,
+        emit,
+        live: settings.live,
+        allowPartial: settings.provider === 'local' && settings.live,
+        textMode: settings.textMode,
+        // Окно предпросмотра и минимальный кусок речи подобраны так, чтобы
+        // живой текст появлялся через ~1 c и воркер не отвлекался надолго:
+        // длинная речь фиксируется блоками, а не пересчитывается целиком.
+        partialIntervalMs: 700,
+        minPartialMs: 600,
+        maxPartialSec: 6,
+        transcribe: async (pcm) => (await this.transcribe(pcm, { silent: true })).text,
+      })
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      this.progress({ stage: 'error', modelId: settings.provider === 'local' ? settings.modelId : undefined, message })
+      throw e
     }
-    return new VoiceStreamSession({
-      vad,
-      emit,
-      live: settings.live,
-      allowPartial: settings.provider === 'local' && settings.live,
-      textMode: settings.textMode,
-      // Окно предпросмотра и минимальный кусок речи подобраны так, чтобы
-      // живой текст появлялся через ~1 c и воркер не отвлекался надолго:
-      // длинная речь фиксируется блоками, а не пересчитывается целиком.
-      partialIntervalMs: 700,
-      minPartialMs: 600,
-      maxPartialSec: 6,
-      transcribe: async (pcm) => (await this.transcribe(pcm, { silent: true })).text,
-    })
   }
+
+
 
   /** Выгружает все воркеры (выход из приложения). */
   async dispose(): Promise<void> {

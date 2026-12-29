@@ -3,9 +3,10 @@ import { createPortal } from 'react-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import type { ContextInfo } from '../../../hooks/useContextCounter'
 import AppIcon from '../AppIcon/AppIcon'
-import ContextManager from '../ContextManager/ContextManager'
+import SmartReviewNote from '../SmartReviewNote'
 import { chatColumnRight } from '../../../utils/popupAnchor'
 import { useSettingsStore } from '../../../store/settings.store'
+import { openContextInspector } from '../../../utils/contextInspectorActions'
 import {
   CONTEXT_PROFILE_HINTS,
   CONTEXT_PROFILE_LABELS,
@@ -73,7 +74,6 @@ export default function ContextRing({
   onCompactCancel, compactActive, compactPhase, compactTrigger,
 }: ContextRingProps) {
   const [panelOpen, setPanelOpen] = useState(false)
-  const [managerChatId, setManagerChatId] = useState<string | null>(null)
   const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(null)
   const [panelPos, setPanelPos] = useState({ bottom: 0, left: 0, maxHeight: 0 })
   const ringRef = useRef<HTMLButtonElement>(null)
@@ -261,7 +261,7 @@ export default function ContextRing({
         aria-label={info
           ? `Контекст: ${percent.toFixed(1)}%, ${profileLabel}${budgetTarget > 0 ? `, бюджет ${formatNum(budgetTarget)} tok` : ''}${hasCacheTelemetry ? `, кэш ${cacheShare}%` : ''}`
           : 'Контекст'}
-        onClick={() => { setTooltipPos(null); if (!info && chatId) { setManagerChatId(chatId); return }; if (panelOpen) setPanelOpen(false); else openPanel() }}
+        onClick={() => { setTooltipPos(null); if (!info && chatId) { openContextInspector('overview'); return }; if (panelOpen) setPanelOpen(false); else openPanel() }}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
         title=""
@@ -520,13 +520,14 @@ export default function ContextRing({
                       <>
                         <div className="ctx-compact-status">
                           {compactCritical
-                            ? 'Порог автосжатия достигнут'
+                            ? 'Порог проверки Smart достигнут'
                             : silentAuto && thresholds.autoAt > 0
-                              ? `До автосжатия ${formatNum(Math.max(0, thresholds.autoAt - totalTokens))} tok`
+                              ? `До проверки Smart ${formatNum(Math.max(0, thresholds.autoAt - totalTokens))} tok`
                               : compactRecommended
                                 ? 'Рекомендуем сжать контекст'
                                 : `До рекомендации ${formatNum(tokensToRecommend)} tok`}
                         </div>
+                        <SmartReviewNote chatId={chatId} tokens={totalTokens} limit={info?.limit ?? 0} settings={compactPrefs} />
                         <div className="ctx-compact-steps">
                           <div
                             className={`ctx-step${lightReached ? ' is-on' : ''}`}
@@ -546,7 +547,7 @@ export default function ContextRing({
                           )}
                           <div
                             className={`ctx-step ctx-step--crit${compactCritical ? ' is-on' : ''}`}
-                            title={`С этого порога включается полное сжатие: старая история уходит в резюме, свежий хвост остаётся дословно (${formatNum(thresholds.autoAt)} tok)`}
+                            title={`Smart проверит, стоит ли сжать историю. Активную задачу можно оставить целиком (${formatNum(thresholds.autoAt)} tok)`}
                           >
                             <span className="ctx-step-label">{silentAuto ? 'Авто' : 'Полное'}</span>
                             <span className="ctx-step-val">{formatNum(thresholds.autoAt)}</span>
@@ -648,14 +649,15 @@ export default function ContextRing({
                         {chatId && (
                           <button
                             type="button"
-                            className="context-manager-launch ctx-act-btn ctx-act-btn--manage"
+                            className="context-manager-launch ctx-act-btn ctx-act-btn--detail"
                             onClick={() => {
                               setPanelOpen(false)
-                              setManagerChatId(chatId)
+                              openContextInspector('overview')
                             }}
-                            title="Управлять контекстом: история, архив инструментов, файлы"
+                            title="Анализ и управление контекстом — во вкладке правой панели"
                           >
-                            Управление
+                            <AppIcon name="chart" size="xs" tone="muted" />
+                            Подробнее
                           </button>
                         )}
                       </div>
@@ -830,14 +832,6 @@ export default function ContextRing({
         </AnimatePresence>,
         document.body
       )}
-      <AnimatePresence onExitComplete={() => ringRef.current?.focus()}>
-        {managerChatId && managerChatId === chatId && <ContextManager
-          key={managerChatId}
-          chatId={managerChatId}
-          onClose={() => setManagerChatId(null)}
-          returnFocus={() => ringRef.current?.focus()}
-        />}
-      </AnimatePresence>
     </>
   )
 }

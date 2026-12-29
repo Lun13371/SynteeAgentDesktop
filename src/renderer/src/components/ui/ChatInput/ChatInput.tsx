@@ -71,6 +71,7 @@ interface ChatInputProps {
   mainModelProviderId?: string
   onMainModelChange?: (modelId: string, providerId: string) => void
   reasoningValue?: string
+  reasoningLoaded?: boolean
   onReasoningChange?: (value: string) => void
   planningMode?: boolean
   onPlanningModeChange?: (v: boolean) => void
@@ -186,6 +187,7 @@ function ChatInput({
   mainModelProviderId,
   onMainModelChange,
   reasoningValue = '',
+  reasoningLoaded = true,
   onReasoningChange,
   planningMode = false,
   onPlanningModeChange,
@@ -1349,6 +1351,7 @@ function ChatInput({
         mainModelProviderId={mainModelProviderId}
         onMainModelChange={onMainModelChange}
         reasoningValue={reasoningValue}
+        reasoningLoaded={reasoningLoaded}
         onReasoningChange={onReasoningChange}
         onOpenProjectSettings={onOpenProjectSettings}
         gitSyncProjects={gitSyncProjects}

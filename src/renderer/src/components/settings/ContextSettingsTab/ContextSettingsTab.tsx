@@ -161,8 +161,8 @@ export default function ContextSettingsTab() {
         }
       >
         <p className="settings-card-intro">
-          Большие ответы тулов (read_file, run_command, search_code и др.) обрезаются до указанного лимита.
-          Показывается начало и конец, середина сжимается.
+          Большие ответы тулов (кроме read_file, run_command и др. с собственной пагинацией) ужимаются до указанного лимита.
+          run_command управляется адаптивным бюджетом: размер выдачи зависит от окна модели и профиля контекста, а полный вывод сохраняется для recall_context.
         </p>
         <div className={`ctx-fields${!s.toolTruncEnabled ? ' ctx-field--disabled' : ''}`}>
           <div className="ctx-field" data-field-id="ctx-toolMaxChars">

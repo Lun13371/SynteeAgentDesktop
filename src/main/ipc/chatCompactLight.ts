@@ -40,6 +40,7 @@ import { drainQueue, updateForegroundBusy } from './chatRunSupport'
 import { chatFeedTailAt, countPersistedTrims, createLightCleanupDivider, emitChatCompacted, persistTailToolTrimWithSnapshot } from './chatCompaction'
 import { buildContextUsagePayload } from '../../shared/contextUsage'
 import { forgetContextUsage, rememberContextUsage } from './contextUsageCache'
+import { clearContextDetailCache } from '../services/contextDetailService'
 import { getChatCost } from '../services/usageLedger'
 import { countToolCalls } from './chatContextHelpers'
 import { hydrateArchiveOriginals } from './toolOriginalIndex'
@@ -120,7 +121,7 @@ export async function runLightCompact(opts: ChatCompactOptions): Promise<ChatCom
     const userDataPath = app.getPath('userData')
     const state = loadAssistantState(userDataPath, chatId)
 
-    const cleanup = runLightToolCleanup(measured.rawHistory, assistants, {
+    const cleanup = runLightToolCleanup(opts.scan ?? measured.rawHistory, assistants, {
       calibrationKey: measured.calibration,
       archive: state?.janitorArchive,
       minSavingsTokens: opts.minSavingsTokens,
@@ -155,6 +156,7 @@ export async function runLightCompact(opts: ChatCompactOptions): Promise<ChatCom
       calibrationKey: measured.calibration,
     })
     const tokensAfter = snapshot.estimated
+    if (isAuto && tokensAfter >= tokensBefore) return { skipped: true, skipReason: 'no-real-gain' }
 
     let storedSummary = ''
     try { storedSummary = getChatSummary(chatId) } catch { /* ok */ }
@@ -264,6 +266,7 @@ export async function runLightCompact(opts: ChatCompactOptions): Promise<ChatCom
     invalidateHistoryCache(chatId)
     clearChatLastUsage(chatId)
     forgetContextUsage(chatId)
+    clearContextDetailCache(chatId, { keepHistory: true })
 
     if (measured.settings.tokenCounterEnabled) {
       try {

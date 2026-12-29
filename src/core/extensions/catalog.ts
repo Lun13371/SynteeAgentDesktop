@@ -151,7 +151,7 @@ export function formatCatalogSearch(entries: CatalogEntry[], query = '', options
   for (const entry of result.page) lines.push(formatCatalogEntry(entry))
   if (result.nextOffset !== undefined) lines.push(`Next offset: ${result.nextOffset}`)
   if (result.page.some(entry => needsApproval(entry.policy))) {
-    lines.push('Entries marked "ask" are switched off in settings: use request_access (capability "skill" or "mcp", id from the entry) to ask for one when the task needs it.')
+    lines.push('Entries marked "ask" are switched off in settings: use request_access with matching capability ("skill" for [skill:ask], "mcp" for [mcp:ask], "plugin" for [plugin:ask]) and the entry id to ask for one when the task needs it.')
   }
   return lines.join('\n')
 }
@@ -173,7 +173,7 @@ export function summarizeCatalog(entries: CatalogEntry[]): string {
   const lines = [
     '## Extension catalog',
     [line('Skills', group('skill')), line('MCP servers', group('mcp')), line('Plugins', group('plugin'))].join(' · '),
-    'Ready extensions are usable directly. Those that need request_access are switched off in settings; the agent may still ask for one for the current task (request_access with capability "skill"/"mcp" and the entry id).',
+    'Ready extensions are usable directly. Those that need request_access are switched off in settings; the agent may still ask for one for the current task (request_access with capability "skill"/"mcp"/"plugin" matching the entry kind and the entry id).',
     'Search by task with list_extensions({ query: "…" }), then load a skill with get_skill before using it. scope="installation" returns install paths and record formats.',
   ]
   if (failing.length) {

@@ -490,7 +490,13 @@
   text-overflow: ellipsis;
 }
 .ctx-panel .ctx-actions .ctx-act-btn { flex: 1 1 auto; min-width: 0; }
-.ctx-panel .ctx-actions .ctx-act-btn--manage { flex: 0 0 auto; }
+/* Кнопка «Подробнее» — переход во вкладку правой панели: компактная, с иконкой. */
+.ctx-panel .ctx-actions .ctx-act-btn--detail {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
 .ctx-act-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 /* Работы нет (чистить нечего): приглушённая кнопка-статус, не призыв. */
 .ctx-act-btn--idle {

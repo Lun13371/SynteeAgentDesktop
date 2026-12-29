@@ -21,7 +21,7 @@ function load(file, dependencies = {}) {
 
 const gatewayModelsCache = load('src/core/tokens/gatewayModelsCache.ts')
 const gatewayIpc = load('src/main/ipc/gateway.ipc.ts', {
-  electron: { ipcMain: { handle: () => {} } },
+  electron: { ipcMain: { handle: () => {} }, BrowserWindow: { getAllWindows: () => [] } },
   '../services/gatewayClient': {
     getGatewayAuthToken: async () => null,
     forceRefreshGatewayToken: async () => null,
@@ -29,7 +29,13 @@ const gatewayIpc = load('src/main/ipc/gateway.ipc.ts', {
     GatewayAuthError: class extends Error {},
   },
   '../services/tokenStore': { hasTokens: () => false },
+  '../services/modelRecommendationSync': {
+    enableRoleAutoMode: () => ({}), getRoleAssignmentModes: () => ({}), isGatewayModelCoolingDown: () => false,
+    resolveEffectiveRoleModel: () => ({}), setRoleManualMode: () => ({}), syncAutoAssignmentsWithGateway: () => false,
+  },
   '../../core/tokens/gatewayModelsCache': gatewayModelsCache,
+  '../../core/tokens/gatewayRecommendationsCache': { setGatewayRecommendationsCache: () => {} },
+  '../../shared/gatewayRecommendations': { GATEWAY_PROVIDER_ID: 'syntee-gateway' },
   '../../shared/types': {},
 })
 const contextUsage = load('src/shared/contextUsage.ts')

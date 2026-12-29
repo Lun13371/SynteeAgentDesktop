@@ -8,7 +8,7 @@ export const EXECUTE_CODE_SCHEMA = {
   type: 'function' as const,
   function: {
     name: 'execute_code',
-    description: 'Run one TypeScript script that calls exposed tools itself and returns only what you need — use it for multi-step inspection, aggregation or cross-file search instead of many round trips. Nested calls follow the same approvals; a denial is returned, not thrown. Use a direct tool call for a single operation or a reviewable edit.',
+    description: 'Run one TypeScript script that calls tools (tools.call / tools.<name>, MCP included) and HTTP fetch() itself, returning only what you need. Tools added via request_access can be called right away; failures come back as { success:false, error, errorCode, note } — check note, do not assume a tool is broken. No Node imports; large results are paged via read_mcp_result.',
     parameters: {
       type: 'object',
       properties: {

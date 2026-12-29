@@ -16,7 +16,7 @@ import {
 } from './store/gatewayModels.store'
 import { useBillingStore } from './store/billing.store'
 import { useChatStore } from './store/chat.store'
-import { useTabsStore } from './store/tabs.store'
+import { useTabsStore, openChatExternally } from './store/tabs.store'
 import { useFileTabsStore } from './store/fileTabs.store'
 import { useMessengerStore } from './store/messenger.store'
 import { useDotsStore } from './store/dots.store'
@@ -944,12 +944,11 @@ export default function App() {
   // Открытие Git-панели из Git Sync уведомления/бейджа.
   useEffect(() => {
     const off = window.syntee.on('nav:open-git', (payload: unknown) => {
-      useNavStore.getState().toggleMainPage('chat')
+      useNavStore.getState().setMainPage('chat')
       const workdir = String((payload as { workdir?: string } | null)?.workdir ?? '')
       const target = workdir ? useChatStore.getState().chats.find(chat => chat.workdir === workdir) : undefined
       if (target) {
-        useChatStore.getState().setCurrentChat(target.id)
-        useTabsStore.getState().openTab(target.id)
+        openChatExternally(target.id, { force: true })
       }
       useRightPanelTabsStore.getState().openPanel('git')
       useUIStore.getState().setAgentPanelTab('git')
@@ -1022,17 +1021,16 @@ export default function App() {
       const text = String(p.query ?? '').trim()
       const targetId = p.chatId ? String(p.chatId) : null
       if (!text) return
-      useNavStore.getState().toggleMainPage('chat')
+      useNavStore.getState().setMainPage('chat')
       try {
         const st = useChatStore.getState()
         let chatId: string
 
         if (targetId) {
-          // Отправить в существующий (текущий) чат.
+          // Отправить в существующий (текущий) чат. Грузим его историю через
+          // selectChat, чтобы на экране был именно targetId, а не старый чат.
           chatId = targetId
-          // Убедимся что он активен и вкладка открыта.
-          st.setCurrentChat(chatId)
-          useTabsStore.getState().openTab(chatId)
+          openChatExternally(chatId, { force: true })
         } else {
           // Новый чат.
           const chat = await window.syntee.chat.create(false, 'code', undefined) as ChatType
@@ -1096,14 +1094,14 @@ export default function App() {
       if (!id) return
       const dot = useDotsStore.getState().dots.find(d => d.chatId === id)
       if (dot) {
-        useNavStore.getState().toggleMainPage('dots')
+        useNavStore.getState().setMainPage('dots')
         useDotsStore.getState().selectDot(dot.id)
         return
       }
-      useNavStore.getState().toggleMainPage('chat')
-      const st = useChatStore.getState()
-      st.setCurrentChat(id)
-      useTabsStore.getState().openTab(id)
+      // setMainPage, а не toggleMainPage: toggle по уже активной странице чата
+      // (или во время pending-перехода на неё) уводил на другую страницу.
+      useNavStore.getState().setMainPage('chat')
+      openChatExternally(id, { force: true })
     })
     return () => { off() }
   }, [])
@@ -1423,14 +1421,21 @@ export default function App() {
         // Порядок важен: setTabs ПОСЛЕ setChats, иначе prune-подписка
         // tabs.store увидит пустой chats и снесёт восстановленные вкладки.
         const chatIds = new Set(chats.map((c: { id: string }) => c.id))
+        // Если чат уже выбран (например, клик по уведомлению во время boot) —
+        // уважаем его, а не откатываемся на savedActive из прошлой сессии.
+        const existingCurrent = store.currentChatId && chatIds.has(store.currentChatId)
+          ? store.currentChatId
+          : null
+        const firstId = existingCurrent ?? ((typeof savedActive === 'string' && chatIds.has(savedActive))
+          ? savedActive
+          : chats[0]?.id)
         const tabs = (Array.isArray(savedTabs) ? savedTabs : [])
           .filter((id): id is string => typeof id === 'string' && chatIds.has(id))
-        if (chats.length > 0) {
-          const firstId = (typeof savedActive === 'string' && chatIds.has(savedActive))
-            ? savedActive
-            : chats[0].id
+        if (chats.length > 0 && firstId) {
           if (!tabs.includes(firstId)) tabs.push(firstId)
           useTabsStore.getState().setTabs(tabs)
+          if (existingCurrent) return
+          store.setCurrentChat(firstId)
           // ── Восстановление сплита (второй чат 50/50) ──
           // Только если чат жив, не архив и ≠ активному (сплит на тот же чат
           // бессмысленен — подписка в tabs.store и так бы его закрыла).
@@ -1447,8 +1452,9 @@ export default function App() {
             window.syntee.chat.getMessagesPage(firstId, 50),
             window.syntee.chat.getQueue(firstId).catch(() => []),
           ])
-          if (cancelled) return
-          store.setCurrentChat(firstId)
+          // За время await пользователь/уведомление переключили чат — не
+          // откатываем выбор на стартовый savedActive.
+          if (cancelled || useChatStore.getState().currentChatId !== firstId) return
           store.setMessagesWindow(firstId, (page as { messages: unknown[] }).messages as any, (page as { hasMore: boolean }).hasMore)
           store.setQueue(firstId, queue as any)
           store.markChatRead(firstId)
@@ -1503,6 +1509,13 @@ export default function App() {
   const forceUpdate = useUpdateStore(selectForceUpdate)
   useEffect(() => {
     useUpdateStore.getState().init()
+  }, [])
+  // Клик по уведомлению «Вышло обновление» (системному или overlay) открывает модалку обновления.
+  useEffect(() => {
+    const off = window.syntee.on('nav:open-update', () => {
+      setUpdateModalOpen(true)
+    })
+    return () => { off() }
   }, [])
 
   // Когда юзер появился (успешный вход через браузер) — переключаемся в app.

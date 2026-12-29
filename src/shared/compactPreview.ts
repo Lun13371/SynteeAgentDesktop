@@ -28,6 +28,16 @@ export interface LastCleanupInfo {
   byKind?: CleanupKindBreakdown
 }
 
+export interface SmartStatus {
+  at: number
+  tokens: number
+  action: 'keep' | 'clean' | 'partial' | 'full' | 'waiting' | 'error'
+  reason: string
+  risk?: 'low' | 'high'
+  saved?: number
+  potential?: number
+}
+
 export interface CleanupPreview {
   chatId: string
   /** Есть что чистить прямо сейчас (и экономия выше минимального порога). */

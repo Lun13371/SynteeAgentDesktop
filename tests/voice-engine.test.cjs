@@ -594,6 +594,65 @@ test('splitLongAudio: режет по тихому участку', () => {
   assert.ok(Math.abs(chunks[0].length - 20 * 16000) < 800, `разрез на ${chunks[0].length / 16000}с`)
 })
 
+test('VoiceEngine.createStream: скачивает и прогревает до старта только выбранную модель', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-models-'))
+  try {
+    const events = []
+    const downloaded = []
+    const warmed = []
+      const gigaProto = loadTs('src/core/voice/providers/gigaamProvider.ts').GigaAmProvider.prototype
+      const whisperProto = loadTs('src/core/voice/providers/whisperProvider.ts').WhisperProvider.prototype
+      const orig = {
+        gigaWarmup: gigaProto.warmup,
+        gigaDispose: gigaProto.dispose,
+        wWarmup: whisperProto.ensureLoaded,
+        wDispose: whisperProto.dispose,
+      }
+      const engine = new engineMod.VoiceEngine({
+        readSettings: () => ({ sttProvider: 'local', sttLocalModel: 'whisper-tiny', sttVad: false }),
+        paths: { modelsRoot: path.join(tmp, 'models'), transformersCache: path.join(tmp, 'cache') },
+        workerDir: tmp,
+        onProgress: (e) => events.push(e),
+      })
+      try {
+        // На диске нет ни одной модели.
+        engine.downloadModel = async (id) => { downloaded.push(id) }
+        gigaProto.warmup = async function () { warmed.push('gigaam-v4-ctc-int8') }
+        whisperProto.ensureLoaded = async function () { warmed.push(this.opts.modelSize === 'base' ? 'whisper-base' : 'whisper-tiny') }
+        gigaProto.dispose = async () => {}
+        whisperProto.dispose = async () => {}
+
+        const session = await engine.createStream(() => {})
+        assert.ok(session)
+        assert.deepEqual(downloaded, ['whisper-tiny'])
+        assert.deepEqual(warmed, ['whisper-tiny'])
+        assert.ok(events.some(e => e.stage === 'download' && e.modelId === 'whisper-tiny'))
+        await engine.dispose()
+
+        // Без явно выбранной модели (дефолт) скачивается только GigaAM.
+        engine.deps = {
+          ...engine.deps,
+          readSettings: () => ({ sttProvider: 'local', sttVad: false }),
+        }
+        downloaded.length = 0
+        warmed.length = 0
+        const session2 = await engine.createStream(() => {})
+        assert.ok(session2)
+        assert.deepEqual(downloaded, ['gigaam-v4-ctc-int8'])
+        assert.deepEqual(warmed, ['gigaam-v4-ctc-int8'])
+        await engine.dispose()
+      } finally {
+        await engine.dispose()
+        gigaProto.warmup = orig.gigaWarmup
+        gigaProto.dispose = orig.gigaDispose
+        whisperProto.ensureLoaded = orig.wWarmup
+        whisperProto.dispose = orig.wDispose
+      }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 // ── Каталог и менеджер моделей ──────────────────────────────────────────────
 test('каталог моделей: закреплённые ревизии и sha256', () => {
   const { VOICE_MODELS, SELECTABLE_MODEL_IDS, VAD_MODEL_ID } = catalogMod

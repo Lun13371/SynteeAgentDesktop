@@ -13,6 +13,7 @@ import SideChatPanel from '../SideChatPanel/SideChatPanel'
 import TerminalPanel from '../TerminalPanel/TerminalPanel'
 import BrowserPanel from '../BrowserPanel/BrowserPanel'
 import ChartPreviewPanel from './ChartPreviewPanel'
+import ContextInspector from '../ContextInspector/ContextInspector'
 import MediaViewerPanel from '../MediaViewer/MediaViewerPanel'
 import FileTabContextMenu from '../../layout/TitleBar/FileTabContextMenu'
 import { useUIStore, type RightPanelTab, type BuiltinRightPanelTab, PLUGIN_TAB_PREFIX, buildPluginTabId, parsePluginTabId } from '../../../store/ui.store'
@@ -50,6 +51,7 @@ const ALL_PANELS: Array<{ id: BuiltinRightPanelTab; label: string; icon: string;
   { id: 'terminal', label: 'Терминал', icon: 'terminal', shortcut: 'Ctrl+`' },
   { id: 'agents', label: 'Агенты', icon: 'git-branch' },
   { id: 'session', label: 'Сессия', icon: 'history' },
+  { id: 'context', label: 'Контекст', icon: 'gauge' },
   { id: 'chart', label: 'График', icon: 'chart' },
   { id: 'browser', label: 'Браузер', icon: 'appWindow' },
 ]
@@ -61,6 +63,7 @@ const PANEL_META: Record<BuiltinRightPanelTab, { label: string; icon: string }> 
   terminal: { label: 'Терминал', icon: 'terminal' },
   agents: { label: 'Агенты', icon: 'git-branch' },
   session: { label: 'Сессия', icon: 'history' },
+  context: { label: 'Контекст', icon: 'gauge' },
   chart: { label: 'График', icon: 'chart' },
   browser: { label: 'Браузер', icon: 'appWindow' },
 }
@@ -809,6 +812,12 @@ export default function RightPanel({ open, onClose, focusAgentId, focusRequestId
                           )}
                           {panelKind === 'terminal' && (
                             <TerminalPanel currentChatId={currentChatId} />
+                          )}
+                          {panelKind === 'context' && currentChatId && (
+                            <ContextInspector key={currentChatId} chatId={currentChatId} />
+                          )}
+                          {panelKind === 'context' && !currentChatId && (
+                            <div className="ci-empty">Выберите чат, чтобы открыть анализ контекста.</div>
                           )}
                           {panelKind === 'chart' && (
                             <ChartPreviewPanel />

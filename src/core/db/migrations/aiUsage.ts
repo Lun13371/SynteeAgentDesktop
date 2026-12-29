@@ -32,6 +32,19 @@ export function runAIUsageSchema(db: Database.Database): void {
       timestamp INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_ai_usage_chat_time ON ai_usage_requests(chat_id, timestamp DESC);
+    CREATE TABLE IF NOT EXISTS context_history_points (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      chat_id TEXT NOT NULL,
+      ts INTEGER NOT NULL,
+      total INTEGER NOT NULL,
+      source TEXT NOT NULL,
+      model_id TEXT,
+      cache_read INTEGER,
+      cache_write INTEGER,
+      cost_cents REAL,
+      categories_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_context_history_chat_ts ON context_history_points(chat_id, ts DESC);
   `)
   const totalsColumns = db.prepare('PRAGMA table_info(ai_usage_totals)').all() as Array<{ name: string }>
   if (!totalsColumns.some(column => column.name === 'reported_requests')) {

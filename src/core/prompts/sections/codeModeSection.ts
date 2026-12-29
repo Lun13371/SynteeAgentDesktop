@@ -70,7 +70,7 @@ For current information use search_web, then fetch_page for the source. Use sear
 /** Extensions — dropped when the extension tools are unavailable. */
 export function buildExtensionsBlock(): string {
   return `## Extensions
-Skills, MCP servers and plugins form a searchable catalogue: list_extensions({ query }) finds them, get_skill loads a skill. The summary shows counts, not names. Entries marked "ask" are switched off in settings and need request_access (capability "skill"/"mcp" + id) before use — ask only when the task really needs one. Need to install something? call list_extensions with scope="installation" — it returns the paths and record formats.`
+Skills, MCP servers and plugins form a searchable catalogue: list_extensions({ query }) finds them, get_skill loads a skill. The summary shows counts, not names. Entries marked "ask" are switched off in settings and need request_access with id + matching capability ("skill" for [skill:ask], "mcp" for [mcp:ask], "plugin" for [plugin:ask]) before use — approved MCP/plugin tools are added to the current run immediately. Ask only when the task really needs one. Need to install something? call list_extensions with scope="installation" — it returns the paths and record formats.`
 }
 
 /** Dots — dropped in read-only modes, where manage_dots is not exposed. */
@@ -88,7 +88,10 @@ Use manage_chats to delegate work to persistent child chats. They do not see thi
 /** execute_code — dropped when the tool is unavailable (read-only modes). */
 export function buildToolEfficiencyBlock(): string {
   return `## Code mode (execute_code)
-Batch dependent reads, searches or data processing in one TypeScript script: call exposed tools as await tools.call(name, args) (MCP names included) and return a compact result. Use a direct call for a single operation, a reviewable edit, browser interaction or a user decision. Nested calls keep the same approvals and timeouts; a denial is returned, not retried. No imports, no direct Node, network or filesystem access.`
+Batch dependent reads, searches, HTTP requests or data processing in one TypeScript script and return a compact result. Use a direct call for a single operation, a reviewable edit, browser interaction or a user decision.
+- Tools: call \`await tools.call(name, args)\` or \`await tools.tool_name(args)\` (including \`mcp__server__tool\` and plugin tools). Tools added via \`request_access\` (with \`result.tools\` / returned tool names) can be called immediately in the same script. Calls follow the normal chat approval policy; a denial or tool error is returned as \`{ success: false, error, errorCode, note }\` (not thrown) — read \`note\` and react to the actual cause instead of assuming the tool is broken. Never retry a denied call unchanged. Parallel \`Promise.all\` calls are queued automatically; \`Promise.race\` works too.
+- Web / HTTP: global \`fetch(url, { method, headers, body, timeoutMs })\` is available directly inside the script (\`await (await fetch(url)).json()\` or \`.text()\`; check \`res.ok\`/\`res.status\` — 4xx/5xx resolve normally). For search and rendered web pages prefer \`tools.call('search_web', { query })\` and \`tools.call('fetch_page', { url })\`.
+- Large outputs: tool and script results are never silently cut mid-data — oversized payloads are saved and return \`result_id\`, which you can page with \`tools.call('read_mcp_result', { result_id, offset, limit })\`. No Node require/import of local modules; filesystem access is via file tools.`
 }
 
 /**

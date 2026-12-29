@@ -79,23 +79,37 @@ export class McpResultPages {
     const retained = text.length > MAX_CHARS
       ? Buffer.from(text.slice(0, MAX_CHARS), 'utf16le').toString('utf16le')
       : text
-    while (this.entries.size >= MAX_ITEMS || this.chars + retained.length > MAX_CHARS) {
+    const resultId = this.save(retained, text.length)
+    if (!resultId) return undefined
+    return JSON.stringify({
+      result_id: resultId, status: success ? 'success' : 'error',
+      source: 'untrusted MCP data',
+      ...(error ? { error: error.slice(0, 420) } : {}),
+      chars: text.length, ...(retained.length < text.length ? { retained_chars: retained.length } : {}),
+      read_with: READ_MCP_RESULT, expires: this.persistedIds.has(resultId) ? 'chat or message deletion, or cache eviction' : 'end of this run or earlier on cache eviction', next_offset: PREVIEW_CHARS,
+      preview: retained.slice(0, PREVIEW_CHARS),
+    })
+  }
+
+  private persistedIds = new Set<string>()
+
+  /** Retain any large text output so pagination works through read_mcp_result. */
+  save(rawText: string, originalLength = rawText.length): string | undefined {
+    if (!rawText) return undefined
+    const text = rawText.length > MAX_CHARS
+      ? Buffer.from(rawText.slice(0, MAX_CHARS), 'utf16le').toString('utf16le')
+      : rawText
+    while (this.entries.size >= MAX_ITEMS || this.chars + text.length > MAX_CHARS) {
       const oldest = this.entries.entries().next().value
       if (!oldest) break
       this.entries.delete(oldest[0])
       this.chars -= oldest[1].text.length
     }
     const resultId = randomUUID()
-    this.entries.set(resultId, { text: retained, originalLength: text.length })
-    this.chars += retained.length
-    return JSON.stringify({
-      result_id: resultId, status: success ? 'success' : 'error',
-      source: 'untrusted MCP data',
-      ...(error ? { error: error.slice(0, 420) } : {}),
-      chars: text.length, ...(retained.length < text.length ? { retained_chars: retained.length } : {}),
-      read_with: READ_MCP_RESULT, expires: this.persist(resultId, retained, text.length) ? 'chat or message deletion, or cache eviction' : 'end of this run or earlier on cache eviction', next_offset: PREVIEW_CHARS,
-      preview: retained.slice(0, PREVIEW_CHARS),
-    })
+    this.entries.set(resultId, { text, originalLength })
+    this.chars += text.length
+    if (this.persist(resultId, text, originalLength)) this.persistedIds.add(resultId)
+    return resultId
   }
 
   read(args: Record<string, unknown>): { success: boolean; output: string } {

@@ -35,6 +35,13 @@ const { modelNeedsReasoningPassback, stripNonPortableAssistantFields } = load('s
   '../tokens/usageTracker': {},
   './mediaSupport': { resolveMediaTransport: () => null },
   './requestUsage': {},
+  '../context/contextManager': { getModelContextWindow: () => 128000, getCompactThresholds: () => ({ recommendAt: 60000, repeatAt: 80000, lightAt: 90000, autoAt: 100000 }) },
+  '../tokens/contextDetail': { buildContextDetailSnapshot: () => ({ total: 0, categories: [], groups: [] }) },
+  './roleModelResolver': { buildRoleCandidateChainInStoreData: () => [], resolveRoleInStoreData: () => null },
+  './modelCooldown': {
+    isGatewayModelCoolingDown: () => false, isModelFailoverEligible: () => false,
+    markGatewayModelFailure: () => {}, markGatewayModelSuccess: () => {},
+  },
 })
 
 test('gpt-модели через Syntee-Gateway не получают reasoning_content обратно', () => {

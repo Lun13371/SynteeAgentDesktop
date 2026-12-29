@@ -11,6 +11,7 @@ import { ImageRequestBudget } from '../../shared/imageFormat'
 import { normalizeImageForVision } from '../services/imageDownscale'
 import { modelSupportsVisionByHeuristic } from '../../core/ai/visionSupport'
 import { getMcpManager } from '../../core/mcp/McpManager'
+import { resolveEffectiveRoleModel } from '../services/modelRecommendationSync'
 import { getSkillManager } from '../../core/skills/skillManager'
 import { getSkillInstructions } from '../../core/skills/skillInstructions'
 import { getPluginManager } from '../../core/plugins/pluginManager'
@@ -70,8 +71,10 @@ export async function processAttachmentsAndStream(store: Store,
     //    передаём картинки напрямую (без промежуточного описания через vision-модель).
     //    ВНИМАНИЕ: storeData из runChatSend НЕ доступен тут (processAttachmentsAndStream —
     //    сиблинг runChatSend, не вложенная функция). Используем store.get() напрямую.
-    const modelAssignments = store.get('modelAssignments') as Array<{ role: string; modelId: string; providerId: string }> | undefined
-    let mainAssignment = modelAssignments?.find(a => a.role === 'main')
+    const mainResolved = resolveEffectiveRoleModel(store, 'main')
+    let mainAssignment = mainResolved.modelId
+      ? { role: 'main', modelId: mainResolved.modelId, providerId: mainResolved.providerId }
+      : undefined
     // Per-chat модель: если у чата задана своя — она важнее глобального
     // назначения main (решает, видит ли модель картинки напрямую).
     try {

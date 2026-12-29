@@ -480,7 +480,7 @@ app.whenReady().then(async () => {
   registerDeepLinks(() => mainWindow.getWindow())
   registerAuthIPC(() => mainWindow.getWindow())
   // Syntee-Gateway models & status (фаза 2)
-  registerGatewayIPC()
+  registerGatewayIPC(store)
   // Syntee-Gateway биллинг (фаза 3)
   registerBillingIPC()
   // Локальная статистика использования (Настройки → Статистика)

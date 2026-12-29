@@ -17,6 +17,7 @@ import Store from 'electron-store'
 import type { InstallState, QuitAndInstallResult, UpdateManifest, UpdateState } from '../../shared/types'
 import { currentPlatform, fetchReleaseFeed, findUpdate } from './releaseFeed'
 import { applyUpdate, canSelfUpdate, downloadUpdate, selfUpdateBlockedReason, spawnInstaller } from './InstallerUpdater'
+import { getNotificationManager } from '../managers/NotificationManager'
 
 const POLL_INTERVAL_MS = 30 * 60 * 1000 // 30 минут
 const FIRST_CHECK_DELAY_MS = 10_000
@@ -156,18 +157,19 @@ export async function checkForUpdates(): Promise<UpdateState> {
 
     if (dismissed) return state
 
-    // ── Уведомление в оверлее ──
-    try {
-      const { getNotificationManager } = require('../managers/NotificationManager')
-      getNotificationManager()?.push({
+    // ── Уведомление (системное Windows или overlay — по настройке пользователя) ──
+    // Шлём только один раз на версию, даже после перезапуска приложения.
+    const manager = getNotificationManager()
+    const notifiedVersion = getStore().get('notifiedUpdateVersion')
+    if (manager && notifiedVersion !== manifest.version) {
+      manager.push({
         type: 'updates',
-        title: 'Доступно обновление',
-        body: `Версия ${manifest.version} — скачивается в фоне`,
+        title: 'Вышло обновление Syntee Helper',
+        body: `Доступна версия ${manifest.version}. Скачиваем в фоне — нажмите, чтобы открыть.`,
         priority: 'info',
-        actions: [{ id: 'open', label: 'Открыть' }],
+        actions: [{ id: 'open', label: 'Открыть обновление' }],
       })
-    } catch {
-      /* non-fatal */
+      getStore().set('notifiedUpdateVersion', manifest.version)
     }
 
     startBackgroundDownload(manifest)

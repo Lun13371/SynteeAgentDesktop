@@ -33,6 +33,8 @@ import { getToolSettings, isToolDisabled } from '../../shared/toolSettings'
 import { getAccessToken } from '../services/tokenStore'
 import { getGatewayAuthToken, forceRefreshGatewayToken } from '../services/gatewayClient'
 import { getCodexAccessToken, getCodexAccountId, forceRefreshCodexToken } from '../services/codexAuth'
+import { resolveEffectiveRoleModel } from '../services/modelRecommendationSync'
+import { resolveRoleInStoreData } from '../../core/ai/roleModelResolver'
 import { getToolSchemas, GET_MAIN_CHAT_MESSAGES_SCHEMA, savePlanToFileSync } from '../../core/tools'
 import { READ_CHAT_SCHEMA } from '../../shared/toolSchemas/chats'
 import { executeReadChat } from './readChat'
@@ -68,9 +70,11 @@ import { getMessagesAfterLatestCompactCached } from './historyCache'
 import { buildContextHistory, countToolCalls, formatReplyQuote } from './chatContextHelpers'
 import { buildContextUsagePayload, type ContextUsageBreakdown, type ContextUsagePayload } from '../../shared/contextUsage'
 import { getLastContextUsage, rememberContextUsage } from './contextUsageCache'
+import { rememberDetailFromUsage } from '../services/contextDetailService'
 import { prepareContinuation, type Continuation } from './contextContinuity'
 import { contextBudget } from '../../core/context/contextGovernor'
-import { scheduleSmartCompact, yieldCompactSlotForSend } from './chatCompactRun'
+import { scheduleSmartCompact, yieldCompactSlotForSend, recordSmartStatus } from './chatCompactRun'
+import type { CompactModelInfo } from './chatCompactRun'
 import { slimMessageForUI } from './slimMessages'
 import { log, withLogPrivacy } from '../../core/logger'
 import { perfMark, perfEvent, perfPhaseAsync } from '../../core/performanceDiagnostics'
@@ -219,7 +223,7 @@ async function runChatSendScoped(
         'temperature', 'maxTokens', 'reasoningValue', 'agentSettings', 'agentPermissions', 'projectPermissions', 'chatApprovalAllowlist', 'integrations',
         'voiceId', 'embeddingModel',
         'imageProviderId', 'imageModelId', 'imageDefaultSize', 'imageDefaultQuality',
-        'contextSettings',
+        'contextSettings', 'modelAssignmentModes', 'gatewayRecommendations',
         'customToolsEnabled', 'disabledTools',
       ]
     for (const k of storeKeys) {
@@ -252,6 +256,9 @@ async function runChatSendScoped(
         if (idx >= 0) assignments[idx] = override
         else assignments.push(override)
         storeData.modelAssignments = assignments
+        // Per-chat модель в шапке чата важнее глобального авто-режима Gateway для этого запуска.
+        const modes = { ...((storeData.modelAssignmentModes as Record<string, { mode: string }>) ?? {}), main: { mode: 'manual' } }
+        storeData.modelAssignmentModes = modes
       }
       if (params.reasoningValue !== undefined) {
         storeData.reasoningValue = params.reasoningValue
@@ -261,8 +268,10 @@ async function runChatSendScoped(
       }
     } catch { /* ok — чат мог быть удалён */ }
 
-    const mainAssignment = (storeData.modelAssignments as Array<{ role: string; modelId: string; providerId: string }> | undefined)
-      ?.find(a => a.role === 'main')
+    const resolvedMain = resolveRoleInStoreData(storeData, 'main')
+    const mainAssignment = resolvedMain.modelId
+      ? { role: 'main', modelId: resolvedMain.modelId, providerId: resolvedMain.providerId }
+      : (storeData.modelAssignments as Array<{ role: string; modelId: string; providerId: string }> | undefined)?.find(a => a.role === 'main')
     const modelId = mainAssignment?.modelId || (storeData.mainModel as string | undefined) || DEFAULT_SETTINGS.mainModel
     const identityQuestion = !params.attachments?.length && !userMsg.replyTo?.length && !params.slashCommand
       && !params.orchestrationRun && !params.orchestrationResume && !params.oneShotSkill
@@ -424,6 +433,7 @@ async function runChatSendScoped(
       const realContextWindow = getModelContextWindow(storeData)
       const rollingSettings = { ...ctxSettings, contextLimitTokens: realContextWindow }
 
+      let legacyCompactModel: CompactModelInfo | undefined
       const summaryFn = async (systemPrompt: string, userContent: string): Promise<string> => {
         const aiClient = new AIClient(store)
         let result = ''
@@ -434,13 +444,10 @@ async function runChatSendScoped(
             'summary',
             systemPrompt,
           )
-          // streamChat вызывает onError() и возвращается БЕЗ throw —
-          // result остаётся пустым. Проверяем и бросаем, чтобы catch
-          // переключил на main-модель, а при повторном пустом —
-          // applyRollingWindowAsync активировал механический fallback.
           if (!result) throw new Error('summary model returned empty')
+          const used = aiClient.getLastUsedModelForRole('summary')
+          if (used?.modelId) legacyCompactModel = { modelId: used.modelId, providerId: used.providerId, isFallback: aiClient.wasLastRoleModelFallback('summary') }
         } catch {
-          // Если summary-модель не сработала — fallback на main (модель чата)
           result = ''
           await aiClient.streamChat(
             [{ role: 'user', content: userContent }],
@@ -448,6 +455,8 @@ async function runChatSendScoped(
             'main',
             systemPrompt,
           )
+          const used = aiClient.getLastUsedModelForRole('main')
+          if (used?.modelId) legacyCompactModel = { modelId: used.modelId, providerId: used.providerId, isFallback: true }
           if (!result) throw new Error('main model returned empty')
         }
         return result
@@ -539,6 +548,7 @@ async function runChatSendScoped(
             tokensAfter,
             summaryContent: result.summaryContent ?? '',
             createdAt: dividerCreatedAt,
+            ...(legacyCompactModel ? { compactModel: legacyCompactModel } : {}),
           })
           try {
             getDB().transaction(() => {
@@ -1238,7 +1248,11 @@ async function runChatSendScoped(
           ? manager.getAllServers({ projectWorkdir: chatWorkdir, projectId: mcpProjectId })
             .find(item => sanitize(item.name) === rawName)
           : undefined
-        if (!server) return { success: false, output: '', error: 'MCP-инструмент недоступен в этом запуске' }
+        if (!server) return {
+          success: false,
+          output: '',
+          error: `MCP-инструмент "${toolName}" недоступен: сервер "${rawName}" не найден в конфигурации этого чата (проверь точное имя через list_extensions({ scope: "mcp" }) и request_access).`,
+        }
         serverId = server.id
         allowDisabled = isExtensionGranted(params.chatId, 'mcp', serverId)
       }
@@ -2556,6 +2570,12 @@ async function runChatSendScoped(
           acceptAIUsage({ ...(msg.event as AIRequestUsage), chatId: params.chatId })
           break
 
+        case 'smart_review': {
+          if (!params.incognito && !params.chatId.startsWith('sidechat:') && msg.review) {
+            recordSmartStatus(params.chatId, msg.review as import('../../shared/compactPreview').SmartStatus, win)
+          }
+          break
+        }
         case 'context_usage': {
           // Payload воркера приходит как Record<string, unknown> — приводим к
           // контракту один раз, чтобы не раскидывать as-касты по всему блоку.
@@ -2565,6 +2585,7 @@ async function runChatSendScoped(
             rawCacheReadTokens?: number
             rawCacheWriteTokens?: number
             calibrationBaseTokens?: number
+            detail?: import('../../shared/types/contextDetail').ContextDetailSnapshot
           }
           const usageSnapshot = {
             estimated: Number(workerUsage.estimated) || 0,
@@ -2618,7 +2639,11 @@ async function runChatSendScoped(
             ...(continuation?.prefix ? { continuity: continuation.stats } : {}),
           }
           rememberContextUsage(payload)
+          rememberDetailFromUsage({ chatId: params.chatId, detail: workerUsage.detail })
           win?.webContents.send(IPC_EVENTS.CONTEXT_USAGE, payload)
+          if (workerUsage.detail) {
+            win?.webContents.send(IPC_EVENTS.CONTEXT_DETAIL, { chatId: params.chatId, detail: workerUsage.detail })
+          }
           break
         }
 
@@ -2860,7 +2885,7 @@ ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}
       const ALLOWED_ALWAYS = new Set([
         'update_todo', 'update_working_memory',
         'save_memory', 'recall_memory', 'ask_user',
-        'list_extensions', 'get_skill',
+        'list_extensions', 'get_skill', 'request_access',
       ])
       const allowed = new Set([...params.oneShotAllowedTools, ...ALLOWED_ALWAYS])
       sideToolSchemas = sideToolSchemas.filter(
@@ -3030,10 +3055,9 @@ function resolvePlannerModel(
     }
   } catch { /* чат мог быть удалён */ }
   if (!providerId || !modelId) {
-    const assignment = (store.get('modelAssignments') as Array<{ role: string; modelId: string; providerId: string }> | undefined)
-      ?.find(a => a.role === 'main')
-    providerId = assignment?.providerId ?? ''
-    modelId = assignment?.modelId ?? ''
+    const resolvedMain = resolveEffectiveRoleModel(store, 'main')
+    providerId = resolvedMain.providerId || ''
+    modelId = resolvedMain.modelId || ''
   }
   if (!providerId || !modelId) return null
   let reasoning = reasoningValue

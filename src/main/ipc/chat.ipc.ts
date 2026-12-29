@@ -63,6 +63,7 @@ import { DEFAULT_AGENT_SETTINGS } from '../../shared/types'
 import { countToolCalls } from './chatContextHelpers'
 import { buildContextUsagePayload } from '../../shared/contextUsage'
 import { forgetContextUsage, getLastContextUsage, rememberContextUsage } from './contextUsageCache'
+import { getContextDetail, clearContextDetailCache } from '../services/contextDetailService'
 import { slimMessagesForUI } from './slimMessages'
 import { getMessagesCached, getMessagesAfterLatestCompactCached, recoverStreamingBuffersForChat } from './historyCache'
 import {
@@ -84,7 +85,7 @@ import { registerTaskSummaryIPC } from './taskSummary.ipc'
 import { getSystemPrompt } from './chatSystemPrompt'
 import { processAttachmentsAndStream } from './chatAttachments'
 import { runChatSend, chatSendHandler } from './chatSendEngine'
-import { runChatCompact, runSuggestedCompact, cancelChatCompact } from './chatCompactRun'
+import { runChatCompact, runSuggestedCompact, cancelChatCompact, resumeSmartReviews, lastSmartStatus } from './chatCompactRun'
 import { getCompactCleanupPreview } from './chatCompactPreview'
 import { restoreCompact } from './chatCompactRestore'
 import { emitChatCompacted } from './chatCompaction'
@@ -111,6 +112,8 @@ export type { ProgrammaticChatSendParams } from './chatRunSupport'
 
 export function registerChatIPC(store: Store, mainWindow: { getWindow: () => BrowserWindow | null }): void {
   initDB(app.getPath('userData'))
+  resumeSmartReviews(store, () => mainWindow.getWindow())
+  ipcMain.handle('chat:smart-review', (_, chatId: string) => lastSmartStatus(chatId))
   installUsageAccounting(snapshot => {
     for (const window of BrowserWindow.getAllWindows()) {
       if (!window.isDestroyed()) window.webContents.send('context:cost', snapshot)
@@ -309,6 +312,7 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
     invalidateHistoryCache(chatId)
     clearChatLastUsage(chatId)
     forgetContextUsage(chatId)
+    clearContextDetailCache(chatId, { keepHistory: true })
     return result
   })
   ipcMain.handle('context:setMessageHidden', (_, chatId: string, messageId: string, hidden: boolean) => {
@@ -316,6 +320,7 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
     invalidateHistoryCache(chatId)
     clearChatLastUsage(chatId)
     forgetContextUsage(chatId)
+    clearContextDetailCache(chatId, { keepHistory: true })
     return result
   })
   ipcMain.handle('context:setMessagePinned', (_, chatId: string, messageId: string, pinned: boolean) => {
@@ -323,8 +328,15 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
     invalidateHistoryCache(chatId)
     clearChatLastUsage(chatId)
     forgetContextUsage(chatId)
+    clearContextDetailCache(chatId, { keepHistory: true })
     return result
   })
+  // Детальная разбивка для вкладки «Контекст» правой панели.
+  // Без mode ('last') — актуальный снимок: факт последнего запроса, если он
+  // описывает текущее состояние чата, иначе расчёт по текущему состоянию.
+  // mode='next' — принудительный прогноз следующего запроса.
+  ipcMain.handle('context:getDetail', (_, chatId: string, mode?: 'last' | 'next') =>
+    getContextDetail(store, chatId, mode === 'next' ? 'next' : 'last'))
   ipcMain.handle('context:inspect', async (_, chatId: string): Promise<ContextInspection> => {
     assertContextChat(chatId)
     const preferences = getContextPreferences(chatId)

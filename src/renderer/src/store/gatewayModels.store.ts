@@ -92,6 +92,8 @@ let pollTimer: ReturnType<typeof setInterval> | null = null
 // Таймер фонового self-retry после провала load(). Сбрасывается при следующем
 // успешном load() или logout, чтобы не плодить параллельные запросы.
 let selfRetryTimer: ReturnType<typeof setTimeout> | null = null
+let hasGatewayRecommendations = false
+export function gatewaySupportsRecommendations(): boolean { return hasGatewayRecommendations }
 
 /** Строит Record<modelId, status> из списка GatewayModel. */
 function buildStatusByModel(models: GatewayModel[]): Record<string, GatewayModelStatus> {
@@ -135,8 +137,17 @@ export const useGatewayModelsStore = create<GatewayModelsStore>((set) => ({
       let fetchError: string | null = null
       let modelsSucceeded = false
 
-      const modelsP = (window.syntee.gateway.fetchModels() as Promise<{ models: GatewayModel[]; error: string | null }>)
-        .then(({ models, error }) => {
+      const modelsP = (window.syntee.gateway.fetchModels() as Promise<{
+        models: GatewayModel[]
+        error: string | null
+        recommendations?: Record<string, unknown> | null
+      }>)
+        .then(({ models, error, recommendations }) => {
+          // main синхронизирует modelAssignments по рекомендациям Gateway;
+          // здесь запоминаем, что рекомендации поддерживаются, чтобы legacy-подбор
+          // по ключевым словам не перезаписывал их.
+          hasGatewayRecommendations = Boolean(recommendations && typeof recommendations === 'object' && Object.keys(recommendations).length > 0)
+          window.dispatchEvent(new CustomEvent('syntee:gateway-assignments-synced'))
           if (error) {
             fetchError = error
             // Stale-кэш от main. Если у нас уже есть непустой список —
