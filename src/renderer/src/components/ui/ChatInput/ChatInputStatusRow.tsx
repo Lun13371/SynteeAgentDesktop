@@ -34,8 +34,10 @@ interface ChatInputStatusRowProps {
   /** Провайдер per-chat модели (для корректного бейджа ModelSelector). */
   mainModelProviderId?: string
   onMainModelChange?: (modelId: string, providerId: string) => void
-  /** Текущее значение режима мышления (глобальный store 'reasoningValue'). */
+  /** Текущее значение режима мышления (per-chat уровень из чата / дефолт). */
   reasoningValue?: string
+  /** false, пока per-chat уровень текущего чата ещё грузится из БД. */
+  reasoningLoaded?: boolean
   onReasoningChange?: (value: string) => void
   /** Колбэк открытия настроек проекта (hover-поповер на workdir-бейдже). */
   onOpenProjectSettings?: () => void
@@ -77,6 +79,7 @@ export function ChatInputStatusRow({
   mainModelProviderId,
   onMainModelChange,
   reasoningValue,
+  reasoningLoaded = true,
   onReasoningChange,
   onOpenProjectSettings,
   secretsEnabled,
@@ -406,9 +409,12 @@ export function ChatInputStatusRow({
         <div className="chat-input-status-right">
           {onReasoningChange && (
             <ReasoningSelector
+              key={`${chatId ?? 'none'}:${mainModelId}`}
               modelId={mainModelId}
               value={reasoningValue ?? ''}
               onChange={onReasoningChange}
+              rememberByModel={false}
+              validateValue={reasoningLoaded}
             />
           )}
           {onMainModelChange && (

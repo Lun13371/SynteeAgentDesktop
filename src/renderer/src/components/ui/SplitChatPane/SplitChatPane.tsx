@@ -216,6 +216,13 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
   const [mainModelId, setMainModelId] = useState('claude-sonnet-4-6')
   const [mainModelProviderId, setMainModelProviderId] = useState('anthropic')
   const [reasoningValue, setReasoningValue] = useState('')
+  const [reasoningLoaded, setReasoningLoaded] = useState(false)
+  const reasoningLoadedRef = useRef(false)
+  const markReasoningLoaded = useCallback((ready: boolean) => {
+    reasoningLoadedRef.current = ready
+    setReasoningLoaded(ready)
+  }, [])
+  const globalReasoningRef = useRef('')
   // Pick-guard (см. ChatPage.lastUserPickRef): поздний restore не затирает
   // свежий ручной выбор пользователя.
   const lastUserPickRef = useRef<{ chatId: string; ts: number } | null>(null)
@@ -228,38 +235,13 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
   const chatContentRef = useRef<HTMLDivElement>(null)
   const chatInputWrapRef = useRef<HTMLDivElement>(null)
 
-  // ── Загрузка модели / reasoning при монтировании ──
+  // ── Глобальный дефолт reasoning (дефолт для чатов без своего значения) ──
   useEffect(() => {
     let cancelled = false
-    ;(async () => {
-      try {
-        const [assignments, reason, chatModel, chatReasoning] = await Promise.all([
-          window.syntee.settings.get('modelAssignments'),
-          window.syntee.settings.get('reasoningValue'),
-          // Per-chat модель имеет приоритет над глобальным назначением.
-          (chat && !isIncognito)
-            ? window.syntee.chat.getModel(chatId).catch(() => null)
-            : Promise.resolve(null),
-          (chat && !isIncognito)
-            ? window.syntee.chat.getReasoning(chatId).catch(() => null)
-            : Promise.resolve(null),
-        ])
-        if (cancelled) return
-        if (chatModel) {
-          setMainModelId(chatModel.modelId)
-          setMainModelProviderId(chatModel.modelProvider)
-        } else if (Array.isArray(assignments)) {
-          const main = (assignments as Array<{ role: string; modelId: string; providerId?: string }>).find(a => a.role === 'main')
-          if (main) {
-            setMainModelId(main.modelId)
-            setMainModelProviderId(main.providerId ?? 'anthropic')
-          }
-        }
-        // Per-chat reasoning имеет приоритет; глобальный — дефолт.
-        if (typeof chatReasoning === 'string') setReasoningValue(chatReasoning)
-        else if (typeof reason === 'string' && reason) setReasoningValue(reason)
-      } catch { /* ok */ }
-    })()
+    window.syntee.settings.get('reasoningValue').then((reason) => {
+      if (cancelled || typeof reason !== 'string') return
+      globalReasoningRef.current = reason
+    }).catch(() => {})
     return () => { cancelled = true }
   }, [])
 
@@ -290,6 +272,7 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
         setImageMode(false)
         setAskMode(false)
         setDraftAttachments([])
+        markReasoningLoaded(true)
         return
       }
       try {
@@ -299,20 +282,39 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
         // Модель + reasoning — ОТДЕЛЬНАЯ цепочка (как в ChatPage): падение
         // modes/draft-загрузки не должно блокировать их восстановление.
         // PICK-GUARD: поздний restore не затирает свежий ручной выбор.
+        markReasoningLoaded(false)
+        setReasoningValue(globalReasoningRef.current)
         const targetChatId = chatId
         const restoreStartedAt = Date.now()
         Promise.all([
           window.syntee.chat.getModel(targetChatId).catch(() => null),
           window.syntee.chat.getReasoning(targetChatId).catch(() => null),
-        ]).then(([m, r]) => {
-          if (cancelled || targetChatId !== chatId) return
+          window.syntee.settings.get('reasoningValue').catch(() => ''),
+        ]).then(([m, r, reason]) => {
+          if (cancelled) return
+          if (typeof reason === 'string') globalReasoningRef.current = reason
           const pick = lastUserPickRef.current
-          if (pick && pick.chatId === targetChatId && pick.ts > restoreStartedAt) return
+          if (pick && pick.chatId === targetChatId && pick.ts >= restoreStartedAt) {
+            markReasoningLoaded(true)
+            return
+          }
           if (m) {
             setMainModelId(m.modelId)
             setMainModelProviderId(m.modelProvider)
+          } else {
+            window.syntee.settings.get('modelAssignments').then((assignments) => {
+              if (cancelled || !Array.isArray(assignments)) return
+              const main = (assignments as Array<{ role: string; modelId: string; providerId?: string }>).find(a => a.role === 'main')
+              if (main) {
+                setMainModelId(main.modelId)
+                setMainModelProviderId(main.providerId ?? 'anthropic')
+              }
+            }).catch(() => {})
           }
-          if (typeof r === 'string') setReasoningValue(r)
+          // Per-chat уровень или глобальный дефолт — всегда свежее значение,
+          // иначе оставался уровень предыдущего чата.
+          setReasoningValue(typeof r === 'string' ? r : globalReasoningRef.current)
+          markReasoningLoaded(true)
         }).catch(() => {})
         const [modes, draftText, history, attachments] = await Promise.all([
           window.syntee.chat.getModes(chatId).catch(() => null),
@@ -332,7 +334,7 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
       } catch { /* ok */ }
     })()
     return () => { cancelled = true }
-  }, [chatId, currentWorkdir, isIncognito, chat])
+  }, [chatId, currentWorkdir, isIncognito, chat, markReasoningLoaded])
 
   // ── Загрузка сообщений (первая страница) + гидрация live ──
   useEffect(() => {
@@ -535,6 +537,8 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
 
   const handleReasoningChange = useCallback((value: string) => {
     setReasoningValue(value)
+    markReasoningLoaded(true)
+    globalReasoningRef.current = value
     // Per-chat reasoning (см. ChatPage.handleReasoningChange): пишем в чат,
     // глобальная настройка — дефолт для новых чатов.
     if (!isIncognito) {
@@ -542,7 +546,7 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
       window.syntee.chat.setReasoning(chatId, value).catch(() => {})
     }
     window.syntee.settings.set('reasoningValue', value).catch(() => {})
-  }, [chatId, isIncognito])
+  }, [chatId, isIncognito, markReasoningLoaded])
 
   const handleMainModelChange = useCallback(async (modelId: string, providerId: string) => {
     setMainModelId(modelId)
@@ -785,7 +789,8 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
       mode: activeMode,
       oneShotSkill, oneShotAllowedTools, oneShotMode,
       // Уровень мышления из UI на момент клика (source of truth, см. ChatPage).
-      reasoningValue: reasoningValue,
+      // Пока per-chat значение не загружено — undefined, main возьмёт его из БД.
+      reasoningValue: reasoningLoadedRef.current ? (reasoningValue || undefined) : undefined,
       attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
       // Реплай-цитаты — main строит из них цитату для AI и персистит в БД.
       replyTo: replyMeta,
@@ -981,6 +986,7 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
           mainModelProviderId={mainModelProviderId}
           onMainModelChange={handleMainModelChange}
           reasoningValue={reasoningValue}
+          reasoningLoaded={reasoningLoaded}
           onReasoningChange={handleReasoningChange}
           planningMode={planningMode}
           onPlanningModeChange={(v) => { setPlanningMode(v); persistPlanningMode(v) }}

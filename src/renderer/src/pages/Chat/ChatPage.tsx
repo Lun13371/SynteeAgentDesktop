@@ -545,6 +545,14 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   }, [currentChatId])
 
   const [reasoningValue, setReasoningValue] = useState('')
+  // false, пока per-chat уровень текущего чата не загружен из БД: до этого
+  // нельзя валидировать его шкалой модели и подставлять в запрос как свой.
+  const [reasoningLoaded, setReasoningLoadedState] = useState(false)
+  const reasoningLoadedRef = useRef(false)
+  const setReasoningLoaded = useCallback((ready: boolean) => {
+    reasoningLoadedRef.current = ready
+    setReasoningLoadedState(ready)
+  }, [])
   // Глобальный reasoning (дефолт для чатов без своего значения) и ref текущего
   // значения — для наследования при создании нового чата.
   const globalReasoningRef = useRef<string>('')
@@ -640,15 +648,17 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   const handleReasoningChange = useCallback((value: string) => {
     setReasoningValue(value)
     reasoningRef.current = value
+    setReasoningLoaded(true)
     // Per-chat: уровень мышления пишется в чат. Глобальная настройка тоже
     // обновляется — она дефолт для новых чатов и чатов без своего значения.
+    globalReasoningRef.current = value
     const cid = currentChatIdRef.current
     if (cid) {
       lastUserPickRef.current = { chatId: cid, ts: Date.now() }
       window.syntee.chat.setReasoning(cid, value).catch(() => {})
     }
     window.syntee.settings.set('reasoningValue', value).catch(() => {})
-  }, [])
+  }, [setReasoningLoaded])
 
   const handleMainModelChange = useCallback(async (modelId: string, providerId: string) => {
     setMainModelId(modelId)
@@ -689,6 +699,7 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
           if (cid) {
             try { chatModel = await window.syntee.chat.getModel(cid) } catch { /* ok */ }
           }
+          if (currentChatIdRef.current !== cid) return
           const resolved = chatModel
             ? { modelId: chatModel.modelId, providerId: chatModel.modelProvider }
             : globalMainModelRef.current
@@ -702,14 +713,22 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
     window.syntee.settings.get('reasoningValue').then(async (v: unknown) => {
       if (typeof v === 'string') globalReasoningRef.current = v
       // Ре-резолв для уже открытого чата: если у него нет своего значения —
-      // применяем глобальное (как с моделью выше).
+      // применяем глобальное. Обязательно перепроверяем currentChatIdRef ПОСЛЕ
+      // await: за время IPC пользователь мог переключиться в другой чат, и
+      // подставлять значение чата, для которого запрашивали, нельзя.
       const cid = currentChatIdRef.current
+      const restoreStartedAt = Date.now()
       let chatReasoning: string | null = null
       if (cid) {
         try { chatReasoning = await window.syntee.chat.getReasoning(cid) } catch { /* ok */ }
       }
+      if (currentChatIdRef.current !== cid) return
+      const pick = lastUserPickRef.current
+      if (pick && pick.chatId === cid && pick.ts >= restoreStartedAt) return
       const resolved = chatReasoning ?? globalReasoningRef.current
-      if (resolved && reasoningRef.current !== resolved) setReasoningValue(resolved)
+      reasoningRef.current = resolved
+      setReasoningValue(resolved)
+      if (cid) setReasoningLoaded(true)
     }).catch(() => {})
   }, [])
 
@@ -1178,7 +1197,9 @@ const chatId = compactingCurrentChatIdRef.current
         setMainModelId(globalMainModelRef.current.modelId)
         setMainModelProviderId(globalMainModelRef.current.providerId)
       }
+      reasoningRef.current = globalReasoningRef.current
       setReasoningValue(globalReasoningRef.current)
+      setReasoningLoaded(false)
       return
     }
     // Отменяем pending-debounce от прежнего чата
@@ -1199,9 +1220,18 @@ const chatId = compactingCurrentChatIdRef.current
         setMainModelId(globalMainModelRef.current.modelId)
         setMainModelProviderId(globalMainModelRef.current.providerId)
       }
+      reasoningRef.current = globalReasoningRef.current
       setReasoningValue(globalReasoningRef.current)
+      setReasoningLoaded(true)
       return
     }
+
+    // Сразу уходим с уровня предыдущего чата на глобальный дефолт (синхронно
+    // в ref, чтобы отправка не унесла уровень прошлого чата), а реальное
+    // per-chat значение подставится после чтения из БД ниже.
+    setReasoningLoaded(false)
+    reasoningRef.current = globalReasoningRef.current
+    setReasoningValue(globalReasoningRef.current)
 
     // ── Восстановление модели + уровня мышления ────────────────────────────
     // ОТДЕЛЬНАЯ цепочка от modes/draft-загрузки: раньше модель сидела в общем
@@ -1219,9 +1249,13 @@ const chatId = compactingCurrentChatIdRef.current
       ]).then(([chatModel, chatReasoning]) => {
         // Guard: пользователь мог уйти на другой чат, пока грузилось.
         if (targetChatId !== prevChatIdRef.current) return
-        // Pick-guard: свежий ручной выбор в этом чате важнее restore.
+        // Pick-guard: свежий ручной выбор в этом чате важнее restore (reasoning
+        // при этом всё равно помечаем загруженным, чтобы включить валидацию).
         const pick = lastUserPickRef.current
-        if (pick && pick.chatId === targetChatId && pick.ts > restoreStartedAt) return
+        if (pick && pick.chatId === targetChatId && pick.ts >= restoreStartedAt) {
+          setReasoningLoaded(true)
+          return
+        }
         const cm = chatModel as { modelId: string; modelProvider: string } | null
         const resolvedModel = cm
           ? { modelId: cm.modelId, providerId: cm.modelProvider }
@@ -1231,7 +1265,9 @@ const chatId = compactingCurrentChatIdRef.current
           setMainModelProviderId(resolvedModel.providerId)
         }
         const resolvedReasoning = (chatReasoning as string | null) ?? globalReasoningRef.current
+        reasoningRef.current = resolvedReasoning
         setReasoningValue(resolvedReasoning)
+        setReasoningLoaded(true)
       }).catch(() => { /* оба промиса уже имеют catch — сюда не попадём */ })
     }
 
@@ -2487,9 +2523,10 @@ const chatId = compactingCurrentChatIdRef.current
       oneShotAllowedTools,
       oneShotMode,
       // Уровень мышления из UI на момент клика (source of truth). Гарантирует:
-      // что видно в селекторе — то и уходит в запрос, независимо от гонок
-      // restore-цепочки и записи chat:setReasoning в БД.
-      reasoningValue: reasoningRef.current,
+      // что видно в селекторе — то и уходит в запрос. Если per-chat уровень
+      // ещё не загружен (reasoningLoaded=false) — передаём undefined, чтобы
+      // main взял значение именно этого чата из БД, а не предыдущего чата.
+      reasoningValue: reasoningLoadedRef.current ? (reasoningRef.current || undefined) : undefined,
       // Прикреплённые файлы/изображения. main-процесс инлайнит текстовые
       // файлы в content, картинки передаёт как путь (vision — Phase 2).
       // Включая вложения реплайнутых сообщений (source:'reply').
@@ -3576,6 +3613,7 @@ const chatId = compactingCurrentChatIdRef.current
               mainModelProviderId={mainModelProviderId}
               onMainModelChange={handleMainModelChange}
               reasoningValue={reasoningValue}
+              reasoningLoaded={reasoningLoaded}
               onReasoningChange={handleReasoningChange}
               planningMode={planningMode}
               onPlanningModeChange={handlePlanningModeChange}
