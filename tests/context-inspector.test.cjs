@@ -270,6 +270,19 @@ test('SnapshotOverview рендерит карту состава, метрик�
   assert.match(html, /Сжатий за сессию: <strong>1<\/strong>/)
 })
 
+test('снимок-прогноз подписывается chatId: иначе UI отбрасывал его до первого запроса', () => {
+  // Регрессия: buildContextDetailSnapshot() отдаёт chatId: '' (ядро не знает чат),
+  // а UI держит инвариант `snapshot.chatId === chatId`. Без подстановки в
+  // enrichSnapshot панель показывала «Не удалось получить разбивку контекста»,
+  // пока в чате не появится реальный запрос (там chatId ставил rememberDetailFromUsage).
+  const core = detailCore.buildContextDetailSnapshot(fixtureMessages, { limit: 200_000, toolSchemas })
+  assert.equal(core.chatId, '', 'ядро не знает чат — chatId пустой')
+
+  const service = fs.readFileSync(path.join(root, 'src/main/services/contextDetailService.ts'), 'utf8')
+  const enrich = service.slice(service.indexOf('async function enrichSnapshot'), service.indexOf('/**\n * Отдаёт снимок для панели'))
+  assert.match(enrich, /return \{\s*\.\.\.snapshot,[\s\S]*?chatId,/)
+})
+
 test('инспектор не отбрасывает снимок по scope и не держит переключатель «Последний/Следующий»', () => {
   const inspector = fs.readFileSync(
     path.join(root, 'src/renderer/src/components/ui/ContextInspector/ContextInspector.tsx'), 'utf8',

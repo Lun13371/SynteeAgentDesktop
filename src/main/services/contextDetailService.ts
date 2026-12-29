@@ -351,6 +351,11 @@ async function enrichSnapshot(store: Store, chatId: string, snapshot: ContextDet
 
   return {
     ...snapshot,
+    // buildContextDetailSnapshot() не знает про чат и отдаёт chatId: ''. Без этой
+    // подстановки UI отбрасывал снимок (chatId !== текущий чат) и панель писала
+    // «Не удалось получить разбивку», пока в чате не появится реальный запрос
+    // (там chatId подставлял rememberDetailFromUsage).
+    chatId,
     history,
     insights: { compactions, repeatedFiles, cleanup },
     compactCount: compactionStats.count,
