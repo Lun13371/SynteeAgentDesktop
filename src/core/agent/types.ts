@@ -59,6 +59,8 @@ export interface ContextCountedInfo {
     toolResults?: number
     protocol?: number
   }
+  /** Детальная разбивка этого запроса (считается по реальному массиву перед HTTP-вызовом). */
+  detail?: import('../../shared/types/contextDetail').ContextDetailSnapshot
 }
 
 export interface AgentCallbacks {

@@ -2183,6 +2183,11 @@ const chatId = compactingCurrentChatIdRef.current
       return
     }
 
+    if (slash?.command.name === 'context') {
+      const { openContextInspector } = await import('../../utils/contextInspectorActions')
+      openContextInspector()
+      return
+    }
     if (slash?.command.name === 'clear') {
       if (currentChatId) {
         // Как в [CC]: `/clear` начинает разговор заново и снимает активную цель.
@@ -3207,7 +3212,7 @@ const chatId = compactingCurrentChatIdRef.current
     return virtualizer.measureElement(el)
   }, [virtualizer])
 
-  // ── Переход к сообщению из навигатора (миникарта/поиск) ───────────────────
+  // ── Переход к сообщению из навигатора (миникарта/поиск/инспектор контекста) ──
   // Раньше клик по карте делал unpin() + scrollToIndex, и якорь-гард автоскролла
   // мгновенно возвращал ленту на старое место. useMessageJump проводит прыжок
   // через режим подавления гарда, доводит позицию по фактическому ряду и
@@ -3233,6 +3238,53 @@ const chatId = compactingCurrentChatIdRef.current
     () => chats.find(c => c.id === currentChatId)?.messageCount,
     [chats, currentChatId]
   )
+
+  // События из вкладки «Контекст» правой панели:
+  //  • syntee:context-compact-request — та же умная кнопка сжатия, что и в кольце;
+  //  • syntee:jump-to-message — прыжок к сообщению с догрузкой старых страниц.
+  useEffect(() => {
+    const onCompactReq = (e: Event) => {
+      const detail = (e as CustomEvent<{ chatId?: string; suggested?: boolean }>).detail
+      if (!detail?.chatId || detail.chatId !== currentChatIdRef.current) return
+      void runCompact(undefined, { suggested: true })
+    }
+    const onJump = async (e: Event) => {
+      const detail = (e as CustomEvent<{ chatId?: string; messageId?: string }>).detail
+      if (!detail?.messageId || detail.chatId !== useChatStore.getState().currentChatId) return
+      const targetId = detail.messageId
+      const tryJump = (): boolean => {
+        const list = useChatStore.getState().messages
+        const idx = list.findIndex(m => m.id === targetId)
+        if (idx >= 0) { jumpToMessageIndex(idx); return true }
+        return false
+      }
+      if (tryJump()) return
+      // Сообщение за пределами текущего окна истории — подгружаем старые страницы.
+      let guard = 0
+      while (guard++ < 24) {
+        const st = useChatStore.getState()
+        const oldest = st.messages[0]
+        if (!oldest || !st.hasOlderMessages || st.currentChatId !== detail.chatId) break
+        const res = await window.syntee.chat.getMessagesPage(st.currentChatId, 80, oldest.createdAt, oldest.id) as { messages: Message[]; hasMore: boolean }
+        if (useChatStore.getState().currentChatId !== detail.chatId) return
+        prependOlderMessages(st.currentChatId, res.messages, res.hasMore)
+        await new Promise(r => setTimeout(r, 50))
+        const list = useChatStore.getState().messages
+        const idx = list.findIndex(m => m.id === targetId)
+        if (idx >= 0) {
+          requestAnimationFrame(() => { jumpToMessageIndex(idx) })
+          return
+        }
+      }
+      toast('Сообщение находится в архиве или за границей контекста и не попало в ленту', 'info')
+    }
+    window.addEventListener('syntee:context-compact-request', onCompactReq)
+    window.addEventListener('syntee:jump-to-message', onJump)
+    return () => {
+      window.removeEventListener('syntee:context-compact-request', onCompactReq)
+      window.removeEventListener('syntee:jump-to-message', onJump)
+    }
+  }, [runCompact, jumpToMessageIndex, prependOlderMessages, toast])
 
   // Принудительный перемер смонтированных рядов: дёргает virtualizer.resizeItem
   // с реальной высотой DOM для каждого видимого ряда. Лечит устаревший кэш высот

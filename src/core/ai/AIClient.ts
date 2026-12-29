@@ -17,6 +17,8 @@ import { chatWithToolsAnthropic } from './anthropicNative'
 import { routeToolImagesToUser, summarizeImagePayload } from './toolImageMessages'
 import { repairToolCallHistory } from './toolCallHistory'
 import { calibrationKey, computeContextSnapshot, getModelPriceInfo } from '../tokens/usageTracker'
+import { getModelContextWindow as getModelContextWindowFromStore } from '../context/contextManager'
+import { buildContextDetailSnapshot } from '../tokens/contextDetail'
 import type { ContextCountedInfo } from '../agent/types'
 import { resolveMediaTransport, requestMediaAnalysis, type AuxiliaryMediaInput, type MediaKind, type MediaTransport } from './mediaSupport'
 import { observeAIRequest, cacheReadTokensOf, cacheWriteTokensOf, type AIUsageContext } from './requestUsage'
@@ -901,12 +903,25 @@ export class AIClient {
           includeToolSchemas: false,
           calibrationKey: calibrationKey(providerId, model),
         })
+        const contextWindow = (() => {
+          try {
+            const data: Record<string, unknown> = {}
+            for (const k of ['modelAssignments', 'customModels', 'mainModel']) data[k] = (this.store as unknown as { get: (k: string) => unknown }).get(k)
+            return getModelContextWindowFromStore(data, 'main', { modelId: model, providerId })
+          } catch { return 200_000 }
+        })()
+        const detail = modelType === 'main'
+          ? buildContextDetailSnapshot(allMessages as unknown as Parameters<typeof buildContextDetailSnapshot>[0], {
+              limit: contextWindow, calibrationKey: calibrationKey(providerId, model), scope: 'request', modelId: model, providerId,
+            })
+          : undefined
         callbacks.onContextCounted({
           promptTokens: snap.estimated,
           calibrationBaseTokens: snap.calibrationBaseTokens,
           breakdown: snap.breakdown,
           modelId: model,
           providerId,
+          detail,
         })
       } catch { /* ok — tiktoken не критичен */ }
     }
@@ -1760,12 +1775,25 @@ export class AIClient {
           toolSchemas: tools,
           calibrationKey: calibrationKey(providerId, model),
         })
+        const contextWindow = (() => {
+          try {
+            const data: Record<string, unknown> = {}
+            for (const k of ['modelAssignments', 'customModels', 'mainModel']) data[k] = (this.store as unknown as { get: (k: string) => unknown }).get(k)
+            return getModelContextWindowFromStore(data, 'main', { modelId: model, providerId })
+          } catch { return 200_000 }
+        })()
+        const detail = resolvedRole === 'main'
+          ? buildContextDetailSnapshot(messages as unknown as Parameters<typeof buildContextDetailSnapshot>[0], {
+              limit: contextWindow, toolSchemas: tools, calibrationKey: calibrationKey(providerId, model), scope: 'request', modelId: model, providerId,
+            })
+          : undefined
         onContextCounted({
           promptTokens: snap.estimated,
           calibrationBaseTokens: snap.calibrationBaseTokens,
           breakdown: snap.breakdown,
           modelId: model,
           providerId,
+          detail,
         })
       } catch { /* ok */ }
     }

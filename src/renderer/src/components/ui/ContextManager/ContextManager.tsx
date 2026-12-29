@@ -8,9 +8,11 @@ interface ContextManagerProps {
   chatId: string
   onClose: () => void
   returnFocus?: () => void
+  /** Встроенный режим внутри вкладки правой панели — без портала и ловушки фокуса. */
+  embedded?: boolean
 }
 
-export default function ContextManager({ chatId, onClose, returnFocus }: ContextManagerProps) {
+export default function ContextManager({ chatId, onClose, returnFocus, embedded = false }: ContextManagerProps) {
   const [inspection, setInspection] = useState<ContextInspection | null>(null)
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState('')
@@ -38,6 +40,7 @@ export default function ContextManager({ chatId, onClose, returnFocus }: Context
   }, [chatId])
 
   useEffect(() => {
+    if (embedded) return
     const previous = document.activeElement as HTMLElement | null
     const focusable = () => Array.from(dialogRef.current?.querySelectorAll<HTMLElement>(
       'button:not(:disabled), input:not(:disabled), [tabindex="0"]'
@@ -71,7 +74,7 @@ export default function ContextManager({ chatId, onClose, returnFocus }: Context
       document.removeEventListener('focusin', containFocus)
       if (!callbacks.current.returnFocus && previous?.isConnected) previous.focus()
     }
-  }, [])
+  }, [embedded])
 
   const perform = async (mutation?: () => Promise<unknown>) => {
     if (locked.current) return
@@ -98,20 +101,9 @@ export default function ContextManager({ chatId, onClose, returnFocus }: Context
     `${message.role} ${message.preview}`.toLocaleLowerCase().includes(search.toLocaleLowerCase())
   ) ?? []
 
-  return createPortal(
-    <motion.div key="context-manager-backdrop" className="context-manager-backdrop" onMouseDown={event => {
-      if (event.target === event.currentTarget) onClose()
-    }} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: reduceMotion ? 0 : 0.2 }}>
-      <motion.div ref={dialogRef} className="context-manager" role="dialog" aria-modal="true"
-        aria-labelledby={titleId} aria-describedby={noteId} tabIndex={-1}
-        initial={reduceMotion ? false : { opacity: 0, y: 20, scale: 0.97 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }} exit={reduceMotion ? { opacity: 1 } : { opacity: 0, y: 14, scale: 0.98 }}
-        transition={dialogMotion}>
-        <header className="context-manager-header">
-          <h2 id={titleId}>Управление контекстом</h2>
-          <button type="button" onClick={onClose} aria-label="Закрыть управление контекстом">✕</button>
-        </header>
-        <div className="context-manager-body">
+  const bodyContent = (
+    <>
+      <div className="context-manager-body">
           <p id={noteId} className="context-manager-note">Изменения применяются к следующему запросу и не меняют уже запущенный ответ. Состояния ниже получены из проверки контекста на сервере, а не из активного запроса.</p>
           <p className="context-manager-note">«Инструменты» управляют только историческими вызовами и результатами, а не доступностью инструментов. «Память» управляет автоматически добавленной памятью, но не явным вызовом инструмента recall_memory.</p>
           <div className="context-manager-status" role="status" aria-live="polite">{busy ? <><span>{inspection ? 'Сохранение / обновление…' : 'Загрузка контекста…'}</span><span className="context-manager-spinner" aria-label="Загрузка" /></> : 'Проверка контекста обновлена'}
@@ -167,8 +159,37 @@ export default function ContextManager({ chatId, onClose, returnFocus }: Context
               </div>
             </section>
           </motion.div>}
+      </div>
+      {!embedded && <footer className="context-manager-footer"><span>Настройки сохраняются автоматически.</span><button type="button" onClick={onClose}>Готово</button></footer>}
+    </>
+  )
+
+  if (embedded) {
+    return (
+      <div ref={dialogRef} className="context-manager context-manager--embedded" aria-busy={busy}>
+        <div className="context-manager-status context-manager-embedded-bar">
+          <span>{busy ? 'Обновление…' : 'Настройки сохраняются автоматически'}</span>
+          <button type="button" onClick={() => window.dispatchEvent(new CustomEvent('syntee:context-detail-refresh', { detail: { chatId } }))}>К обзору →</button>
         </div>
-        <footer className="context-manager-footer"><span>Настройки сохраняются автоматически.</span><button type="button" onClick={onClose}>Готово</button>        </footer>
+        {bodyContent}
+      </div>
+    )
+  }
+
+  return createPortal(
+    <motion.div key="context-manager-backdrop" className="context-manager-backdrop" onMouseDown={event => {
+      if (event.target === event.currentTarget) onClose()
+    }} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: reduceMotion ? 0 : 0.2 }}>
+      <motion.div ref={dialogRef} className="context-manager" role="dialog" aria-modal="true"
+        aria-labelledby={titleId} aria-describedby={noteId} tabIndex={-1}
+        initial={reduceMotion ? false : { opacity: 0, y: 20, scale: 0.97 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }} exit={reduceMotion ? { opacity: 1 } : { opacity: 0, y: 14, scale: 0.98 }}
+        transition={dialogMotion}>
+        <header className="context-manager-header">
+          <h2 id={titleId}>Управление контекстом</h2>
+          <button type="button" onClick={onClose} aria-label="Закрыть управление контекстом">✕</button>
+        </header>
+        {bodyContent}
       </motion.div>
     </motion.div>, document.body
   )

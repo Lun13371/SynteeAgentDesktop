@@ -275,6 +275,8 @@ export const IPC_EVENTS = {
   /** Умное автосжатие: { chatId, active } — начало/конец фонового сжатия. */
   CHAT_SMART_COMPACT: 'chat:smart-compact',
   CONTEXT_USAGE: 'context:usage',
+  /** Обновление детальной разбивки контекста для вкладки «Контекст» правой панели. */
+  CONTEXT_DETAIL: 'context:detail',
   MEMORY_MEMORIZED: 'memory:memorized',
   AGENT_ACTION: 'agent:action',
   AGENT_PERMISSION_REQUEST: 'agent:permission:request',

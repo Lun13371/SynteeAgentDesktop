@@ -40,6 +40,7 @@ import { drainQueue, updateForegroundBusy } from './chatRunSupport'
 import { chatFeedTailAt, countPersistedTrims, createLightCleanupDivider, emitChatCompacted, persistTailToolTrimWithSnapshot } from './chatCompaction'
 import { buildContextUsagePayload } from '../../shared/contextUsage'
 import { forgetContextUsage, rememberContextUsage } from './contextUsageCache'
+import { clearContextDetailCache } from '../services/contextDetailService'
 import { getChatCost } from '../services/usageLedger'
 import { countToolCalls } from './chatContextHelpers'
 import { hydrateArchiveOriginals } from './toolOriginalIndex'
@@ -264,6 +265,7 @@ export async function runLightCompact(opts: ChatCompactOptions): Promise<ChatCom
     invalidateHistoryCache(chatId)
     clearChatLastUsage(chatId)
     forgetContextUsage(chatId)
+    clearContextDetailCache(chatId, { keepHistory: true })
 
     if (measured.settings.tokenCounterEnabled) {
       try {

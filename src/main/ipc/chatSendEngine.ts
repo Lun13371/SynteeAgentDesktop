@@ -70,6 +70,7 @@ import { getMessagesAfterLatestCompactCached } from './historyCache'
 import { buildContextHistory, countToolCalls, formatReplyQuote } from './chatContextHelpers'
 import { buildContextUsagePayload, type ContextUsageBreakdown, type ContextUsagePayload } from '../../shared/contextUsage'
 import { getLastContextUsage, rememberContextUsage } from './contextUsageCache'
+import { rememberDetailFromUsage } from '../services/contextDetailService'
 import { prepareContinuation, type Continuation } from './contextContinuity'
 import { contextBudget } from '../../core/context/contextGovernor'
 import { scheduleSmartCompact, yieldCompactSlotForSend } from './chatCompactRun'
@@ -2578,6 +2579,7 @@ async function runChatSendScoped(
             rawCacheReadTokens?: number
             rawCacheWriteTokens?: number
             calibrationBaseTokens?: number
+            detail?: import('../../shared/types/contextDetail').ContextDetailSnapshot
           }
           const usageSnapshot = {
             estimated: Number(workerUsage.estimated) || 0,
@@ -2631,7 +2633,11 @@ async function runChatSendScoped(
             ...(continuation?.prefix ? { continuity: continuation.stats } : {}),
           }
           rememberContextUsage(payload)
+          rememberDetailFromUsage({ chatId: params.chatId, detail: workerUsage.detail })
           win?.webContents.send(IPC_EVENTS.CONTEXT_USAGE, payload)
+          if (workerUsage.detail) {
+            win?.webContents.send(IPC_EVENTS.CONTEXT_DETAIL, { chatId: params.chatId, detail: workerUsage.detail })
+          }
           break
         }
 

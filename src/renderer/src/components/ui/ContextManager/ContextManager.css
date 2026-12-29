@@ -57,6 +57,28 @@
 .context-manager-source + .context-manager-source, .context-manager-file + .context-manager-file { border-top: 1px solid var(--border); }
 .context-manager-source > span:nth-child(2), .context-manager-file-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .context-manager small { display: block; font-size: 11px; color: var(--text-secondary); margin-top: 4px; line-height: 1.4; }
+.context-manager--embedded {
+  width: 100%;
+  max-height: none;
+  height: auto;
+  overflow: visible;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  background-image: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
+  font-size: 12px;
+}
+.context-manager-embedded-bar { padding: 8px 14px 0; margin: 0; font-size: 11px; }
+.context-manager-embedded-bar button {
+  border: 1px solid var(--border); background: transparent; color: var(--text-primary);
+  border-radius: 6px; padding: 3px 9px; font-size: 11px; cursor: pointer;
+}
+.context-manager-embedded-bar button:hover { background: var(--overlay-2); }
+.context-manager--embedded .context-manager-body { padding: 8px 12px 16px; overflow: visible; }
+.context-manager--embedded .context-manager-note { font-size: 11px; padding: 8px 10px; margin-bottom: 8px; }
 .context-manager-state { color: var(--text-secondary); font-size: 11px; text-align: right; flex-shrink: 0; }
 .context-manager input[type='checkbox'] { accent-color: var(--accent); flex-shrink: 0; margin: 2px 0 0; }
 .context-manager-search { display: grid; gap: 6px; color: var(--text-secondary); margin-bottom: 12px; }

@@ -6,6 +6,7 @@ import AppIcon from '../AppIcon/AppIcon'
 import ContextManager from '../ContextManager/ContextManager'
 import { chatColumnRight } from '../../../utils/popupAnchor'
 import { useSettingsStore } from '../../../store/settings.store'
+import { openContextInspector } from '../../../utils/contextInspectorActions'
 import {
   CONTEXT_PROFILE_HINTS,
   CONTEXT_PROFILE_LABELS,
@@ -645,21 +646,37 @@ export default function ContextRing({
                             {compactSuggestion.label}
                           </button>
                         ))}
-                        {chatId && (
-                          <button
-                            type="button"
-                            className="context-manager-launch ctx-act-btn ctx-act-btn--manage"
-                            onClick={() => {
-                              setPanelOpen(false)
-                              setManagerChatId(chatId)
-                            }}
-                            title="Управлять контекстом: история, архив инструментов, файлы"
-                          >
-                            Управление
-                          </button>
-                        )}
-                      </div>
+                    {chatId && (
+                      <button
+                        type="button"
+                        className="context-manager-launch ctx-act-btn ctx-act-btn--manage"
+                        onClick={() => {
+                          setPanelOpen(false)
+                          setManagerChatId(chatId)
+                        }}
+                        title="Управлять контекстом: история, архив инструментов, файлы"
+                      >
+                        Управление
+                      </button>
                     )}
+                  </div>
+                )}
+
+                {chatId && (
+                  <button
+                    type="button"
+                    className="ctx-detail-launch"
+                    onClick={() => {
+                      setPanelOpen(false)
+                      openContextInspector()
+                    }}
+                    title="Открыть полный анализ контекста во вкладке правой панели"
+                  >
+                    <AppIcon name="chart" size="xs" tone="muted" />
+                    <span>Подробный анализ</span>
+                    <AppIcon name="chevronRight" size="xs" tone="muted" />
+                  </button>
+                )}
 
                     {compactActive && (
                       // Реальный этап операции, а не выдуманный процент.

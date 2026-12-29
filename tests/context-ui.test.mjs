@@ -170,6 +170,7 @@ test('ContextRing показывает профиль, активный бюдж
     '../AppIcon/AppIcon': { default: () => null, __esModule: true },
     '../ContextManager/ContextManager': { default: () => null, __esModule: true },
     '../../../utils/popupAnchor': {},
+    '../../../utils/contextInspectorActions': { openContextInspector: () => {} },
     '../../../utils/compactThresholds': {
       CONTEXT_PROFILE_LABELS: thresholds.CONTEXT_PROFILE_LABELS,
       CONTEXT_PROFILE_HINTS: thresholds.CONTEXT_PROFILE_HINTS,
@@ -252,6 +253,7 @@ function renderRingWithContinuity(infoContinuity, extraStates = []) {
     '../AppIcon/AppIcon': { default: () => null, __esModule: true },
     '../ContextManager/ContextManager': { default: () => null, __esModule: true },
     '../../../utils/popupAnchor': {},
+    '../../../utils/contextInspectorActions': { openContextInspector: () => {} },
     '../../../utils/compactThresholds': {
       CONTEXT_PROFILE_LABELS: thresholds.CONTEXT_PROFILE_LABELS,
       CONTEXT_PROFILE_HINTS: thresholds.CONTEXT_PROFILE_HINTS,

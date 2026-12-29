@@ -981,6 +981,14 @@ const synteeAPI = {
     // Последний замер контекста этого чата (real или estimate) или null.
     getLast: (chatId: string) =>
       ipcRenderer.invoke('context:getLast', chatId) as Promise<import('../shared/contextUsage').ContextUsagePayload | null>,
+    // Детальная разбивка для вкладки «Контекст» правой панели.
+    getDetail: (chatId: string, mode?: 'last' | 'next') =>
+      ipcRenderer.invoke('context:getDetail', chatId, mode) as Promise<import('../shared/types/contextDetail').ContextDetailSnapshot>,
+    onDetail: (cb: (data: { chatId: string; detail: import('../shared/types/contextDetail').ContextDetailSnapshot }) => void) => {
+      const handler = (_: unknown, data: { chatId: string; detail: import('../shared/types/contextDetail').ContextDetailSnapshot }) => cb(data)
+      ipcRenderer.on('context:detail', handler)
+      return () => { ipcRenderer.removeListener('context:detail', handler) }
+    },
   },
 
   models: {

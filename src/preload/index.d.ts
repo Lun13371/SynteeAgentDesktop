@@ -864,6 +864,8 @@ declare const synteeAPI: {
             done: boolean;
         }>;
         getLast: (chatId: string) => Promise<import("../shared/contextUsage").ContextUsagePayload | null>;
+        getDetail: (chatId: string, mode?: 'last' | 'next') => Promise<import("../shared/types/contextDetail").ContextDetailSnapshot>;
+        onDetail: (cb: (data: { chatId: string; detail: import("../shared/types/contextDetail").ContextDetailSnapshot }) => void) => () => void;
     };
     models: {
         getAll: () => Promise<any>;

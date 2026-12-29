@@ -22,6 +22,7 @@ import { setAIUsageSink, setDefaultAIUsageContext } from '../../core/ai/requestU
 import { initModelCatalog } from '../../core/tokens/modelCatalog'
 import { setGatewayModelsCache } from '../../core/tokens/gatewayModelsCache'
 import { getToolSchemas } from '../../core/tools/index'
+import { rescaleContextDetail } from '../../core/tokens/contextDetail'
 import { requestBrowserOperation } from '../../core/agent/browserWorkerBroker'
 import { requestMcpTool } from '../../core/mcp/mcpWorkerBroker'
 import { requestMainReply } from './requestMainReply'
@@ -376,6 +377,7 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
     requestEstimate = info
     emitContextUsage({ estimated: info.promptTokens, limit: measureWindow(info), breakdown: info.breakdown }, 'estimate', {
       scope: 'request', calibrationBaseTokens: info.calibrationBaseTokens, modelId: info.modelId, providerId: info.providerId,
+      detail: info.detail ? rescaleContextDetail(info.detail, { promptTokens: info.promptTokens, limit: measureWindow(info) }) : undefined,
     })
   }
 
@@ -924,6 +926,10 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
               scope: 'request',
               pricing: getModelPriceInfo(providerId ?? '', modelId ?? ''),
               estimatedCostCents: estimateCost(promptTokens, completionTokens, providerId ?? '', modelId ?? ''),
+              detail: measured?.detail ? rescaleContextDetail(measured.detail, {
+                promptTokens, limit: measureWindow(measured), cacheReadTokens, cacheWriteTokens,
+                lastRequestCostCents: estimateCost(promptTokens, completionTokens, providerId ?? '', modelId ?? ''),
+              }) : undefined,
               providerId,
               modelId,
               // Сырые накопленные токены turn'а — main аккумулирует их в
@@ -1389,6 +1395,10 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
             const snapshot = buildSnapshotFromReal(u, measureWindow(measured), measured?.breakdown)
             emitContextUsage(snapshot, 'real', {
               scope: 'request',
+              detail: measured?.detail ? rescaleContextDetail(measured.detail, {
+                promptTokens: u.promptTokens, limit: measureWindow(measured), cacheReadTokens: u.cacheReadTokens, cacheWriteTokens: u.cacheWriteTokens,
+                lastRequestCostCents: estimateCost(u.promptTokens, u.completionTokens, providerId ?? '', modelId ?? ''),
+              }) : undefined,
               pricing: getModelPriceInfo(providerId ?? '', modelId ?? ''),
               estimatedCostCents: estimateCost(u.promptTokens, u.completionTokens, providerId ?? '', modelId ?? ''),
               providerId,

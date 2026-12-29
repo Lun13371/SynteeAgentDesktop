@@ -57,6 +57,7 @@ import { parseCompactArgs } from '../../shared/slashCommands'
 import { countToolCalls } from './chatContextHelpers'
 import { buildContextUsagePayload } from '../../shared/contextUsage'
 import { forgetContextUsage, rememberContextUsage } from './contextUsageCache'
+import { clearContextDetailCache } from '../services/contextDetailService'
 import { slimMessagesForUI } from './slimMessages'
 import { activeRuns, activeRunMeta, chatQueues, emitRunStatus } from './chatShared'
 import { drainQueue, updateForegroundBusy } from './chatRunSupport'
@@ -384,6 +385,7 @@ export async function runChatCompact(opts: ChatCompactOptions): Promise<ChatComp
     // из устаревшего promptTokens (до-сжатия).
     clearChatLastUsage(chatId)
     forgetContextUsage(chatId)
+    clearContextDetailCache(chatId, { keepHistory: true })
     if (ctxSettings.tokenCounterEnabled) {
       try {
         const sysPrompt = await getSystemPrompt(store, chatId)

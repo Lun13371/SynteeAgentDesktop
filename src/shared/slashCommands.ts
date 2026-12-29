@@ -300,6 +300,14 @@ User focus (optional): ${args || '(none — cover everything)'}
     systemPrompt: () => '',
   },
   {
+    name: 'context',
+    label: '/context',
+    description: 'Открыть инспектор контекста в правой панели',
+    icon: 'gauge',
+    source: 'builtin',
+    systemPrompt: () => '',
+  },
+  {
     name: 'compact',
     label: '/compact',
     description: 'Сжать контекст чата',

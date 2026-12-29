@@ -63,6 +63,7 @@ import { DEFAULT_AGENT_SETTINGS } from '../../shared/types'
 import { countToolCalls } from './chatContextHelpers'
 import { buildContextUsagePayload } from '../../shared/contextUsage'
 import { forgetContextUsage, getLastContextUsage, rememberContextUsage } from './contextUsageCache'
+import { getContextDetail, clearContextDetailCache } from '../services/contextDetailService'
 import { slimMessagesForUI } from './slimMessages'
 import { getMessagesCached, getMessagesAfterLatestCompactCached, recoverStreamingBuffersForChat } from './historyCache'
 import {
@@ -309,6 +310,7 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
     invalidateHistoryCache(chatId)
     clearChatLastUsage(chatId)
     forgetContextUsage(chatId)
+    clearContextDetailCache(chatId, { keepHistory: true })
     return result
   })
   ipcMain.handle('context:setMessageHidden', (_, chatId: string, messageId: string, hidden: boolean) => {
@@ -316,6 +318,7 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
     invalidateHistoryCache(chatId)
     clearChatLastUsage(chatId)
     forgetContextUsage(chatId)
+    clearContextDetailCache(chatId, { keepHistory: true })
     return result
   })
   ipcMain.handle('context:setMessagePinned', (_, chatId: string, messageId: string, pinned: boolean) => {
@@ -323,8 +326,14 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
     invalidateHistoryCache(chatId)
     clearChatLastUsage(chatId)
     forgetContextUsage(chatId)
+    clearContextDetailCache(chatId, { keepHistory: true })
     return result
   })
+  // Детальная разбивка для вкладки «Контекст» правой панели.
+  // mode='last' — последний реально отправленный запрос (real от API, если есть),
+  // mode='next' — честный прогноз следующего запроса по текущему состоянию БД.
+  ipcMain.handle('context:getDetail', (_, chatId: string, mode?: 'last' | 'next') =>
+    getContextDetail(store, chatId, mode === 'next' ? 'next' : 'last'))
   ipcMain.handle('context:inspect', async (_, chatId: string): Promise<ContextInspection> => {
     assertContextChat(chatId)
     const preferences = getContextPreferences(chatId)
