@@ -647,6 +647,8 @@ declare const synteeAPI: {
         compact: (chatId: string, args?: string) => Promise<any>;
         compactSuggested: (chatId: string) => Promise<any>;
         compactPreview: (chatId: string) => Promise<any>;
+        smartReview: (chatId: string) => Promise<import("../shared/compactPreview").SmartStatus | undefined>;
+        onSmartReview: (cb: (chatId: string, value: import("../shared/compactPreview").SmartStatus) => void) => () => void;
         compactCancel: (chatId: string) => Promise<any>;
         compactCanRestore: (chatId: string, dividerMessageId: string) => Promise<boolean>;
         compactRestore: (chatId: string, dividerMessageId?: string) => Promise<any>;

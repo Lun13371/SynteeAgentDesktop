@@ -701,6 +701,12 @@ const synteeAPI = {
     // токенов, разбивка по видам и итог последней очистки. Кнопка кольца
     // показывает по нему подпись и статус «Инструменты очищены».
     compactPreview: (chatId: string) => ipcRenderer.invoke('chat:compactPreview', chatId),
+    smartReview: (chatId: string) => ipcRenderer.invoke('chat:smart-review', chatId) as Promise<import('../shared/compactPreview').SmartStatus | undefined>,
+    onSmartReview: (cb: (chatId: string, value: import('../shared/compactPreview').SmartStatus) => void) => {
+      const listener = (_: unknown, id: string, value: import('../shared/compactPreview').SmartStatus) => cb(id, value)
+      ipcRenderer.on('chat:smart-review', listener)
+      return () => { ipcRenderer.removeListener('chat:smart-review', listener) }
+    },
     // Отмена идущего сжатия (Stop, карточка-напоминание, индикатор). Прерывает
     // LLM-стрим резюме БЕЗ применения частичного результата (summary/divider не
     // пишутся). Возвращает { cancelled, runId?, reason? }: reason='saving' —

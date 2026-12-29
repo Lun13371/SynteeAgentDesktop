@@ -120,6 +120,33 @@ const GOOD_SUMMARY = [
   '—',
 ].join('\n')
 const SUMMARY = GOOD_SUMMARY
+
+test('автопроверка сохраняет мега-ход без потери данных и не запрашивает AI', async () => {
+  const history = [...u('текущая задача'), ...aAgent('работаю', 20, 6000)]
+  let calls = 0
+  const result = await smart(history, { ...SETTINGS, smartReview: { keepFrom: 0, reason: 'current-task' } }, async () => { calls++; return SUMMARY })
+  assert.equal(result.skipReason, 'current-task')
+  assert.equal(calls, 0)
+  assert.equal(result.messages, history)
+})
+
+test('частичное автосжатие сохраняет связанные обмены сверх бюджета, проверяет итоговые секции', async () => {
+  const old = [...u('old'), ...aText('answer '.repeat(24000))]
+  const live = [...u('связанный вопрос'), ...aAgent('done', 12, 4000), ...u('продолжай'), ...aText('итог')]
+  const history = [...old, ...live]
+  const settings = { ...SETTINGS, smartReview: { keepFrom: old.length, reason: 'active-files' } }
+  const result = await smart(history, settings, async () => SUMMARY)
+  assert.equal(result.compressed, true)
+  assert.equal(result.trimmedToolResults, 0)
+  assert.equal(result.messages.length, live.length)
+  result.messages.forEach((m, i) => assert.equal(m, live[i]))
+  const rejected = await smart(history, settings, async () => SUMMARY.replace('## In Progress', '## More'))
+  assert.equal(rejected.skipReason, 'summary-low-quality')
+  assert.equal(rejected.messages, history)
+  const withAnchor = [{ ...history[0], content: 'Учти src/project/config.ts' }, ...history.slice(1)]
+  const missingPath = await smart(withAnchor, settings, async () => SUMMARY)
+  assert.equal(missingPath.skipReason, 'summary-low-quality')
+})
 const smart = (messages, settings, summaryFn, prevSummary) =>
   applyRollingWindowAsync(messages, settings ?? SETTINGS, summaryFn, prevSummary, true, 'smart')
 

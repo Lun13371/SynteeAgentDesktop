@@ -1,4 +1,5 @@
-import { contextBudget, decideCleanup } from './contextGovernor'
+import { contextBudget, decideCleanup, smartCheckpoint } from './contextGovernor'
+import { protectSmartTools, reviewSmartHistory, type SmartReview } from './smartReview'
 import { archiveTool, archiveToolOriginal, prepareSegments } from './contextSegments'
 import { budgetToolBatch } from './toolOutputBudget'
 import {
@@ -39,10 +40,44 @@ export class ActiveContext {
   private preparing = false
   private previousFailures = new Map<string, { sample: string; count: number }>()
   private lastPreparation = 0
+  private lastUser?: AgentMessage
   private recentReadKeys: string[] = []
+  private checkpoint = ''
+  private review?: SmartReview
 
+  /** Called only between complete rounds, never during provider streaming. */
+  reviewRound(round: Round, plan: string): SmartReview | undefined {
+    const { limit, estimated } = round.snapshot
+    const budget = this.budget(limit)
+    if (!this.settings.smartAutoCompact || this.settings.compactRelevance === false || this.settings.contextShadow
+      || estimated < budget.light || estimated >= budget.hard) {
+      if (this.review) this.prepared = undefined
+      this.checkpoint = ''
+      this.review = undefined
+      return
+    }
+    const { reached } = smartCheckpoint(estimated, budget)
+    const taskIndex = this.taskStart ? Math.max(0, round.messages.indexOf(this.taskStart)) : undefined
+    const key = [round.key, limit, reached, plan, taskIndex].join(':')
+    let latest = round.messages.length - 1
+    while (latest > 0 && round.messages[latest].role !== 'user') latest--
+    if (this.checkpoint === key && this.review && round.messages[latest] === this.lastUser) return
+    this.checkpoint = key
+    // Vision messages can contain image parts. Never stringify image payloads.
+    const history = round.messages.map(m => typeof m.content === 'string' ? m : {
+      ...m, content: m.content.filter(p => p.type === 'text').map(p => p.text).join('\n'),
+    }) as ChatMessage[]
+    this.review = reviewSmartHistory(history, plan, taskIndex)
+    this.lastUser = round.messages[latest]
+    this.prepared = undefined
+    return reached ? this.review : undefined
+  }
 
-  constructor(private settings: ContextSettings, private janitor: Janitor) {}
+  scanView(messages: ChatMessage[]): ChatMessage[] {
+    return this.review ? protectSmartTools(messages, this.review) : messages
+  }
+
+  constructor(private settings: ContextSettings, private janitor: Janitor, private taskStart?: AgentMessage) {}
 
   observe(key: string, cacheRead?: number, cacheWrite?: number): void {
     this.last = { key, cacheRead, cacheWrite }
@@ -67,10 +102,12 @@ export class ActiveContext {
     this.lastPreparation = estimated
     this.preparing = true
     const source = round.messages.slice()
+    const review = this.review
     const target = Math.max(0, budget.target - (round.snapshot.breakdown.tools || 0))
     setImmediate(() => {
       try {
-        const plan = prepareSegments(source as ChatMessage[], target, this.janitor)
+        if (review !== this.review) return
+        const plan = prepareSegments(source as ChatMessage[], target, this.janitor, review?.keepFrom)
         this.prepared = { source, key: round.key, target, plan }
       } catch { log('[context] background preparation skipped') }
       finally { this.preparing = false }
@@ -108,12 +145,12 @@ export class ActiveContext {
     const { snapshot, messages, key } = round
     const { estimated, limit } = snapshot
     const budget = this.budget(limit)
-    if (estimated < budget.light) return false
+    if (estimated < budget.light || this.review?.keepFrom === 0) return false
     const target = Math.max(0, budget.target - (snapshot.breakdown.tools || 0))
     const ready = this.prepared
     const reusable = ready && ready.key === key && ready.target === target && ready.source.every((m, i) => m === messages[i])
     if (!reusable && estimated < budget.auto) return false
-    const plan = reusable ? ready.plan : prepareSegments(messages as ChatMessage[], target, this.janitor)
+    const plan = reusable ? ready.plan : prepareSegments(messages as ChatMessage[], target, this.janitor, this.review?.keepFrom)
     if (!this.allow(round, plan.saved, plan.firstIndex, floor, 'segments')) return false
     this.prepared = undefined
     this.lastPreparation = 0

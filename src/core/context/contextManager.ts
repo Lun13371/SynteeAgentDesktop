@@ -15,7 +15,7 @@ import { estimateMessagesTokensAsync } from '../tokens/usageTracker'
 import { getCatalogModel } from '../tokens/modelCatalog'
 import {
   carryOverUserConstraints, checkSummaryQuality, clipPreservingEdges, fitSummaryToBudgetAsync,
-  summaryBudgetTokens,
+  summaryBudgetTokens, extractSummaryAnchors,
 } from './summaryQuality'
 import { contextBudget, normalizeContextProfile, type ContextProfile } from './contextGovernor'
 
@@ -240,6 +240,9 @@ export interface ChatMessage {
   janitorCollapsed?: boolean
   /** Failed, visual or diff results must retain their exact contents. */
   janitorProtected?: boolean
+  contextPinned?: boolean
+  /** Transient scan flag: allow proven deduplication but not lossy summaries. */
+  smartKeepExact?: boolean
   /** Результат усечён ТОЛЬКО в AI-копии истории (per-tool потолок как в ране).
    *  В БД лежит полный оригинал, поэтому персист такой view-усечённый текст
    *  обратно в tool_steps писать нельзя. */
@@ -825,8 +828,6 @@ const SMART_SUMMARY_MAX_MIDDLE_RATIO = 0.9
 const SMART_IMPLAUSIBLE_MIN_MIDDLE = 1000
 /** Реальный выигрыш: после сжатия должно остаться < 90% исходного объёма. */
 const SMART_MIN_GAIN_RATIO = 0.9
-/** Tool-вывод длиннее этого в middle считается «старым и тяжёлым». */
-const SMART_STALE_TOOL_CHARS = 600
 /**
  * Повторным чтением считается только содержательный tool-результат: короткие
  * `ok` / `[exit: 0]` от разных вызовов совпадают постоянно и раньше поднимали
@@ -910,11 +911,7 @@ async function selectSmartTailStart(segments: ChatMessage[][], budgetTokens: num
 /**
  * Оценка пользы сжатия для smart-режима (relevance-гейт).
  *
- * Сигналы устаревания взвешены: тяжёлый tool-вывод (сотни строк лога или
- * исходника, прочитанного один раз) — самый сильный признак того, что в
- * middle лежит уже не нужное. Повторные чтения и закрытые ходы — слабее.
- * Раньше все три складывались как равные, и любой завершённый обмен включал
- * «низкую планку» — строгая ветка не достигалась почти никогда.
+ * Используем проекции, точные повторы и завершённые обмены.
  */
 async function assessSmartCompact(
   segments: ChatMessage[][],
@@ -939,12 +936,13 @@ async function assessSmartCompact(
   for (const m of middleMessages) {
     if (m.role !== 'tool') continue
     const content = typeof m.content === 'string' ? m.content : ''
-    if (content.length > SMART_STALE_TOOL_CHARS) staleToolOutputs++
+    if (m.janitorProtected || m.imagePaths?.length || m.viewTruncated) continue
+    if (m.janitorCollapsed) staleToolOutputs++
     // Повторным чтением считаем только содержательный результат. Короткие
     // `ok` / `[exit: 0]` от разных команд совпадают постоянно — раньше они
     // поднимали stale-сигнал и снижали планку «есть ли польза».
     if (content.length < SMART_REPEAT_MIN_CHARS) continue
-    const key = `${m.name ?? 'tool'}|${content.slice(0, 120)}`
+    const key = `${m.name ?? 'tool'}|${content}`
     if (seen.has(key)) repeatedReads++
     else seen.add(key)
   }
@@ -1102,10 +1100,15 @@ async function generateCheckedSummary(
   return { skipReason: 'summary-low-quality', attempts: 2 }
 }
 
+interface AutoReviewSettings {
+  /** First protected raw message. Automatic reviews never trim the live task. */
+  smartReview?: import('./smartReview').SmartReview
+}
+
 /** Smart-компакция. Вызывается только при compactMode==='smart'. */
 async function applySmartCompaction(
   messages: ChatMessage[],
-  settings: Pick<ContextSettings, 'contextLimitTokens'> & Partial<Pick<ContextSettings,
+  settings: AutoReviewSettings & Pick<ContextSettings, 'contextLimitTokens'> & Partial<Pick<ContextSettings,
     'compactRelevance' | 'contextProfile' | 'contextShadow' | 'compactAutoTokens' | 'compactRecommendTokens'
   >>,
   segments: ChatMessage[][],
@@ -1120,7 +1123,13 @@ async function applySmartCompaction(
   // Бюджет свежего хвоста — из единого бюджета профиля (contextShadow
   // сохраняет прежний 10% окна, min 3000). На 1M balanced это 50k.
   const tailBudget = contextBudget(limitTokens, settings).tail
-  const tailStart = await selectSmartTailStart(segments, tailBudget)
+  let tailStart = await selectSmartTailStart(segments, tailBudget)
+  if (settings.smartReview) {
+    const firstProtected = messages[settings.smartReview.keepFrom]
+    const boundary = segments.findIndex(seg => seg.includes(firstProtected))
+    if (boundary <= 0) return skip(settings.smartReview.reason)
+    tailStart = Math.min(tailStart, boundary)
+  }
 
   // ── Мега-ход (P2) ────────────────────────────────────────────────────────
   // Весь живой контекст — ОДИН агентский ход (сотня вызовов инструментов).
@@ -1166,7 +1175,9 @@ async function applySmartCompaction(
 
   // Хвост тяжелее бюджета (например, последний обмен — мега-ход, а до него
   // была история): ужимаем старые tool-результаты хвоста, свежие — дословно.
-  const tailTrim = await trimTailToolResults(tailMessages, tailBudget)
+  const tailTrim = settings.smartReview
+    ? { messages: tailMessages, trimmed: 0 }
+    : await trimTailToolResults(tailMessages, tailBudget)
   const tailOut = tailTrim.messages
   const trimmedToolResults = tailTrim.trimmed
 
@@ -1194,6 +1205,17 @@ async function applySmartCompaction(
   const budget = summaryBudgetTokens(middleTokens)
   const fitted = await fitSummaryToBudgetAsync(summaryContent, budget)
   summaryContent = fitted.text
+  if (settings.smartReview) {
+    // Check what is actually going to disk, not just the pre-budget draft.
+    const report = checkSummaryQuality(summaryContent, prevSummary)
+    const anchors = extractSummaryAnchors(middleMessages.filter(m => m.role === 'user' && !m.synthesizedContent)
+      .map(m => m.content).join('\n')).slice(-12)
+    const retained = summaryContent.toLowerCase()
+    if (!report.ok || report.missingFacts.length || anchors.some(a => !retained.includes(a.toLowerCase()))
+      || report.missingSections.some(section => ['active task', 'remaining work', 'in progress'].includes(section))) {
+      return skip('summary-low-quality')
+    }
+  }
   // Вес резюме — тем же токенизатором, что и middle/tail. Раньше здесь было
   // `length / 4`: для кириллицы и JSON реальный BPE даёт ~2–2.5 символа на
   // токен, т.е. вес резюме занижался вдвое и гейты «неправдоподобно»/«нет
@@ -1220,7 +1242,7 @@ async function applySmartCompaction(
 
 export async function applyRollingWindowAsync(
   messages: ChatMessage[],
-  settings: Pick<ContextSettings, 'rollingKeepFirst' | 'rollingKeepLast' | 'rollingTriggerPct' | 'contextLimitTokens'>
+  settings: AutoReviewSettings & Pick<ContextSettings, 'rollingKeepFirst' | 'rollingKeepLast' | 'rollingTriggerPct' | 'contextLimitTokens'>
     & Partial<Pick<ContextSettings,
       'compactRelevance' | 'contextProfile' | 'contextShadow' | 'compactAutoTokens' | 'compactRecommendTokens'
     >>,

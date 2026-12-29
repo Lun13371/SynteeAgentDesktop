@@ -295,6 +295,7 @@ export function prepareSegments(
   messages: ChatMessage[],
   targetTokens: number,
   janitor: Janitor,
+  keepFrom = Infinity,
 ): { messages: ChatMessage[]; saved: number; firstIndex: number; commit: () => boolean } {
   if (!Array.isArray(messages) || messages.length === 0 || !janitor || typeof janitor !== 'object') return noopResult(messages)
   if (!janitorIsActive(janitor)) return noopResult(messages)
@@ -304,7 +305,7 @@ export function prepareSegments(
   const total = estimateMessagesTokens(messages)
   if (total <= budget) return noopResult(messages)
 
-  const boundary = computeTailBoundary(messages, tailStepsOf(janitor))
+  const boundary = Math.min(keepFrom, computeTailBoundary(messages, tailStepsOf(janitor)))
   if (boundary <= 0) return noopResult(messages)
 
   const batches = collectCompletedBatches(messages)

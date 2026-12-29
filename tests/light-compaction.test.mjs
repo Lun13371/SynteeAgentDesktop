@@ -217,7 +217,7 @@ test('main: лёгкая очистка персистится (tool_steps + а�
   const light = read('src/main/ipc/chatCompactLight.ts')
   assert.match(light, /export async function runLightCompact\(/)
   assert.match(light, /const slot = acquireCompactSlot\(chatId, trigger\)/)
-  assert.match(light, /const cleanup = runLightToolCleanup\(measured\.rawHistory, assistants, \{/)
+  assert.match(light, /const cleanup = runLightToolCleanup\(opts\.scan \?\? measured\.rawHistory, assistants, \{/)
   // Никакого суммаризатора: ни AIClient, ни summaryFn, ни buildSummaryPrompt.
   assert.doesNotMatch(light, /AIClient/)
   assert.doesNotMatch(light, /summaryFn/)
@@ -246,7 +246,7 @@ test('main: /compact light делегируется до захвата слот
   const slotIdx = run.indexOf('const slot = acquireCompactSlot(chatId, trigger)')
   assert.ok(delegateIdx > 0 && slotIdx > delegateIdx, 'light обрабатывается до захвата слота')
   assert.match(run, /const \{ lightAt, autoAt \} = getCompactThresholds/)
-  assert.match(run, /const light = await runLightCompact\(\{\s*store, chatId, win, trigger: 'auto', measured,/)
+  assert.match(run, /light = await runLightCompact\(\{\s*store, chatId, win, trigger: 'auto', measured,/)
   // Фоновая очистка стартует только при заметной экономии относительно объёма.
   assert.match(run, /const minSavingsTokens = adaptiveFloor/)
   assert.match(run, /decideCleanup\(\{/)

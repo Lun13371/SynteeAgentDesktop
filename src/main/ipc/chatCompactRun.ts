@@ -67,7 +67,10 @@ import {
 } from './chatCompaction'
 import { getSystemPrompt } from './chatSystemPrompt'
 import { adaptiveMinSavingsTokens, previewLightToolCleanup } from '../../core/context/lightCompaction'
-import { decideCleanup, contextBudget } from '../../core/context/contextGovernor'
+import { decideCleanup, contextBudget, smartCheckpoint } from '../../core/context/contextGovernor'
+import { protectSmartTools, reviewSmartHistory } from '../../core/context/smartReview'
+import type { SmartStatus } from '../../shared/compactPreview'
+import { onHistoryInvalidated } from './historyCache'
 import { estimateMessagesTokens, getModelPriceInfo } from '../../core/tokens/usageTracker'
 import { getLastChatCacheUsage } from '../services/usageLedger'
 import { recoveryCostTokens } from './contextContinuity'
@@ -132,6 +135,8 @@ export async function runChatCompact(opts: ChatCompactOptions): Promise<ChatComp
 
   // Итог операции для терминального run-статуса в finally (done/cancelled/error).
   let compactOutcome: 'done' | 'cancelled' | 'error' = 'done'
+  let stale = false
+  const unsubscribe = isAuto ? onHistoryInvalidated(id => { if (id === chatId) stale = true }) : undefined
   let op: ReturnType<typeof createCompactOperation> | null = null
 
   try {
@@ -169,7 +174,12 @@ export async function runChatCompact(opts: ChatCompactOptions): Promise<ChatComp
     try { storedSummary = getChatSummary(chatId) } catch { /* ok */ }
 
     const realContextWindow = measured.contextWindow
-    const rollingSettings = { ...ctxSettings, contextLimitTokens: realContextWindow }
+    const smartReview = isAuto && ctxSettings.compactRelevance !== false && !ctxSettings.contextShadow
+      ? reviewSmartHistory(measured.rawHistory) : undefined
+    const rollingSettings = { ...ctxSettings, contextLimitTokens: realContextWindow, smartReview }
+    if (isAuto && measured.tokens < getCompactThresholds(realContextWindow, measured.settings).autoAt) {
+      return { skipped: true, skipReason: 'below-threshold' }
+    }
     const calibration = calibrationKey(measured.providerId, measured.modelId)
     const tokensBefore = measured.tokens
     operation.tokensBefore = tokensBefore
@@ -264,6 +274,12 @@ export async function runChatCompact(opts: ChatCompactOptions): Promise<ChatComp
     const nextSummaryTokens = result.summaryContent ? estimateTokens(result.summaryContent) : 0
     const tokensAfter = Math.max(0, afterBase.estimated + nextSummaryTokens - prevSummaryTokens)
 
+    if (isAuto) {
+      if (stale || !getContextSettings(readContextStore(store)).smartAutoCompact) {
+        return { skipped: true, skipReason: 'stale-review' }
+      }
+      if (tokensAfter >= tokensBefore) return { skipped: true, skipReason: 'no-real-gain' }
+    }
     if (!result.summaryContent && result.trimmedToolResults === 0) {
       // compressed=true без резюме и без трима — противоречивый результат;
       // коммитить divider, который ничего не сжал, нельзя.
@@ -446,6 +462,7 @@ export async function runChatCompact(opts: ChatCompactOptions): Promise<ChatComp
     compactOutcome = 'error'
     return { error: `Ошибка сжатия контекста: ${(e as Error).message}`, runId: op?.runId }
   } finally {
+    unsubscribe?.()
     if (op) {
       // Освобождает слот только владелец операции (сверка runId).
       releaseCompactSlot(chatId, op.runId)
@@ -571,7 +588,73 @@ function createSummaryFn(ctx: {
 const SMART_COMPACT_DELAY_MS = 1500
 
 /** Чаты, для которых автосжатие уже запланировано (защита от дублей). */
-const scheduled = new Set<string>()
+const scheduled = new Map<string, ReturnType<typeof setTimeout>>()
+const checking = new Set<string>()
+const statuses = new Map<string, SmartStatus>()
+const PENDING_KEY = 'pendingSmartReviews'
+
+export function recordSmartStatus(chatId: string, status: SmartStatus, win: BrowserWindow | null): void {
+  statuses.delete(chatId)
+  statuses.set(chatId, status)
+  if (statuses.size > 200) statuses.delete(statuses.keys().next().value!)
+  try {
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send('chat:smart-review', chatId, status)
+    }
+  } catch (e) { log('[chat:compact] status delivery failed: %s', (e as Error).message) }
+}
+
+export function lastSmartStatus(chatId: string): SmartStatus | undefined {
+  return statuses.get(chatId)
+}
+
+function pendingReviews(store: Store): string[] {
+  const ids = store.get(PENDING_KEY)
+  return Array.isArray(ids) ? ids.filter(id => typeof id === 'string' && id && !id.startsWith('sidechat:')) : []
+}
+
+// Only persist IDs of unfinished idle reviews, never history, prompts or results.
+function markPending(store: Store, chatId: string, pending: boolean): void {
+  try {
+    const ids = new Set(pendingReviews(store))
+    if (pending === ids.has(chatId)) return
+    if (pending) ids.add(chatId)
+    else ids.delete(chatId)
+    store.set(PENDING_KEY, [...ids])
+  } catch (e) { log('[chat:compact] pending state failed: %s', (e as Error).message) }
+}
+
+export function resumeSmartReviews(store: Store, getWindow: () => BrowserWindow | null): void {
+  for (const id of pendingReviews(store)) queueReview(store, id, getWindow, 5000)
+}
+
+function busy(chatId: string): boolean {
+  return activeRuns.has(chatId) || activeRunMeta.has(chatId) || compactRuns.has(chatId)
+    || (chatQueues.get(chatId)?.length ?? 0) > 0
+}
+
+function queueReview(store: Store, chatId: string, getWindow: () => BrowserWindow | null, delay: number): void {
+  if (scheduled.has(chatId)) return
+  const timer = setTimeout(async () => {
+    scheduled.delete(chatId)
+    if (checking.has(chatId) || busy(chatId)) {
+      queueReview(store, chatId, getWindow, 5000)
+      return
+    }
+    checking.add(chatId)
+    try {
+      const retry = await runSmartCompactIfDue(store, chatId, getWindow())
+      if (retry && pendingReviews(store).includes(chatId)) queueReview(store, chatId, getWindow, 5000)
+    } catch (e) {
+      log('[chat:compact] scheduling failed chatId=%s: %s', chatId, (e as Error).message)
+    } finally {
+      checking.delete(chatId)
+      if (!scheduled.has(chatId)) markPending(store, chatId, false)
+    }
+  }, delay)
+  scheduled.set(chatId, timer)
+  timer.unref?.()
+}
 
 /**
  * Пауза после бесполезного автосжатия: если резюме не дало выигрыша (или
@@ -596,8 +679,13 @@ const smartSkips = new Map<string, SmartSkipState>()
 
 /** Тестовая/диагностическая очистка состояния фонового сжатия. */
 export function resetSmartCompactState(chatId?: string): void {
-  if (chatId) { scheduled.delete(chatId); smartSkips.delete(chatId) }
-  else { scheduled.clear(); smartSkips.clear() }
+  for (const [id, timer] of scheduled) {
+    if (chatId && id !== chatId) continue
+    clearTimeout(timer)
+    scheduled.delete(id)
+  }
+  if (chatId) { smartSkips.delete(chatId); statuses.delete(chatId) }
+  else { smartSkips.clear(); statuses.clear() }
 }
 
 /**
@@ -613,15 +701,14 @@ export function scheduleSmartCompact(
   opts: { incognito?: boolean; finishReason?: 'done' | 'stopped' | 'error' },
 ): void {
   if (opts.incognito || chatId.startsWith('sidechat:')) return
-  if (opts.finishReason && opts.finishReason !== 'done') return
-  if (scheduled.has(chatId)) return
-  scheduled.add(chatId)
-  const timer = setTimeout(() => {
-    scheduled.delete(chatId)
-    void runSmartCompactIfDue(store, chatId, win)
-  }, SMART_COMPACT_DELAY_MS)
-  // Не держим процесс живым из-за таймера.
-  ;(timer as unknown as { unref?: () => void }).unref?.()
+  if (opts.finishReason && opts.finishReason !== 'done') {
+    resetSmartCompactState(chatId)
+    markPending(store, chatId, false)
+    return
+  }
+  if (!getContextSettings(readContextStore(store)).smartAutoCompact) return
+  markPending(store, chatId, true)
+  queueReview(store, chatId, () => win, SMART_COMPACT_DELAY_MS)
 }
 
 /**
@@ -633,17 +720,17 @@ export function scheduleSmartCompact(
  *   autoAt  → полная smart-компакция (AI-резюме старой истории) — только если
  *             после очистки контекст всё ещё выше autoAt.
  *
- * Так на 1M-окне резюме больше не пишется на 250k: сначала чистятся
- * инструменты (до 200k), и только с 500k — тяжёлая компакция.
+ * На контрольных точках заново оцениваем пользу, даже во время паузы.
  */
 export async function runSmartCompactIfDue(
   store: Store,
   chatId: string,
   win: BrowserWindow | null,
-): Promise<void> {
+): Promise<'retry' | void> {
+  let stale = false
+  const unsubscribe = onHistoryInvalidated(id => { if (id === chatId) stale = true })
   try {
-    if (activeRuns.has(chatId) || activeRunMeta.has(chatId) || compactRuns.has(chatId)) return
-    if ((chatQueues.get(chatId)?.length ?? 0) > 0) return
+    if (busy(chatId)) return 'retry'
 
     const ctxSettings = getContextSettings(readContextStore(store))
     if (!ctxSettings.smartAutoCompact) return
@@ -656,7 +743,14 @@ export async function runSmartCompactIfDue(
     if (measured.rawHistory.length === 0) return
     const { lightAt, autoAt } = getCompactThresholds(measured.contextWindow, measured.settings)
     const tokens = measured.tokens
-    if (tokens < lightAt) return
+    if (tokens < lightAt) {
+      smartSkips.delete(chatId)
+      return
+    }
+    const budget = contextBudget(measured.contextWindow, measured.settings)
+    const checkpoint = smartCheckpoint(tokens, budget).reached
+    const report = (action: SmartStatus['action'], reason: string, extra: Partial<SmartStatus> = {}) =>
+      recordSmartStatus(chatId, { action, reason, tokens, at: Date.now(), ...extra }, win)
 
     // Кулдаун после бесполезной попытки: не долбим инструменты каждые 1.5 с.
     // Отказ ЛЁГКОЙ ступени не откладывает полную компакцию: если контекст уже
@@ -664,6 +758,7 @@ export async function runSmartCompactIfDue(
     const skip = smartSkips.get(chatId)
     if (skip
       && (skip.stage === 'full' || tokens < autoAt)
+      && checkpoint <= smartCheckpoint(skip.tokens, budget).reached
       && Date.now() - skip.at < SMART_SKIP_COOLDOWN_MS
       && tokens - skip.tokens < SMART_SKIP_MIN_GROWTH_TOKENS) {
       log('[chat:compact] auto postponed chatId=%s reason=%s tokens=%d(+%d)',
@@ -671,26 +766,29 @@ export async function runSmartCompactIfDue(
       return
     }
 
-    // Повторная проверка после await: пользователь мог отправить сообщение
-    // или запустить /compact, пока считались токены.
-    if (activeRuns.has(chatId) || activeRunMeta.has(chatId) || compactRuns.has(chatId)) return
-    if ((chatQueues.get(chatId)?.length ?? 0) > 0) return
+    if (stale || busy(chatId)) return 'retry'
+    if (!getContextSettings(readContextStore(store)).smartAutoCompact) return
 
     log('[chat:compact] auto due chatId=%s tokens=%d lightAt=%d autoAt=%d window=%d model=%s',
       chatId, tokens, lightAt, autoAt, measured.contextWindow, measured.modelId)
 
     const adaptiveFloor = adaptiveMinSavingsTokens(tokens)
     const assistants = getAssistantsSettings()
-    const preview = previewLightToolCleanup(measured.rawHistory as ChatMessage[], assistants, {
+    const review = ctxSettings.compactRelevance !== false && !ctxSettings.contextShadow
+      ? reviewSmartHistory(measured.rawHistory) : undefined
+    const scan = review ? protectSmartTools(measured.rawHistory, review) : measured.rawHistory
+    const preview = previewLightToolCleanup(scan as ChatMessage[], assistants, {
+      archive: loadAssistantState(app.getPath('userData'), chatId)?.janitorArchive,
       calibrationKey: measured.calibration,
       minSavingsTokens: adaptiveFloor,
     })
-    const budget = contextBudget(measured.contextWindow, { ...measured.settings, ...ctxSettings })
+
     const cache = getLastChatCacheUsage(chatId)
     const price = getModelPriceInfo(measured.providerId, measured.modelId)
     const cacheKnown = cache.cacheRead !== undefined || cache.cacheWrite !== undefined
     const tariffKnown = price?.cacheReadPerM != null
     const minSavingsTokens = adaptiveFloor
+    let lightSkip = preview.available ? undefined : preview.skipReason ?? 'nothing-to-clean'
     if (preview.available) {
       const index = preview.firstChangeIndex ?? 0
       const firstChange = estimateMessagesTokens(measured.rawHistory.slice(0, index))
@@ -705,19 +803,16 @@ export async function runSmartCompactIfDue(
       const apply = decision.apply || substantial || ctxSettings.contextShadow
       log('[chat:compact] auto light decision chatId=%s tokens=%d saved=%d firstChange=%d cacheRead=%s apply=%s reason=%s',
         chatId, tokens, preview.totalTokensSaved, firstChange, cache.cacheRead ?? 'unknown', apply, decision.reason)
-      if (!apply) {
-        smartSkips.set(chatId, { at: Date.now(), tokens, reason: decision.reason, stage: 'light' })
-        return
-      }
+      if (!apply) lightSkip = decision.reason
     }
-
-    // ── Ступень 1: лёгкая очистка инструментов (без AI) ────────────────────
-    // Персист меняет старый суффикс истории; решение выше учитывает потерю
-    // кэша и стоимость его повторного прогрева.
-    const light = await runLightCompact({
-      store, chatId, win, trigger: 'auto', measured,
-      minSavingsTokens,
-    })
+    // A rejected light proposal must not veto an independent Smart review.
+    let light: ChatCompactResult = { skipped: true, skipReason: lightSkip }
+    if (!lightSkip) {
+      light = await runLightCompact({
+        store, chatId, win, trigger: 'auto', measured,
+        minSavingsTokens, scan,
+      })
+    }
     if (light.cancelled) {
       // Отмену пользователем не запоминаем: следующий ход попробует снова.
       smartSkips.delete(chatId)
@@ -727,6 +822,8 @@ export async function runSmartCompactIfDue(
       log('[chat:compact] auto light clean failed chatId=%s: %s', chatId, light.error)
     }
     const afterLight = light.stats?.tokensAfter ?? tokens
+    const details = { risk: review?.risk, saved: light.stats?.tokensSaved }
+    if (light.stats) report('clean', 'tools', details)
 
     if (afterLight < autoAt) {
       if (light.stats) {
@@ -736,6 +833,7 @@ export async function runSmartCompactIfDue(
         smartSkips.delete(chatId)
         return
       }
+      report('keep', light.skipReason ?? 'nothing-to-clean', details)
       // Чистить нечего, а до полной компакции ещё далеко — пауза, чтобы не
       // сканировать историю на каждом ходе.
       smartSkips.set(chatId, {
@@ -750,38 +848,53 @@ export async function runSmartCompactIfDue(
     // ── Ступень 2: полная smart-компакция ─────────────────────────────────
     // AI-резюме платное и тоже меняет старый суффикс. При известных тарифах
     // кэша не платим за перестройку ради экономии, которая не окупится.
-    if (!ctxSettings.contextShadow && tokens < budget.pressure && tokens >= autoAt
+    if (busy(chatId) || (stale && !light.stats)) return 'retry'
+    if (review?.keepFrom === 0) {
+      report(light.stats ? 'clean' : 'keep', review.reason, details)
+      smartSkips.set(chatId, { at: Date.now(), tokens: afterLight, reason: review.reason, stage: 'full' })
+      return
+    }
+    const protectedTokens = review ? estimateMessagesTokens(measured.rawHistory.slice(review.keepFrom)) : 0
+    const expectedSaved = Math.max(0, afterLight - Math.max(budget.target, protectedTokens))
+    if (!ctxSettings.contextShadow && afterLight < budget.pressure
       && cacheKnown && tariffKnown && price) {
-      const expectedSaved = Math.max(0, tokens - budget.target)
       const firstChange = 0
       const summaryCost = (expectedSaved * 0.05) * price.outputPerM / 1_000_000
       const recallCost = recoveryCostTokens(chatId) * price.inputPerM / 1_000_000
       const decision = decideCleanup({
-        tokens, saved: expectedSaved, firstChange, expectedCalls: 2,
+        tokens: afterLight, saved: expectedSaved, firstChange, expectedCalls: 2,
         cacheRead: cache.cacheRead, cacheWrite: cache.cacheWrite,
         inputRate: price.inputPerM, readRate: price.cacheReadPerM, writeRate: price.cacheWritePerM,
         summaryCost, recallCost, pressure: budget.pressure, hard: budget.hard,
-        minSavings: Math.max(adaptiveFloor, tokens * 0.25),
+        minSavings: Math.max(adaptiveFloor, afterLight * 0.25),
       })
       log('[chat:compact] auto full decision chatId=%s tokens=%d firstChange=%d cacheRead=%s apply=%s reason=%s',
         chatId, tokens, firstChange, cache.cacheRead ?? 'unknown', decision.apply, decision.reason)
       if (!decision.apply) {
+        report(light.stats ? 'clean' : 'keep', decision.reason, { ...details, potential: expectedSaved })
         smartSkips.set(chatId, { at: Date.now(), tokens: afterLight, reason: decision.reason, stage: 'full' })
         return
       }
     }
+    report('waiting', 'summary', { ...details, potential: expectedSaved })
     // После лёгкой очистки БД изменилась — замер отдаём пересчитать.
     const result = await runChatCompact({
       store, chatId, win, trigger: 'auto', measured: light.stats ? undefined : measured,
     })
 
     if (result.cancelled) {
+      report('keep', 'cancelled', details)
       // Отмену пользователем не запоминаем: следующий ход снова попробует,
       // если контекст всё ещё выше порога.
       smartSkips.delete(chatId)
       return
     }
+    if (result.skipReason === 'stale-review') {
+      report('waiting', 'stale-review', details)
+      return 'retry'
+    }
     if (result.skipped || result.error) {
+      report(result.error ? 'error' : light.stats ? 'clean' : 'keep', result.skipReason ?? 'failed', details)
       smartSkips.set(chatId, {
         at: Date.now(),
         tokens: afterLight,
@@ -790,10 +903,14 @@ export async function runSmartCompactIfDue(
       })
       return
     }
+    report(review && review.keepFrom < review.latest ? 'partial' : 'full', review?.reason ?? 'summary',
+      { ...details, saved: tokens - (result.stats?.tokensAfter ?? afterLight) })
     smartSkips.delete(chatId)
   } catch (e) {
     log('[chat:compact] auto failed chatId=%s: %s', chatId, (e as Error).message)
-    smartSkips.set(chatId, { at: Date.now(), tokens: 0, reason: 'exception' })
+    recordSmartStatus(chatId, { action: 'error', reason: 'failed', at: Date.now(), tokens: 0 }, win)
+  } finally {
+    unsubscribe()
   }
 }
 

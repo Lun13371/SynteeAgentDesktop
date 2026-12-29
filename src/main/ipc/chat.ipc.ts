@@ -85,7 +85,7 @@ import { registerTaskSummaryIPC } from './taskSummary.ipc'
 import { getSystemPrompt } from './chatSystemPrompt'
 import { processAttachmentsAndStream } from './chatAttachments'
 import { runChatSend, chatSendHandler } from './chatSendEngine'
-import { runChatCompact, runSuggestedCompact, cancelChatCompact } from './chatCompactRun'
+import { runChatCompact, runSuggestedCompact, cancelChatCompact, resumeSmartReviews, lastSmartStatus } from './chatCompactRun'
 import { getCompactCleanupPreview } from './chatCompactPreview'
 import { restoreCompact } from './chatCompactRestore'
 import { emitChatCompacted } from './chatCompaction'
@@ -112,6 +112,8 @@ export type { ProgrammaticChatSendParams } from './chatRunSupport'
 
 export function registerChatIPC(store: Store, mainWindow: { getWindow: () => BrowserWindow | null }): void {
   initDB(app.getPath('userData'))
+  resumeSmartReviews(store, () => mainWindow.getWindow())
+  ipcMain.handle('chat:smart-review', (_, chatId: string) => lastSmartStatus(chatId))
   installUsageAccounting(snapshot => {
     for (const window of BrowserWindow.getAllWindows()) {
       if (!window.isDestroyed()) window.webContents.send('context:cost', snapshot)

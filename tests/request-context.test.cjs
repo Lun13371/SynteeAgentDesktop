@@ -66,6 +66,7 @@ test('billing panel shows incomplete totals even when every accepted request lac
         { getState: () => ({ settings: { contextSettings: {} }, set: () => {} }) },
       ),
     },
+    '../SmartReviewNote': { default: () => null, __esModule: true },
     './ContextRing.css': {},
     '../../../../../shared/compactState': compactState,
   }, { document: { body: {} } })

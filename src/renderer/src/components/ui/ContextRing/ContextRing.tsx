@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import type { ContextInfo } from '../../../hooks/useContextCounter'
 import AppIcon from '../AppIcon/AppIcon'
+import SmartReviewNote from '../SmartReviewNote'
 import { chatColumnRight } from '../../../utils/popupAnchor'
 import { useSettingsStore } from '../../../store/settings.store'
 import { openContextInspector } from '../../../utils/contextInspectorActions'
@@ -519,13 +520,14 @@ export default function ContextRing({
                       <>
                         <div className="ctx-compact-status">
                           {compactCritical
-                            ? 'Порог автосжатия достигнут'
+                            ? 'Порог проверки Smart достигнут'
                             : silentAuto && thresholds.autoAt > 0
-                              ? `До автосжатия ${formatNum(Math.max(0, thresholds.autoAt - totalTokens))} tok`
+                              ? `До проверки Smart ${formatNum(Math.max(0, thresholds.autoAt - totalTokens))} tok`
                               : compactRecommended
                                 ? 'Рекомендуем сжать контекст'
                                 : `До рекомендации ${formatNum(tokensToRecommend)} tok`}
                         </div>
+                        <SmartReviewNote chatId={chatId} tokens={totalTokens} limit={info?.limit ?? 0} settings={compactPrefs} />
                         <div className="ctx-compact-steps">
                           <div
                             className={`ctx-step${lightReached ? ' is-on' : ''}`}
@@ -545,7 +547,7 @@ export default function ContextRing({
                           )}
                           <div
                             className={`ctx-step ctx-step--crit${compactCritical ? ' is-on' : ''}`}
-                            title={`С этого порога включается полное сжатие: старая история уходит в резюме, свежий хвост остаётся дословно (${formatNum(thresholds.autoAt)} tok)`}
+                            title={`Smart проверит, стоит ли сжать историю. Активную задачу можно оставить целиком (${formatNum(thresholds.autoAt)} tok)`}
                           >
                             <span className="ctx-step-label">{silentAuto ? 'Авто' : 'Полное'}</span>
                             <span className="ctx-step-val">{formatNum(thresholds.autoAt)}</span>

@@ -193,6 +193,7 @@ test('ContextRing показывает профиль, активный бюдж
         { getState: () => ({ settings: { contextSettings: {} }, set: () => {} }) },
       ),
     },
+    '../SmartReviewNote': { default: () => null, __esModule: true },
     './ContextRing.css': {},
     '../../../../../shared/compactState': compactState,
   }, { document: { body: {} }, React })
@@ -271,6 +272,7 @@ function renderRingWithContinuity(infoContinuity, extraStates = []) {
         { getState: () => ({ settings: { contextSettings: {} }, set: () => {} }) },
       ),
     },
+    '../SmartReviewNote': { default: () => null, __esModule: true },
     './ContextRing.css': {},
     '../../../../../shared/compactState': compactState,
   }, { document: { body: {} }, React })

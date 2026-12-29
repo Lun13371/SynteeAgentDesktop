@@ -6,6 +6,7 @@ import type {
 import { getCompactThresholds } from '../../../utils/compactThresholds'
 import { useSettingsStore } from '../../../store/settings.store'
 import AppIcon from '../AppIcon/AppIcon'
+import SmartReviewNote from '../SmartReviewNote'
 import ContextManager from '../ContextManager/ContextManager'
 import {
   buildObservations, categoryColor, categoryIcon, categoryLabel, computeGrowthSummary,
@@ -227,6 +228,7 @@ export default function ContextInspector({ chatId }: { chatId: string }) {
           {viewSnapshot && (
             <SnapshotOverview
               snapshot={viewSnapshot}
+              chatId={chatId}
               compactActive={compactActive}
               busyAction={busyAction}
               actionNote={actionNote}
@@ -252,10 +254,11 @@ export default function ContextInspector({ chatId }: { chatId: string }) {
 }
 
 export function SnapshotOverview({
-  snapshot, compactActive, busyAction, actionNote,
+  snapshot, chatId, compactActive, busyAction, actionNote,
   onJump, onToggleHidden, onTogglePinned, onCompact, onSwitchToManage,
 }: {
   snapshot: ContextDetailSnapshot
+  chatId?: string
   compactActive: boolean
   busyAction: boolean
   actionNote: string
@@ -276,7 +279,7 @@ export function SnapshotOverview({
 
   const treemapRef = useRef<HTMLDivElement>(null)
   const groupRefs = useRef<Partial<Record<ContextCategoryKey, HTMLDivElement | null>>>({})
-  const settingsRaw = useSettingsStore(s => s.settings)
+  const settingsRaw = useSettingsStore(s => s.settings.contextSettings)
 
   useEffect(() => {
     const el = treemapRef.current
@@ -388,16 +391,17 @@ export function SnapshotOverview({
               )
             })}
             {thresholds.autoAt > 0 && thresholds.autoAt <= snapshot.limit && (
-              <span className="ci-window-threshold" style={{ left: `${(thresholds.autoAt / snapshot.limit) * 100}%` }} title={`Автосжатие при ${formatTokensCompact(thresholds.autoAt)} токенов`} />
+              <span className="ci-window-threshold" style={{ left: `${(thresholds.autoAt / snapshot.limit) * 100}%` }} title={`Автосжатие: проверка Smart при ${formatTokensCompact(thresholds.autoAt)} токенов`} />
             )}
           </div>
           {thresholds.autoAt > 0 && thresholds.autoAt <= snapshot.limit && (
             <div className="ci-threshold-caption">
-              <span style={{ left: `${Math.min(86, Math.max(0, (thresholds.autoAt / snapshot.limit) * 100))}%` }}>↑ Автосжатие</span>
+              <span style={{ left: `${Math.min(86, Math.max(0, (thresholds.autoAt / snapshot.limit) * 100))}%` }}>↑ Проверка Smart</span>
             </div>
           )}
         </div>
 
+        <SmartReviewNote chatId={chatId} tokens={snapshot.total} limit={limit} settings={settingsRaw} />
         <div className="ci-metrics-row">
           <div className="ci-metric" title={`Кэш: чтение ${formatTokensFull(snapshot.cacheReadTokens ?? 0)}, запись ${formatTokensFull(snapshot.cacheWriteTokens ?? 0)}`}>
             <span className="ci-metric-label">Кеш</span>

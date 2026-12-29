@@ -121,7 +121,7 @@ export async function runLightCompact(opts: ChatCompactOptions): Promise<ChatCom
     const userDataPath = app.getPath('userData')
     const state = loadAssistantState(userDataPath, chatId)
 
-    const cleanup = runLightToolCleanup(measured.rawHistory, assistants, {
+    const cleanup = runLightToolCleanup(opts.scan ?? measured.rawHistory, assistants, {
       calibrationKey: measured.calibration,
       archive: state?.janitorArchive,
       minSavingsTokens: opts.minSavingsTokens,
@@ -156,6 +156,7 @@ export async function runLightCompact(opts: ChatCompactOptions): Promise<ChatCom
       calibrationKey: measured.calibration,
     })
     const tokensAfter = snapshot.estimated
+    if (isAuto && tokensAfter >= tokensBefore) return { skipped: true, skipReason: 'no-real-gain' }
 
     let storedSummary = ''
     try { storedSummary = getChatSummary(chatId) } catch { /* ok */ }

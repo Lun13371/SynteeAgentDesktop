@@ -93,6 +93,7 @@ export interface AgentCallbacks {
    *  (system[0] + history с tool_calls + current user + любые инъекции).
    *  breakdown консистентен с computeContextSnapshot. */
   onContextUpdate?: (info: ContextCountedInfo) => void
+  onSmartReview?: (info: import('../../shared/compactPreview').SmartStatus) => void
   onUsage?: (promptTokens: number, completionTokens: number, cacheReadTokens?: number, cacheWriteTokens?: number) => void
   /**
    * Подтверждение действия. Возвращает boolean (одноразовое решение) или

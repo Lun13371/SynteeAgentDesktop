@@ -682,6 +682,9 @@ export class Agent {
       },
     ]
 
+    // Keep an identity boundary outside provider messages. Session hints, plans
+    // and steering inserted later are part of this task, not new exchanges.
+    const taskStart = messages[messages.length - 1]
     if (goalRuntime) messages.push({ role: 'system', content: goalRuntime.instruction() })
 
     // Персист мини-агентов: восстанавливаем конституцию и recall-архив
@@ -922,7 +925,7 @@ export class Agent {
     const runCallbacks = callbacks
     const planProgress = new PlanProgress()
     const injectedAdvice = new Set<AgentMessage>()
-    const activeContext = new ActiveContext(ctxSettings, this.janitor)
+    const activeContext = new ActiveContext(ctxSettings, this.janitor, taskStart)
     callbacks = {
       ...runCallbacks,
       onTodoUpdate: items => {
@@ -1117,6 +1120,8 @@ export class Agent {
       }
       const requestKey = `${requestModel?.providerId ?? ''}:${requestModel?.modelId ?? ''}:${roundSchemas.length}`
       const contextRound = activeContext.bind(messages, requestContext, roundSchemas, requestKey, requestModel, EFFECTIVE_MAX_STEPS - step)
+      const review = activeContext.reviewRound?.(contextRound, planProgress.items
+        .filter(t => t.status === 'pending' || t.status === 'in_progress').map(t => '[ ] ' + t.text).join('\n'))
       const activeArchive = this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled
       if (activeArchive && !ctxSettings.contextShadow
         && activeContext.compact(contextRound, this.assistantsSettings.janitorMinSavingsTokens ?? 0)) {
@@ -1126,6 +1131,11 @@ export class Agent {
         callbacks.onStep({ type: 'janitor', content: 'Контекст оптимизирован · история доступна через recall_context.' })
         requestContext = computeRequestContextSnapshot(messages, realContextWindow, roundSchemas, contextCalibration)
         calibratedTokens = requestContext.estimated
+      }
+      if (review) {
+        const saved = Math.max(0, contextRound.snapshot.estimated - calibratedTokens)
+        callbacks.onSmartReview?.({ tokens: contextRound.snapshot.estimated, risk: review.risk,
+          action: saved ? 'clean' : 'keep', reason: review.reason, saved, at: Date.now() })
       }
       const ecoFrac = realContextWindow >= 1_000_000 ? 0.3 : realContextWindow >= 500_000 ? 0.6 : realContextWindow >= 256_000 ? 0.7 : 0.8
       const ecoThreshold = ctxSettings.contextShadow ? realContextWindow * ecoFrac : requestBudget.pressure
@@ -1170,7 +1180,8 @@ export class Agent {
         && this.janitor.shouldScan(this.janitorRoundCounter, messages as ChatMessage[], scanMode, tailOverride, forcedJanitorScan)
       this.forceJanitorMode = null
       if (this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled && janitorDue) {
-        const report = this.janitor.scan(messages as ChatMessage[], this.janitorRoundCounter, scanMode, tailOverride, contextCalibration)
+        const scanView = activeContext.scanView?.(messages as ChatMessage[]) ?? messages as ChatMessage[]
+        const report = this.janitor.scan(scanView, this.janitorRoundCounter, scanMode, tailOverride, contextCalibration)
         log('[Agent] janitor scan round=%s mode=%s actions=%d saved=%d enabled=%s', this.janitorRoundCounter, scanMode, report.actions.length, report.totalTokensSaved, this.assistantsSettings.enabled)
         const firstJanitorIndex = report.actions.reduce((min, action) =>
           Math.min(min, ...action.messageIndices), messages.length)

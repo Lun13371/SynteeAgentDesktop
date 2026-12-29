@@ -901,6 +901,7 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
             })
             void teardownSidecar()
           },
+          onSmartReview: review => send({ type: 'smart_review', review }),
           onContextUpdate: (info) => {
             emitContextUsage(
               { estimated: info.promptTokens, limit: measureWindow(info), breakdown: info.breakdown },

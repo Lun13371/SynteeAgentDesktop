@@ -73,7 +73,7 @@ import { getLastContextUsage, rememberContextUsage } from './contextUsageCache'
 import { rememberDetailFromUsage } from '../services/contextDetailService'
 import { prepareContinuation, type Continuation } from './contextContinuity'
 import { contextBudget } from '../../core/context/contextGovernor'
-import { scheduleSmartCompact, yieldCompactSlotForSend } from './chatCompactRun'
+import { scheduleSmartCompact, yieldCompactSlotForSend, recordSmartStatus } from './chatCompactRun'
 import type { CompactModelInfo } from './chatCompactRun'
 import { slimMessageForUI } from './slimMessages'
 import { log, withLogPrivacy } from '../../core/logger'
@@ -2570,6 +2570,12 @@ async function runChatSendScoped(
           acceptAIUsage({ ...(msg.event as AIRequestUsage), chatId: params.chatId })
           break
 
+        case 'smart_review': {
+          if (!params.incognito && !params.chatId.startsWith('sidechat:') && msg.review) {
+            recordSmartStatus(params.chatId, msg.review as import('../../shared/compactPreview').SmartStatus, win)
+          }
+          break
+        }
         case 'context_usage': {
           // Payload воркера приходит как Record<string, unknown> — приводим к
           // контракту один раз, чтобы не раскидывать as-касты по всему блоку.

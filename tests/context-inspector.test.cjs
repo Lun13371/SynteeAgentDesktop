@@ -208,6 +208,7 @@ function loadInspectorComponent() {
   const mod = { exports: {} }
   const stubs = {
     react: React,
+    '../SmartReviewNote': { default: () => null, __esModule: true },
     './contextDetailUtils': utils,
     '../AppIcon/AppIcon': { __esModule: true, default: ({ name }) => React.createElement('span', { 'data-icon': name }) },
     '../ContextManager/ContextManager': { __esModule: true, default: ({ onClose }) => React.createElement('div', { className: 'mock-context-manager', 'data-has-close': String(Boolean(onClose)) }) },

@@ -676,6 +676,7 @@ export class Janitor {
       !!messages[idx].janitorCollapsed || contentOf(idx).startsWith(JANITOR_MARKER) || contentOf(idx).includes('[recall:')
     const required = new Set<number>()
     const skippable = (idx: number, kind: JanitorActionKind): boolean => frozen(idx, kind) || summarized(idx) || protectedResult(idx)
+      || (kind === 'summarize_stale' && !!messages[idx].smartKeepExact)
       || this.anchors.has(messages[idx]) || required.has(idx)
 
     // Замены: индекс tool-сообщения → финальный контент (с маркером).

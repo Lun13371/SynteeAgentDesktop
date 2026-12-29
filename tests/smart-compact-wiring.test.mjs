@@ -44,8 +44,8 @@ test('main: автосжатие считает порог ЕДИНЫМ заме
   // Две ступени: вход в автосжатие — по lightAt; полная smart-компакция —
   // только если после лёгкой очистки контекст всё ещё выше autoAt.
   assert.match(run, /const \{ lightAt, autoAt \} = getCompactThresholds/)
-  assert.match(run, /if \(tokens < lightAt\) return/)
-  assert.match(run, /const light = await runLightCompact\(\{\s*store, chatId, win, trigger: 'auto', measured,/)
+  assert.match(run, /if \(tokens < lightAt\) \{/)
+  assert.match(run, /light = await runLightCompact\(\{\s*store, chatId, win, trigger: 'auto', measured,/)
   assert.match(run, /const adaptiveFloor = adaptiveMinSavingsTokens\(tokens\)/)
   assert.match(run, /const preview = previewLightToolCleanup\(/)
   assert.match(run, /decideCleanup\(\{/)

@@ -397,7 +397,8 @@ export function buildContextHistory(messages: Message[], options: BuildContextHi
       // развернуться в несколько ChatMessage (tool-раунды, §steer-реплики
       // с ролью 'user', todo-маркеры), поэтому по `role` нельзя понять,
       // где начинается новый обмен. См. ChatMessage.sourceRole.
-      .map(entry => ({ ...entry, messageId: message.id, sourceRole: message.role })),
+      .map(entry => ({ ...entry, messageId: message.id, sourceRole: message.role,
+        ...(message.isPinned ? { contextPinned: true } : {}) })),
   )
 }
 

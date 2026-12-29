@@ -26,6 +26,8 @@ export interface ChatCompactOptions {
    * строить системный промпт дважды за один запуск.
    */
   measured?: MeasuredChatContext
+  /** Per-review protection flags used only when scanning for cleanup. */
+  scan?: MeasuredChatContext['rawHistory']
   /**
    * Минимальная экономия для этой очистки (токены). Автосжатие передаёт
    * адаптивный порог: переписывать старую историю ради нескольких сотен
