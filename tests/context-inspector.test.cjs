@@ -270,8 +270,22 @@ test('SnapshotOverview рендерит карту состава, метрик�
   assert.match(html, /Сжатий за сессию: <strong>1<\/strong>/)
 })
 
-test('RightPanel и ContextRing знают про вкладку «Контекст»', () => {
-  const rp = fs.readFileSync(path.join(root, 'src/renderer/src/components/ui/RightPanel/RightPanel.tsx'), 'utf8')
+test('инспектор не отбрасывает снимок по scope и не держит переключатель «Последний/Следующий»', () => {
+  const inspector = fs.readFileSync(
+    path.join(root, 'src/renderer/src/components/ui/ContextInspector/ContextInspector.tsx'), 'utf8',
+  )
+  // Регрессия: панель была пустой до первого запроса, потому что прогноз
+  // (scope='next_request') отфильтровывался под выбранный переключателем scope.
+  assert.doesNotMatch(inspector, /snapshot\.scope ===/)
+  assert.doesNotMatch(inspector, /ci-snap-pill/)
+  assert.doesNotMatch(inspector, /snapMode/)
+  // Снимок берётся всегда по актуальному состоянию, без mode.
+  assert.match(inspector, /window\.syntee\.context\.getDetail\(chatId\)/)
+  // Пустой ответ (снимка нет вовсе) — честный пустой стейт, а не пустая панель.
+  assert.match(inspector, /Не удалось получить разбивку контекста/)
+})
+
+test('RightPanel и ContextRing знают про вкладку «Контекст»', () => {  const rp = fs.readFileSync(path.join(root, 'src/renderer/src/components/ui/RightPanel/RightPanel.tsx'), 'utf8')
   assert.match(rp, /id: 'context', label: 'Контекст'/)
   assert.match(rp, /context: \{ label: 'Контекст', icon: 'gauge' \}/)
   assert.match(rp, /panelKind === 'context' && currentChatId/)

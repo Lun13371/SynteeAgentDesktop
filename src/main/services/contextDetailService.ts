@@ -359,30 +359,33 @@ async function enrichSnapshot(store: Store, chatId: string, snapshot: ContextDet
 }
 
 /**
- * Отдаёт снимок для панели. mode='last' — фактически последний отправленный
- * запрос (реальный ответ API, если был в этой сессии); mode='next' — прогноз
- * следующего запроса по текущему состоянию БД/настроек (учитывает свежие
- * исключения и закрепления сообщений).
+ * Отдаёт снимок для панели: «что именно уйдёт в модель сейчас».
+ *
+ * mode='next' — принудительный прогноз следующего запроса по текущему состоянию
+ * БД/настроек. mode='last' (по умолчанию) — сначала факт последнего запроса
+ * (real от API, если он был в этой сессии), иначе расчёт по текущему состоянию.
+ *
+ * Важно: прогноз возвращается с scope='next_request', факт — со scope='request'.
+ * Раньше UI отбрасывал снимок, если scope не совпадал с выбранным переключателем,
+ * и панель оставалась пустой до первого запроса. Теперь переключателя нет —
+ * показываем любой полученный снимок, помечая его источник в шапке.
  */
 export async function getContextDetail(store: Store, chatId: string, mode: 'last' | 'next' = 'last'): Promise<ContextDetailSnapshot> {
   const entry = liveByChat.get(chatId)
-  const currentStamp = messageStamp(chatId)
 
   if (mode === 'next') {
     return enrichSnapshot(store, chatId, await buildForecastDetailFresh(store, chatId))
   }
 
-  // Режим «последний запрос»: если контекст после него менялся (новое сообщение,
-  // скрытие, сжатие), real-снимок уже не описывает следующий запрос — подписываем
-  // явно, но если пользователь хочет факт последнего — отдаём его.
   if (entry?.real) {
     return enrichSnapshot(store, chatId, { ...entry.real, groups: cloneGroups(entry.real.groups), categories: [...entry.real.categories] })
   }
   if (entry?.estimate) {
     return enrichSnapshot(store, chatId, { ...entry.estimate, groups: cloneGroups(entry.estimate.groups), categories: [...entry.estimate.categories] })
   }
-  void currentStamp
-  // Снимка в этой сессии ещё нет (чат открыли после перезапуска) — честный прогноз.
+
+  // Снимка в этой сессии ещё нет (чат открыли после перезапуска или запросов
+  // ещё не было) — считаем по текущему состоянию, чтобы панель была не пустой.
   const snap = await buildForecastDetailFresh(store, chatId)
   const enriched = await enrichSnapshot(store, chatId, snap)
   // Запоминаем как estimate, чтобы вкладка сразу жила по тому же источнику.

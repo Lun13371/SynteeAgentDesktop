@@ -15,7 +15,6 @@ import './ContextInspector.css'
 
 type TabMode = 'overview' | 'manage'
 type ChartMode = 'added' | 'total' | 'cache' | 'cost'
-type SnapshotMode = 'last' | 'next'
 
 const SESSION_KEYS: ContextCategoryKey[] = ['codeMode', 'terminal', 'messages', 'files', 'summary', 'reasoning']
 const ENV_KEYS: ContextCategoryKey[] = ['tools', 'skills', 'memory', 'system']
@@ -33,7 +32,6 @@ function formatTime(ts: number): string {
 
 export default function ContextInspector({ chatId }: { chatId: string }) {
   const [mode, setMode] = useState<TabMode>('overview')
-  const [snapMode, setSnapMode] = useState<SnapshotMode>('last')
   const [snapshot, setSnapshot] = useState<ContextDetailSnapshot | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -43,15 +41,16 @@ export default function ContextInspector({ chatId }: { chatId: string }) {
 
   const requestSeq = useRef(0)
   const modeRef = useRef(mode)
-  const snapModeRef = useRef(snapMode)
   useEffect(() => { modeRef.current = mode }, [mode])
-  useEffect(() => { snapModeRef.current = snapMode }, [snapMode])
 
-  const loadDetail = useCallback(async (targetMode: SnapshotMode) => {
+  // Снимок всегда «как сейчас»: если в чате уже был запрос — берём его факт,
+  // если нет (или после сжатия/правок) — тот же расчёт по текущему состоянию.
+  // Переключателя «Последний/Следующий» нет: пользователю важно одно число.
+  const loadDetail = useCallback(async () => {
     if (!chatId) return
     const seq = ++requestSeq.current
     try {
-      const data = await window.syntee.context.getDetail(chatId, targetMode)
+      const data = await window.syntee.context.getDetail(chatId)
       if (seq !== requestSeq.current) return
       setSnapshot(data)
       setError('')
@@ -63,16 +62,10 @@ export default function ContextInspector({ chatId }: { chatId: string }) {
     }
   }, [chatId])
 
-  const switchSnapMode = (next: SnapshotMode) => {
-    setLoading(true)
-    setActionNote('')
-    setSnapMode(next)
-  }
-
   useEffect(() => {
     let cancelled = false
     const seq = ++requestSeq.current
-    window.syntee.context.getDetail(chatId, snapMode).then(data => {
+    window.syntee.context.getDetail(chatId).then(data => {
       if (cancelled || seq !== requestSeq.current) return
       setSnapshot(data)
       setError('')
@@ -83,37 +76,36 @@ export default function ContextInspector({ chatId }: { chatId: string }) {
       setLoading(false)
     })
     return () => { cancelled = true }
-  }, [chatId, snapMode])
+  }, [chatId])
 
   // Живые push-события разбивки, сжатия и ручного обновления.
   useEffect(() => {
     const offDetail = window.syntee.context.onDetail?.((payload) => {
       if (!payload || payload.chatId !== chatId) return
       setCompactActive(false)
-      if (modeRef.current === 'overview') void loadDetail(snapModeRef.current)
+      if (modeRef.current === 'overview') void loadDetail()
     })
     const onRefresh = (e: Event) => {
       const custom = e as CustomEvent<{ chatId?: string }>
       if (custom.detail?.chatId && custom.detail.chatId !== chatId) return
-      void loadDetail(snapModeRef.current)
+      void loadDetail()
     }
     const onBackToOverview = (e: Event) => {
       const custom = e as CustomEvent<{ chatId?: string }>
       if (custom.detail?.chatId && custom.detail.chatId !== chatId) return
       setMode('overview')
-      setSnapMode('next')
-      void loadDetail('next')
+      void loadDetail()
     }
     const onOpenMode = (e: Event) => {
       const custom = e as CustomEvent<{ mode?: TabMode }>
       const next = custom.detail?.mode === 'manage' ? 'manage' : 'overview'
       setMode(next)
-      if (next === 'overview') void loadDetail(snapModeRef.current)
+      if (next === 'overview') void loadDetail()
     }
     const offCompact = window.syntee.chat.onCompactState?.((data) => {
       if (data?.chatId === chatId) {
         setCompactActive(Boolean(data.active))
-        if (!data.active) setTimeout(() => void loadDetail(snapModeRef.current), 350)
+        if (!data.active) setTimeout(() => void loadDetail(), 350)
       }
     })
     window.addEventListener('syntee:context-detail-refresh', onRefresh)
@@ -134,7 +126,7 @@ export default function ContextInspector({ chatId }: { chatId: string }) {
     const schedule = () => {
       if (modeRef.current !== 'overview') return
       if (timer) clearTimeout(timer)
-      timer = setTimeout(() => void loadDetail(snapModeRef.current), snapModeRef.current === 'next' ? 500 : 800)
+      timer = setTimeout(() => void loadDetail(), 500)
     }
     const offUsage = window.syntee.on('context:usage', (data: unknown) => {
       const d = data as { chatId?: string } | undefined
@@ -170,8 +162,8 @@ export default function ContextInspector({ chatId }: { chatId: string }) {
           ? (item.isHidden ? 'Сообщение возвращено в контекст' : 'Сообщение исключено из следующего запроса (в ленте осталось)')
           : (item.isPinned ? 'Закрепление снято' : 'Сообщение закреплено в контексте'),
       )
-      setSnapMode('next')
-      await loadDetail('next')
+      setLoading(true)
+      await loadDetail()
       void window.syntee.context.calculate?.(chatId)
     } catch (err) {
       setActionNote(err instanceof Error ? err.message : 'Ошибка')
@@ -189,10 +181,9 @@ export default function ContextInspector({ chatId }: { chatId: string }) {
     setCompactActive(true)
   }, [chatId, compactActive])
 
-  const viewSnapshot = snapshot && snapshot.chatId === chatId
-    && (mode === 'manage' || snapshot.scope === (snapMode === 'next' ? 'next_request' : 'request'))
-    ? snapshot
-    : null
+  // Чат может быть ещё без единого запроса: тогда снимка нет вовсе — показываем
+  // честный пустой стейт, а не пустую панель.
+  const viewSnapshot = snapshot && snapshot.chatId === chatId ? snapshot : null
 
   if (!chatId) return <div className="ci-empty">Откройте чат, чтобы увидеть анализ его контекста.</div>
 
@@ -207,16 +198,7 @@ export default function ContextInspector({ chatId }: { chatId: string }) {
         </button>
         {mode === 'overview' && (
           <div className="ci-top-actions">
-            <button
-              type="button"
-              className={`ci-snap-pill ${snapMode === 'next' ? 'is-next' : ''}`}
-              title={snapMode === 'last' ? 'Показан последний отправленный запрос (факт API). Нажмите для прогноза следующего.' : 'Показан прогноз следующего запроса с учётом текущих настроек, сжатий и исключений.'}
-              onClick={() => switchSnapMode(snapMode === 'last' ? 'next' : 'last')}
-            >
-              <span className={`ci-dot ${viewSnapshot?.source === 'real' && snapMode === 'last' ? 'is-real' : 'is-est'}`} />
-              {snapMode === 'last' ? 'Последний' : 'Следующий'}
-            </button>
-            <button type="button" className="ci-icon-btn" title="Обновить замер" aria-label="Обновить замер" onClick={() => void loadDetail(snapMode)}>
+            <button type="button" className="ci-icon-btn" title="Обновить замер" aria-label="Обновить замер" onClick={() => void loadDetail()}>
               <AppIcon name="refreshCw" size="xs" tone="muted" />
             </button>
           </div>
@@ -237,6 +219,11 @@ export default function ContextInspector({ chatId }: { chatId: string }) {
             </div>
           )}
           {error && <div className="ci-error" role="alert">{error}</div>}
+          {!loading && !error && !viewSnapshot && (
+            <div className="ci-empty">
+              Не удалось получить разбивку контекста. Нажмите «Обновить замер».
+            </div>
+          )}
           {viewSnapshot && (
             <SnapshotOverview
               snapshot={viewSnapshot}
@@ -247,7 +234,7 @@ export default function ContextInspector({ chatId }: { chatId: string }) {
               onToggleHidden={item => void mutateMessage(item, 'hide')}
               onTogglePinned={item => void mutateMessage(item, 'pin')}
               onCompact={handleCompact}
-              onSwitchToManage={() => { setSnapMode('next'); setMode('manage') }}
+              onSwitchToManage={() => setMode('manage')}
             />
           )}
         </div>

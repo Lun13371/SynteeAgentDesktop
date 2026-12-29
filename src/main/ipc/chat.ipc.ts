@@ -330,8 +330,9 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
     return result
   })
   // Детальная разбивка для вкладки «Контекст» правой панели.
-  // mode='last' — последний реально отправленный запрос (real от API, если есть),
-  // mode='next' — честный прогноз следующего запроса по текущему состоянию БД.
+  // Без mode ('last') — актуальный снимок: факт последнего запроса, если он
+  // описывает текущее состояние чата, иначе расчёт по текущему состоянию.
+  // mode='next' — принудительный прогноз следующего запроса.
   ipcMain.handle('context:getDetail', (_, chatId: string, mode?: 'last' | 'next') =>
     getContextDetail(store, chatId, mode === 'next' ? 'next' : 'last'))
   ipcMain.handle('context:inspect', async (_, chatId: string): Promise<ContextInspection> => {

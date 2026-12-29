@@ -41,23 +41,6 @@
   gap: 4px;
   padding-bottom: 3px;
 }
-.ci-snap-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 10.5px;
-  padding: 3px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: transparent;
-  color: var(--text-secondary);
-  cursor: pointer;
-}
-.ci-snap-pill:hover { color: var(--text-primary); background: var(--overlay-1, rgba(255,255,255,0.04)); }
-.ci-snap-pill.is-next { border-color: color-mix(in srgb, var(--accent, #8b9cf9) 40%, transparent); color: var(--text-primary); }
-.ci-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
-.ci-dot.is-real { background: #4ade80; box-shadow: 0 0 6px rgba(74, 222, 128, 0.5); }
-.ci-dot.is-est { background: #eab308; }
 
 .ci-icon-btn {
   display: inline-flex; align-items: center; justify-content: center;
